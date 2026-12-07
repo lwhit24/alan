@@ -1,4 +1,6 @@
-# Nod
+# Alan
+
+Alan is a personal fork of Nod. Upstream contribution administration, feature videos and promotional release material are not required.
 
 How Nod works is in the docs site, whose pages live in `docs/src/content/docs` (start with [architecture](docs/src/content/docs/how-it-works/architecture.mdx) and [Trust and Vault](docs/src/content/docs/trust/index.mdx)). Development and checks are in [CONTRIBUTING](CONTRIBUTING.md). This file holds only the rules every change follows.
 
@@ -14,8 +16,7 @@ How Nod works is in the docs site, whose pages live in `docs/src/content/docs` (
 - Use synthetic data and disposable database schemas. Never reset the normal local database, and never call a live model, connected account or real recipient from a test.
 - Analytics follow [Change analytics](docs/src/content/docs/contribute/analytics.md): bounded values and no private content.
 - Documentation lives only in `docs/`. When setup, behaviour or a safety rule changes, update the matching page in the same change and follow [Write docs](docs/src/content/docs/contribute/write-docs.mdx). Don't describe how features work in this file.
-- Before opening a pull request for a feature a user can see, offer once to make a [feature video](docs/src/content/docs/contribute/feature-videos.md) with the `feature-video` skill. Make it only on a yes.
-- Desktop releases follow [Desktop releases](docs/src/content/docs/contribute/desktop-releases.mdx), including its video and highlights steps. Preparing a release does not authorize a merge or publication.
+- Desktop releases retain the build, validation, signing and update-safety requirements in [Desktop releases](docs/src/content/docs/contribute/desktop-releases.mdx). Preparing a release does not authorize a merge or publication.
 
 ## Architecture
 
