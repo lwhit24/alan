@@ -560,15 +560,16 @@ export function createTaskMonitoring(options: {
         (row) => row.detail.maximumTokens ?? 0,
         bound.maximumTokens,
       );
-      boundWindow(
-        selected,
-        at,
-        7 * 86400_000,
-        limits.apiUsd,
-        'metered API reservation',
-        (row) => row.detail.maximumUsd ?? 0,
-        maximumUsd,
-      );
+      if (maximumUsd > 0)
+        boundWindow(
+          selected,
+          at,
+          7 * 86400_000,
+          limits.apiUsd,
+          'metered API reservation',
+          (row) => row.detail.maximumUsd ?? 0,
+          maximumUsd,
+        );
     }
     const key = randomUUID();
     await record(client, id, 'request', key, turnId, {

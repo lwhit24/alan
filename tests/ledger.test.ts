@@ -481,6 +481,54 @@ test(
         transaction((client) => service.eligible(client, id), pool),
         /rules changed/,
       );
+      at = new Date('2038-01-18T00:00:00Z');
+      const paidAuthority = {
+        ...authority,
+        instructionRevision: { rules: 'Synthetic rule changed' },
+        apiUsd: 1,
+        apiRules: 'Synthetic rule changed',
+      };
+      await config(id, { limits: { apiUsd: 1 } }, paidAuthority);
+      const paidTurn = randomUUID();
+      await pool.query("INSERT INTO turns(id,owner_id,status) VALUES($1,$2,'completed')", [
+        paidTurn,
+        ownerId,
+      ]);
+      assert.equal(
+        typeof (await transaction(
+          (client) =>
+            service.request(client, id, paidTurn, 0.1, { billing: 'api', maximumTokens: 10 }),
+          pool,
+        )),
+        'string',
+      );
+      await pool.query(
+        "UPDATE preferences SET rules='Synthetic later restriction' WHERE owner_id=$1",
+        [ownerId],
+      );
+      const renewedAuthority = {
+        ...authority,
+        instructionRevision: { rules: 'Synthetic later restriction' },
+      };
+      await transaction((client) => service.control(client, id, 'pause', renewedAuthority), pool);
+      await transaction((client) => service.control(client, id, 'resume', renewedAuthority), pool);
+      at = new Date(at.getTime() + 300_000);
+      const afterChange = randomUUID();
+      await pool.query("INSERT INTO turns(id,owner_id,status) VALUES($1,$2,'completed')", [
+        afterChange,
+        ownerId,
+      ]);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            service.request(client, id, afterChange, 0.1, { billing: 'api', maximumTokens: 10 }),
+          pool,
+        ),
+        /rules changed/,
+      );
+      await config(id, { limits: { apiUsd: 0 } }, renewedAuthority);
+      assert.equal(typeof (await request(id, afterChange, 10)), 'string');
+      assert.equal((await service.get(pool, id))!.limits.apiUsd, 0);
     } finally {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
