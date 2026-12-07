@@ -2638,6 +2638,26 @@ test(
                           ).toISOString(),
               });
             }
+            if (phase === 0) {
+              const saved = checkpoints[0]!;
+              await context.task!({
+                action: 'update',
+                id: task.id,
+                nextCheck: saved,
+                wakeCheck: { kind: 'file_exists', target: 'synthetic-checkpoint.txt' },
+              });
+              await context.task!({ action: 'update', id: task.id, now: 'Waiting for evidence' });
+              const row = async () =>
+                (
+                  await db.pool.query('SELECT state,next_check,wake_check FROM tasks WHERE id=$1', [
+                    task!.id,
+                  ])
+                ).rows[0];
+              assert.equal((await row()).next_check.toISOString(), new Date(saved).toISOString());
+              await context.task!({ action: 'update', id: task.id, nextCheck: null });
+              assert.deepEqual(await row(), { state: 'open', next_check: null, wake_check: null });
+              await context.task!({ action: 'update', id: task.id, nextCheck: saved });
+            }
             phase++;
             return { status: 'succeeded' };
           };

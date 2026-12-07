@@ -58,6 +58,19 @@ test(
       );
       const other = createTaskMonitoring({ ...options, ownerId: 'another-owner' });
       assert.equal(await other.get(pool, id), undefined);
+      const before = (await monitoring.get(pool, id))!.generation;
+      await transaction((client) => monitoring.checkpoint(client, id, null), pool);
+      assert.equal((await monitoring.get(pool, id))!.generation, before + 1);
+      await transaction((client) => monitoring.control(client, id, 'pause', authority), pool);
+      await assert.rejects(
+        transaction((client) => createTaskMonitoring(options).eligible(client, id), pool),
+        /paused/,
+      );
+      await transaction((client) => monitoring.control(client, id, 'resume', authority), pool);
+      await assert.rejects(
+        transaction((client) => monitoring.checkpoint(client, id, at.toISOString()), pool),
+        /minute ahead/,
+      );
       await assert.rejects(
         transaction(
           (client) => other.configure(client, id, { renewal: 'ongoing' }, authority),

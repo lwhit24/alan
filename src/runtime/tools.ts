@@ -868,7 +868,7 @@ export const toolDefinitions = {
           brief: Type.Optional(Type.String({ minLength: 1 })),
           steps: Type.Optional(Type.Array(taskNow)),
           waitingFor: Type.Optional(taskWaits),
-          nextCheck: Type.Optional(taskNextCheck),
+          nextCheck: Type.Optional(Type.Union([taskNextCheck, Type.Null()])),
           model: Type.Optional(
             Type.Object(
               {
@@ -891,7 +891,7 @@ export const toolDefinitions = {
           steps: Type.Optional(Type.Array(taskNow)),
           stepIndex: Type.Optional(Type.Integer({ minimum: 0 })),
           waitingFor: Type.Optional(taskWaits),
-          nextCheck: Type.Optional(taskNextCheck),
+          nextCheck: Type.Optional(Type.Union([taskNextCheck, Type.Null()])),
           wakeCheck: Type.Optional(
             Type.Union([
               Type.Null(),

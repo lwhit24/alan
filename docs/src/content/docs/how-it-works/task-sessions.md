@@ -129,4 +129,6 @@ See [Track tasks](/use/tasks/) for controls and screenshots.
 
 An open task can save `nextCheck` to resume its own session later. Saving the checkpoint wakes the thread at that time; the task does not need to keep a model request running while it waits. Each resumed run can inspect current evidence and save another checkpoint within the owner’s delegated goal. This does not create a separate schedule or grant permission for new actions. Finish the task when its goal is complete.
 
+Omitting `nextCheck` preserves the saved checkpoint. A timestamp replaces it; explicit `null` clears the checkpoint and its change precheck without closing the task. Monitoring checkpoint edits advance a persisted generation so an earlier check cannot overwrite a later edit.
+
 A due checkpoint waits while the session has an active turn or an unanswered question. Stopping or closing the task prevents future checks. Pausing automatic preparation stops checks for observer-started tasks; tasks the owner started keep their existing behaviour. Spending admission and Trust still apply on resume. Checkpoints alone do not enforce an aggregate monitoring horizon or per-event delivery identity, so an indefinite monitoring request needs additional bounded delegation before it can be promised reliably.

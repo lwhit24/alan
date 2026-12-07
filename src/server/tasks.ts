@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Task, TaskDetail, TaskStatus } from '../shared/contracts.ts';
 import type { ModelSelection, WorkKind } from '../shared/models.ts';
+import { createTaskMonitoring } from './task-monitoring.ts';
 import { modelSelectionInput } from './models.ts';
 import { recordedAction, toolTitle } from './action-presentation.ts';
 import { workspaceCommandsSql, workspaceCommand } from './workspace-commands.ts';
@@ -46,7 +47,7 @@ const now = z.string().trim().min(1);
 const waits = z.array(
   z.object({ who: z.string().trim().min(1), via: z.string().trim().min(1) }).strict(),
 );
-const nextCheck = z.iso.datetime({ offset: true });
+const nextCheck = z.iso.datetime({ offset: true }).nullable();
 const wakeCheck = z
   .object({
     kind: z.enum(['url_change', 'file_exists']),
@@ -184,6 +185,7 @@ export function createTasks(options: {
   ) => Promise<{ changed: boolean; baseline?: string; summary?: string }>;
   onTaskDone?: (taskId: string) => void;
   now?: () => Date;
+  monitoring?: Omit<Parameters<typeof createTaskMonitoring>[0], 'pool' | 'ownerId' | 'now'>;
 }) {
   const { pool, ownerId } = options;
   const refresh = options.refresh ?? (() => {});
@@ -192,6 +194,12 @@ export function createTasks(options: {
     return options.validateModel(choice);
   };
   const preferences = createPreferencesStore(pool, ownerId);
+  const monitoring = createTaskMonitoring({
+    pool,
+    ownerId,
+    now: options.now,
+    ...options.monitoring,
+  });
 
   async function read(
     client: Pick<PoolClient, 'query'>,
@@ -688,12 +696,17 @@ export function createTasks(options: {
           throw failure('wakeCheck file_exists requires a relative path inside the task folder.');
         }
       }
+      if (
+        request.action === 'update' &&
+        (request.nextCheck !== undefined || request.wakeCheck !== undefined)
+      )
+        await monitoring.checkpoint(client, id, request.nextCheck);
       const updated =
         request.action === 'update'
           ? await client.query(
               `UPDATE tasks SET title=COALESCE($8,title),now_text=COALESCE($3,now_text),steps=COALESCE($4,steps),step_index=COALESCE($5,step_index),
-           waiting_for=COALESCE($6,waiting_for),next_check=COALESCE($7,next_check),
-           wake_check=CASE WHEN $9::boolean THEN $10::jsonb ELSE wake_check END,updated_at=now()
+           waiting_for=COALESCE($6,waiting_for),next_check=CASE WHEN $11 THEN $7::timestamptz ELSE next_check END,
+           wake_check=CASE WHEN $11 AND $7::timestamptz IS NULL THEN NULL WHEN $9::boolean THEN $10::jsonb ELSE wake_check END,updated_at=now()
            WHERE id=$1 AND owner_id=$2 AND state='open'
              AND COALESCE($5,step_index)<GREATEST(jsonb_array_length(COALESCE($4,steps)),1)`,
               [
@@ -707,6 +720,7 @@ export function createTasks(options: {
                 request.title ?? null,
                 request.wakeCheck !== undefined,
                 request.wakeCheck ? JSON.stringify(request.wakeCheck) : null,
+                request.nextCheck !== undefined,
               ],
             )
           : await client.query(
@@ -988,6 +1002,7 @@ export function createTasks(options: {
       CREATE INDEX IF NOT EXISTS turns_task_message ON turns(message_id) WHERE task_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS tasks_message ON tasks(owner_id,message_id);
     `);
+    await monitoring.initialize();
   }
 
   async function scheduleDraft(id: string) {
@@ -1223,6 +1238,7 @@ export function createTasks(options: {
 
   return {
     initialize,
+    monitoring,
     execute,
     setModel,
     ownModels,

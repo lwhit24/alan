@@ -214,6 +214,43 @@ export function createTaskMonitoring(options: {
       ).rowCount === 1
     );
   }
+  async function checkpoint(client: PoolClient, id: string, next: string | null | undefined) {
+    const policy = await get(client, id, true);
+    if (!policy) return;
+    const at = await clock(client);
+    if (
+      next &&
+      (Date.parse(next) < at.getTime() + 60_000 ||
+        (policy.until_at && Date.parse(next) > policy.until_at.getTime()))
+    )
+      throw new Error(
+        'The checkpoint must be at least a minute ahead and inside the monitoring end.',
+      );
+    await client.query(
+      'UPDATE task_monitoring SET generation=generation+1 WHERE owner_id=$1 AND task_id=$2',
+      [ownerId, id],
+    );
+  }
+  async function control(
+    client: PoolClient,
+    id: string,
+    action: 'pause' | 'resume' | 'stop',
+    authority: Authority,
+  ) {
+    if (authority.basis.kind === 'read')
+      throw new Error('Monitoring controls need owner authority.');
+    await validateInstructionRevision(client, ownerId, authority.instructionRevision);
+    const policy = await get(client, id, true);
+    if (!policy || policy.task_state !== 'open')
+      throw new Error('This monitoring objective is closed.');
+    if (action === 'resume' && policy.until_at && policy.until_at <= (await clock(client)))
+      throw new Error('This monitoring objective has expired.');
+    await client.query(
+      `UPDATE task_monitoring SET state=$3,revision=revision+1,generation=generation+1
+      WHERE owner_id=$1 AND task_id=$2`,
+      [ownerId, id, action === 'resume' ? 'active' : action === 'pause' ? 'paused' : 'stopped'],
+    );
+  }
   return {
     initialize,
     get,
@@ -223,6 +260,8 @@ export function createTaskMonitoring(options: {
     clock,
     defaults,
     ownerLimits,
+    checkpoint,
+    control,
     requestKey: () => randomUUID(),
   };
 }
