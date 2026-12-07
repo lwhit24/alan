@@ -4,7 +4,99 @@ import test from 'node:test';
 import pg from 'pg';
 import type { ProviderUsageEvent } from '../src/ports/provider-usage.ts';
 import { createLedger } from '../src/server/ledger.ts';
+import { createTaskMonitoring } from '../src/server/task-monitoring.ts';
+import { transaction } from '../src/server/transaction.ts';
 import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
+
+test(
+  'monitoring authority and renewable leases persist without resetting capacity',
+  {
+    skip: !process.env.TEST_DATABASE_URL,
+  },
+  async () => {
+    const schema = `test_monitor_${randomUUID().replaceAll('-', '')}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const pool = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+    });
+    try {
+      await pool.query(`CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,hidden_at timestamptz);
+      CREATE TABLE turns(id uuid PRIMARY KEY);
+      CREATE TABLE preferences(owner_id text PRIMARY KEY,rules text);
+      CREATE TABLE tasks(id uuid PRIMARY KEY,owner_id text,state text,revision integer,
+        session_id uuid,source_message_id uuid REFERENCES messages(id));`);
+      const id = randomUUID();
+      const message = randomUUID();
+      await pool.query("INSERT INTO messages VALUES($1,'fixture-owner','user',NULL)", [message]);
+      await pool.query("INSERT INTO tasks VALUES($1,'fixture-owner','open',1,$1,$2)", [
+        id,
+        message,
+      ]);
+      let at = new Date('2035-01-01T12:00:00Z');
+      const options = { pool, ownerId: 'fixture-owner', now: () => at };
+      let monitoring = createTaskMonitoring(options);
+      await monitoring.initialize();
+      const authority = {
+        basis: { kind: 'message' as const, messageId: message, quote: 'Keep monitoring' },
+        instructionRevision: {},
+      };
+      await transaction(
+        (client) => monitoring.configure(client, id, { renewal: 'ongoing' }, authority),
+        pool,
+      );
+      await transaction((client) => monitoring.record(client, id, 'source', 'fixture-read'), pool);
+      at = new Date('2035-01-10T12:00:00Z');
+      monitoring = createTaskMonitoring(options);
+      await monitoring.initialize();
+      const renewed = await transaction((client) => monitoring.eligible(client, id), pool);
+      assert.equal(renewed!.policy.lease_until.toISOString(), '2035-01-17T12:00:00.000Z');
+      assert.equal(
+        (await pool.query('SELECT count(*)::int AS n FROM task_monitoring_results')).rows[0].n,
+        1,
+      );
+      const other = createTaskMonitoring({ ...options, ownerId: 'another-owner' });
+      assert.equal(await other.get(pool, id), undefined);
+      await assert.rejects(
+        transaction(
+          (client) => other.configure(client, id, { renewal: 'ongoing' }, authority),
+          pool,
+        ),
+        /owner-started/,
+      );
+      await transaction(
+        (client) =>
+          monitoring.configure(
+            client,
+            id,
+            {
+              renewal: 'finite',
+              until: '2035-01-11T12:00:00Z',
+              limits: { requestsCycle: 12, cycleMs: 600_000 },
+            },
+            authority,
+          ),
+        pool,
+      );
+      at = new Date('2035-01-12T12:00:00Z');
+      await assert.rejects(
+        transaction((client) => monitoring.eligible(client, id), pool),
+        /expired/,
+      );
+      at = new Date('2035-01-10T12:00:00Z');
+      await pool.query("UPDATE tasks SET state='cancelled'");
+      await assert.rejects(
+        transaction((client) => monitoring.eligible(client, id), pool),
+        /stopped/,
+      );
+    } finally {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  },
+);
 
 test(
   'usage write failures preserve model outcomes and remain strict before new work',

@@ -11,6 +11,8 @@ Quick answers, simple lookups, status questions and short work in your connected
 
 ## The architecture
 
+Bounded monitoring keeps its policy beside the existing task. The policy distinguishes finite owner authority from an ongoing instruction and a seven-day execution lease. Renewing an authorised lease preserves resource accounting and saved result identities. Limits are configurable pilot values; metered API permission starts at zero. The policy store alone does not enable automatic execution or grant permission to connected accounts.
+
 ```mermaid
 flowchart TD
   owner([Owner]) <--> chat[One conversation<br/>Web · Telegram · WhatsApp]
