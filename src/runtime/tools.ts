@@ -1,4 +1,4 @@
-import { monitoringResultInput } from '../shared/task-monitoring.ts';
+import { monitoringInput, monitoringResultInput } from '../shared/task-monitoring.ts';
 import { isEnterKey } from '../shared/browser-keys.ts';
 import {
   Kind,
@@ -842,7 +842,7 @@ export const toolDefinitions = {
   ),
   task: defineTool(
     'task',
-    'Start or control saved work so chat stays fast and free. Keep only direct answers, trivial single-step lookups and status questions in chat; start a task right away on your first step for research, comparisons, recommendations, multi-source web/browser/app work, deliverables, outside waits or tracked work, without asking for an execution mode or doing preliminary searches first. start {title,doneWhen,message,now?,request?,key?,brief?,steps?,model?} starts one goal: message is one short, natural user-facing ack shown in chat (never the full brief); brief/doneWhen stay concise (2–4 short lines of goal, constraints, URLs/IDs); model only when asked. Start independent goals side by side in the same step, each with request set to its owner message; reuse related tasks via a stable key. update {id,title?,now?,steps?,stepIndex?,waitingFor?,nextCheck?,wakeCheck?} updates progress and title when a correction changes the goal; attach wakeCheck {kind:"url_change"|"file_exists",target,intervalMinutes?} with nextCheck so the server only wakes you when state actually changes. finish {id,status,result,verified?} closes your task with a short verified note when cancelling or not delivering via send_message {intent:"final"}. list shows open tasks. reply {ids,request?,retry?} forwards owner updates/corrections to an open task, or with retry:true resumes a recently finished task in taskLedger so it keeps its browser session and context when the owner continues or adjusts that work. request is required once multiple owner messages arrive during a turn. stop {id} stops one task; stop {} stops all background work, keeping schedules. A task brief grants no permission. nextCheck saves an automatic checkpoint for this open task: end the run, then resume the same session when due. Active turns and unanswered questions block checks. Recheck evidence, stay within owner limits, and finish when done. See schedules-and-watches.',
+    'Start or control saved work so chat stays fast and free. Keep only direct answers, trivial single-step lookups and status questions in chat; start a task right away on your first step for research, comparisons, recommendations, multi-source web/browser/app work, deliverables, outside waits or tracked work, without asking for an execution mode or doing preliminary searches first. start {title,doneWhen,message,now?,request?,key?,brief?,steps?,model?} starts one goal: message is one short, natural user-facing ack shown in chat (never the full brief); brief/doneWhen stay concise (2–4 short lines of goal, constraints, URLs/IDs); model only when asked. Start independent goals side by side in the same step, each with request set to its owner message; reuse related tasks via a stable key. update {id,title?,now?,steps?,stepIndex?,waitingFor?,nextCheck?,wakeCheck?} updates progress and title when a correction changes the goal; attach wakeCheck {kind:"url_change"|"file_exists",target,intervalMinutes?} with nextCheck so the server only wakes you when state actually changes. finish {id,status,result,verified?} closes your task with a short verified note when cancelling or not delivering via send_message {intent:"final"}. list shows open tasks. reply {ids,request?,retry?} forwards owner updates/corrections to an open task, or with retry:true resumes a recently finished task in taskLedger so it keeps its browser session and context when the owner continues or adjusts that work. request is required once multiple owner messages arrive during a turn. stop {id} stops one task; stop {} stops all background work, keeping schedules. A task brief grants no permission. For ongoing monitoring, start with monitoring {renewal:"ongoing"|"finite",profile?:"standard"|"research",until?}; read schedules-and-watches for monitor controls and result identities. nextCheck saves an automatic checkpoint for this open task: end the run, then resume the same session when due. Active turns and unanswered questions block checks. Recheck evidence, stay within owner limits, and finish when done. See schedules-and-watches.',
     Type.Union([
       Type.Object({ action: Type.Literal('list') }, { additionalProperties: false }),
       Type.Object(
@@ -861,6 +861,12 @@ export const toolDefinitions = {
       Type.Object(
         {
           action: Type.Literal('start'),
+          monitoring: Type.Optional(
+            modelInput(
+              'InitialMonitoring',
+              monitoringInput.pick({ renewal: true, until: true, profile: true }),
+            ),
+          ),
           title: Type.String({ minLength: 1 }),
           key: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
           message: Type.Optional(Type.String({ minLength: 1 })),
@@ -899,7 +905,7 @@ export const toolDefinitions = {
               Type.Null(),
               Type.Object(
                 {
-                  kind: literals(['url_change', 'file_exists']),
+                  kind: literals(['url_change', 'file_exists', 'source_change']),
                   target: Type.String({ minLength: 1, maxLength: 2000 }),
                   baseline: Type.Optional(Type.String({ maxLength: 256 })),
                   intervalMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440 })),
@@ -908,6 +914,28 @@ export const toolDefinitions = {
               ),
             ]),
           ),
+        },
+        { additionalProperties: false },
+      ),
+      Type.Object(
+        {
+          action: Type.Literal('monitor'),
+          id: Type.Optional(uuid),
+          operation: literals(['configure', 'pause', 'resume', 'checkpoint', 'status', 'sources']),
+          policy: Type.Optional(
+            Type.Object(
+              {
+                renewal: Type.Optional(literals(['finite', 'ongoing'])),
+                until: Type.Optional(Type.Union([taskNextCheck, Type.Null()])),
+                profile: Type.Optional(literals(['standard', 'research'])),
+                sources: Type.Optional(Type.Array(Type.String({ maxLength: 2000 }))),
+                urgentUntil: Type.Optional(Type.Union([taskNextCheck, Type.Null()])),
+                limits: Type.Optional(Type.Record(Type.String(), Type.Number())),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+          nextCheck: Type.Optional(Type.Union([taskNextCheck, Type.Null()])),
         },
         { additionalProperties: false },
       ),

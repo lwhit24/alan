@@ -301,6 +301,7 @@ export function createLedger({
   const pastLimit = new AsyncLocalStorage<true>();
   const ownerReply = new AsyncLocalStorage<true>();
   const preparation = new AsyncLocalStorage<{ id: string; closed?: boolean }>();
+  let monitoringTurn: ((turnId: string) => Promise<boolean>) | undefined;
   let preparationDeclined: { month: number; maximumUsd: number } | undefined;
   let monitoringBudget:
     | ((
@@ -759,6 +760,8 @@ export function createLedger({
             'Automatic preparation cannot reserve the cost of speech generation. Ask for the audio in chat.',
           );
         if (await limitReached()) throw new Error(spendingLimitReached);
+        const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
+        if (turnId) await monitoringBudget?.(turnId, null, { billing: 'api', maximumTokens: 1 });
         try {
           return await base.synthesize(
             text,
@@ -830,6 +833,7 @@ export function createLedger({
 
   async function checkIn(sessionId: string, turnId: string) {
     await flushUsage();
+    const monitored = (await monitoringTurn?.(turnId)) ?? false;
     const [{ taskUsd }, spent] = await Promise.all([
       limits(),
       pool.query(
@@ -838,19 +842,24 @@ export function createLedger({
              WHERE t.owner_id=$1 AND t.session_id=$2 AND t.source IN ('user','task')
                AND (t.created_at,t.id)<=(c.created_at,c.id)
            ORDER BY t.created_at DESC,t.id DESC LIMIT 1
-         ) SELECT COALESCE(sum(COALESCE(cost_usd,(details->>'estimateUsd')::float8)),0)::float8 AS spent,
+         ) SELECT COALESCE(sum(CASE WHEN $4 THEN cost_usd ELSE COALESCE(cost_usd,(details->>'estimateUsd')::float8) END),0)::float8 AS spent,
            COALESCE(sum((details->>'estimateUsd')::float8) FILTER (WHERE cost_usd IS NULL),0)::float8 AS plan
          FROM model_usage m LEFT JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id
          WHERE m.owner_id=$1 AND COALESCE(m.session_id,t.session_id)=$2
            AND (m.created_at>=COALESCE((SELECT created_at FROM boundary),'-infinity')
              OR m.turn_id=(SELECT id FROM boundary))`,
-        [ownerId, sessionId, turnId],
+        [ownerId, sessionId, turnId, monitored],
       ),
     ]);
     const { spent: spentUsd, plan: planUsd } = spent.rows[0];
     return taskUsd === null
       ? undefined
-      : { budgetUsd: taskUsd, spentUsd, ...(planUsd > 0 ? { planUsd } : {}) };
+      : {
+          budgetUsd: taskUsd,
+          spentUsd,
+          ...(monitored ? { includePlanEstimate: false } : {}),
+          ...(planUsd > 0 ? { planUsd } : {}),
+        };
   }
 
   async function attributeMediaUsage(client: PoolClient, ids: string[], turnId: string) {
@@ -1512,8 +1521,12 @@ export function createLedger({
   return {
     initialize,
     reserve,
-    setMonitoringBudget: (admit: NonNullable<typeof monitoringBudget>) => {
+    setMonitoringBudget: (
+      admit: NonNullable<typeof monitoringBudget>,
+      monitored?: typeof monitoringTurn,
+    ) => {
       monitoringBudget = admit;
+      monitoringTurn = monitored;
     },
     withPreparation,
     preparationLimit,

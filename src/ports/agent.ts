@@ -168,7 +168,12 @@ export interface RuntimeContext {
   memory?: string;
   memoryBrief?: MemoryBrief;
   learnedSkills?: Array<{ name: string; description: string }>;
-  checkIn?: { budgetUsd: number; spentUsd: number; planUsd?: number };
+  checkIn?: {
+    budgetUsd: number;
+    spentUsd: number;
+    planUsd?: number;
+    includePlanEstimate?: boolean;
+  };
   spendingLimitReached?: { monthlyUsd: number };
   previousFailure?: string;
   withdrawnRequest?: 'stopped' | 'failed';

@@ -1,3 +1,4 @@
+import { monitoringInput } from '../shared/task-monitoring.ts';
 import { transaction } from './transaction.ts';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1166,7 +1167,43 @@ async function initializeApplication(
     analytics: captureAnalytics,
     refresh,
     clearBrowser: (id) => adapters.computer.clear(id),
-    evaluateWakeCheck: async (threadId, taskId, check) => {
+    monitoringSources: (client) => observations.sources(client),
+    monitoring: {
+      ...z
+        .object({
+          defaults: monitoringInput.shape.limits,
+          ownerLimits: monitoringInput.shape.limits,
+        })
+        .strict()
+        .parse(JSON.parse(process.env.NOD_MONITORING_LIMITS ?? '{}')),
+      bindings: async (sources, client) => {
+        const available = await observations.sources(client);
+        return Object.fromEntries(
+          sources.map((source) => {
+            if (/^https:\/\//.test(source) && !/https:\/\/[^/]*@/.test(source))
+              return [source, 'public-url'];
+            const bound = available.find((item) => item.id === source && item.readable);
+            if (!bound) throw new Error('A monitored source is unavailable.');
+            return [source, bound.revision];
+          }),
+        );
+      },
+    },
+    evaluateWakeCheck: async (threadId, taskId, check, monitored) => {
+      if (check.kind === 'source_change') {
+        const source = (await observations.sources()).find(
+          (item) => item.id === check.target && item.readable,
+        );
+        if (!source) throw new Error('The monitored source is unavailable.');
+        const token = check.target.startsWith('connections:')
+          ? await integrations.watchState([check.target.slice(12)])
+          : source.changeToken;
+        if (!token) throw new Error('This source has no available deterministic change signal.');
+        const baseline = createHash('sha256')
+          .update(source.revision + token)
+          .digest('hex');
+        return { changed: Boolean(check.baseline && check.baseline !== baseline), baseline };
+      }
       if (check.kind === 'file_exists') {
         const taskRoot = resolve(dataRoot, 'workspaces', threadId, 'tasks', taskId);
         const full = resolve(taskRoot, check.target);
@@ -1194,6 +1231,7 @@ async function initializeApplication(
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) {
+        if (monitored) throw new Error(`The monitored source returned HTTP ${response.status}.`);
         const fingerprint = `http:${response.status}`;
         if (!check.baseline || check.baseline === fingerprint)
           return { changed: false, baseline: fingerprint };
@@ -1234,13 +1272,20 @@ async function initializeApplication(
       };
     },
     onTaskDone: (taskId) => {
-      if (options.workers !== false) void procedureCurator.enqueue(taskId);
+      if (options.workers !== false)
+        void tasks.monitoring
+          .get(pool, taskId)
+          .then((policy) => {
+            if (!policy) return procedureCurator.enqueue(taskId);
+          })
+          .catch((error) => logFailure('procedure_monitoring_guard', error));
     },
     ...(adapters.models
       ? { validateModel: (choice: ModelSelection) => adapters.models!.validateChoice(choice) }
       : {}),
   });
   await tasks.initialize();
+  ledger.setMonitoringBudget(tasks.requestBudget, tasks.isMonitoringTurn);
   async function describeModelChoice(input: Record<string, unknown>) {
     const models = adapters.models;
     if (!models) return undefined;
@@ -2222,9 +2267,11 @@ async function initializeApplication(
                 ?.catch((error) => logFailure('proactivity_wake', error));
             });
         const traces = adapters.traces;
-        return traces
-          ? traces.captureTurn(turnId, () => traces.withTurn({ turnId, sessionId }, observe))
-          : observe();
+        return ledger.withTurn(turnId, () =>
+          traces
+            ? traces.captureTurn(turnId, () => traces.withTurn({ turnId, sessionId }, observe))
+            : observe(),
+        );
       },
       consumers,
       artifacts,
@@ -2314,9 +2361,70 @@ async function initializeApplication(
       learnedSkills: learnedSkills.index,
       taskContext: tasks.context,
       settleTask: tasks.settle,
+      saveTaskResult: tasks.saveMonitoringResult,
       taskLedger: tasks.read,
       task: async (turn, raw, sourceMessageId, priorMessageId, priorHandoff, sourcePrompt) => {
         const request = raw as { action?: unknown; model?: unknown } | undefined;
+        const monitoringRequest = raw as {
+          action?: string;
+          monitoring?: Record<string, unknown>;
+          operation?: string;
+          id?: string;
+          policy?: { limits?: { apiUsd?: number } };
+        };
+        let monitoringAuthority;
+        if (
+          monitoringRequest.monitoring ||
+          (monitoringRequest.action === 'monitor' &&
+            !['status', 'sources'].includes(monitoringRequest.operation ?? ''))
+        ) {
+          const current = (
+            await pool.query('SELECT source,proactive FROM turns WHERE id=$1 AND owner_id=$2', [
+              turn.turnId,
+              ownerId,
+            ])
+          ).rows[0];
+          if (!sourceMessageId || current?.proactive || !['user', 'task'].includes(current?.source))
+            throw new Error('A background checkpoint cannot grant or widen monitoring authority.');
+          const before = monitoringRequest.id
+            ? await tasks.monitoring.get(pool, monitoringRequest.id)
+            : undefined;
+          const args = {
+            operation: monitoringRequest.operation ?? 'start',
+            task: monitoringRequest.id,
+            policy: monitoringRequest.monitoring ?? monitoringRequest.policy,
+            before: before
+              ? {
+                  renewal: before.renewal,
+                  until: before.until_at,
+                  sources: before.sources,
+                  limits: before.limits,
+                }
+              : null,
+          };
+          const verdict = await trust.check(turn, 'NOD_task_monitoring', args);
+          if (verdict.confirm)
+            throw new Error(
+              'The owner did not authorise this monitoring change. Ask about the exact objective or restriction first.',
+            );
+          const apiUsd =
+            monitoringRequest.policy?.limits?.apiUsd ??
+            (monitoringRequest.monitoring?.limits as { apiUsd?: number } | undefined)?.apiUsd ??
+            0;
+          if (apiUsd > 0) {
+            const paid = await trust.check(turn, 'NOD_task_monitoring_api_budget', {
+              task: monitoringRequest.id,
+              weeklyUsd: apiUsd,
+            });
+            if (paid.confirm)
+              throw new Error('Paid API expenditure needs explicit owner authorisation.');
+          }
+          monitoringAuthority = {
+            basis: verdict.basis,
+            instructionRevision: verdict.instructionRevision,
+            ...(apiUsd > 0 ? { apiUsd, apiRules: verdict.instructionRevision.rules ?? '' } : {}),
+          };
+        }
         if (request?.action === 'start' && request.model) {
           const current = (
             await pool.query<{ proactive: boolean; chat: boolean }>(
@@ -2347,6 +2455,7 @@ async function initializeApplication(
             priorMessageId,
             priorHandoff,
             sourcePrompt,
+            monitoringAuthority,
           );
         }
         return tasks.execute(
@@ -2356,6 +2465,7 @@ async function initializeApplication(
           priorMessageId,
           priorHandoff,
           sourcePrompt,
+          monitoringAuthority,
         );
       },
       startTurn: async (turn) => {
@@ -2363,6 +2473,7 @@ async function initializeApplication(
         if (origin?.source === 'schedule')
           validateScheduledInstructions(origin.scheduleInstruction);
         await tasks.inherit(turn);
+        await tasks.monitoringTurn(turn);
       },
       connections: async (...args) => {
         const result = await integrations.manageConnections(...args);
@@ -3046,6 +3157,7 @@ async function initializeApplication(
     }
   }
   await startThreadConsumers?.();
+  await tasks.wakeDue();
   await onboardingSuggestions.initialize();
   if (adapters.model.configured)
     void admission.run(integrations.resumeWritingStyle)?.catch(() => {});

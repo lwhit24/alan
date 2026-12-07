@@ -396,3 +396,83 @@ test(
     assert.deepEqual(await nod.violations(), []);
   },
 );
+
+test(
+  'end to end, a monitored objective renews after a process restart and delivers a stable finding once',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 120_000 },
+  async (t) => {
+    const nod = await startNod({ checker: true });
+    t.after(() => nod.close());
+    await nod.send('Analyse every Liverpool match an hour after full time.');
+    await nod.settle();
+    const [task] = await nod.query<{
+      id: string;
+      session_id: string;
+      next_check: Date;
+      state: string;
+    }>(
+      "SELECT id,session_id,next_check,state FROM tasks WHERE title='Synthetic monitored research'",
+    );
+    assert.ok(task?.next_check);
+    assert.equal(task.state, 'open');
+    assert.equal(
+      (await nod.query("SELECT 1 FROM task_monitoring WHERE state='active' AND renewal='ongoing'"))
+        .length,
+      1,
+    );
+    await nod.release('monitor-result-ready');
+    const due = async () => {
+      await nod.query(
+        "UPDATE task_monitoring_results SET created_at=created_at-interval '2 minutes' WHERE kind IN ('cycle','request')",
+      );
+      await nod.query("UPDATE tasks SET next_check=now()-interval '1 minute' WHERE id=$1", [
+        task.id,
+      ]);
+      await nod.query("UPDATE task_monitoring SET lease_until=now()-interval '1 minute'");
+      await nod.crash();
+      await nod.restart();
+    };
+    await due();
+    await nod.until(
+      async () =>
+        (await nod.query("SELECT 1 FROM messages WHERE text='Synthetic monitored finding'"))
+          .length === 1,
+    );
+    await nod.settle();
+    assert.equal(
+      (await nod.query('SELECT 1 FROM task_monitoring WHERE lease_until>now()')).length,
+      1,
+    );
+    assert.equal(
+      (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='result'")).length,
+      1,
+    );
+    const before = (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='cycle'"))
+      .length;
+    await due();
+    await nod.until(
+      async () =>
+        (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='cycle'")).length >
+        before,
+    );
+    await nod.settle();
+    assert.equal(
+      (await nod.query("SELECT 1 FROM messages WHERE text='Synthetic monitored finding'")).length,
+      1,
+    );
+    assert.deepEqual(
+      await nod.query('SELECT id,session_id,state FROM tasks WHERE id=$1', [task.id]),
+      [{ id: task.id, session_id: task.session_id, state: 'open' }],
+    );
+    await nod.stopTask(task.id);
+    const stopped = (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='cycle'"))
+      .length;
+    await due();
+    await nod.settle();
+    assert.equal(
+      (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='cycle'")).length,
+      stopped,
+    );
+    assert.equal((await nod.query("SELECT 1 FROM turns WHERE status='failed'")).length, 0);
+  },
+);

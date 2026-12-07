@@ -387,7 +387,9 @@ export function createAgentRuntime(dependencies: {
             ? event.usage
             : undefined;
       if (usage) {
-        checkInSpent += usage.costUsd ?? usage.estimateUsd ?? 0;
+        checkInSpent +=
+          usage.costUsd ??
+          (context.checkIn?.includePlanEstimate === false ? 0 : (usage.estimateUsd ?? 0));
         if (usage.costUsd == null) checkInPlan += usage.estimateUsd ?? 0;
       }
     };

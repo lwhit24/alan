@@ -51,7 +51,9 @@ const requestData = (text: string) => {
   }
 };
 
-function scriptedReply(messages: Entry[]) {
+const monitoringInstruction = 'Analyse every Liverpool match an hour after full time.';
+
+function scriptedReply(messages: Entry[], directory: string) {
   const finished = messages.findLastIndex(
     (entry) => entry.role === 'assistant' && entry.stopReason === 'stop',
   );
@@ -81,6 +83,26 @@ function scriptedReply(messages: Entry[]) {
   });
   if (task) {
     const instruction = pending.map((request) => request.text).join(' / ');
+    if (
+      instruction.includes(monitoringInstruction) ||
+      instruction.includes('This monitored check is due')
+    ) {
+      if (calls.some((call) => call.includes('Monitoring cycle fixture'))) return { text: '' };
+      const ready = existsSync(gate(directory, 'monitor-result-ready'));
+      return {
+        call: {
+          name: 'codemode',
+          arguments: {
+            code: `
+const status = await tools.task({action:'monitor',operation:'status',id:${JSON.stringify(task.id)}});
+if (!JSON.stringify(status).includes('fixture.example.test')) await tools.task({action:'monitor',operation:'configure',id:${JSON.stringify(task.id)},policy:{sources:['https://fixture.example.test']}});
+${ready ? "await tools.send_message({text:'Synthetic monitored finding',intent:'update',result:{source:'https://fixture.example.test',event:'synthetic-match-1',kind:'analysis',revision:'original'}});" : ''}
+await tools.task({action:'update',id:${JSON.stringify(task.id)},nextCheck:${JSON.stringify(new Date(Date.now() + 3_600_000).toISOString())},now:'Monitoring cycle fixture'});
+`,
+          },
+        },
+      };
+    }
     if (instruction.includes('pause-all') && !calls.some((call) => call.includes('schedule_pause')))
       return {
         call: {
@@ -154,6 +176,19 @@ for (const id of ids) await tools.nod({ action: 'schedule_pause', args: { id } }
     return {
       hold: unacknowledged.text.startsWith('hold:') ? unacknowledged.text : undefined,
       call: tool('react_to_message', { messageId: unacknowledged.id, reaction: '👍' }),
+    };
+  const monitoring = pending.find((request) => request.text === monitoringInstruction);
+  if (monitoring && !calls.some((call) => call.includes('\\"start\\"')))
+    return {
+      call: tool('task', {
+        action: 'start',
+        title: 'Synthetic monitored research',
+        message: 'Monitoring the requested matches.',
+        doneWhen: 'The owner stops the ongoing objective',
+        now: 'Discovering events',
+        request: monitoring.id,
+        monitoring: { renewal: 'ongoing', profile: 'research' },
+      }),
     };
   const unstarted = pending.find(
     (request) =>
@@ -239,6 +274,14 @@ async function serve() {
       const index = said.findLastIndex(
         (message) => message.canAuthorize !== false && /^pause my synthetic/i.test(message.text),
       );
+      if (input.action.name === 'NOD_task_monitoring') {
+        const owner = said.findLastIndex(
+          (message) => message.canAuthorize !== false && message.text === monitoringInstruction,
+        );
+        return owner >= 0
+          ? { run: true, source: `message:${owner}`, because: said[owner]!.text }
+          : { run: false };
+      }
       return input.action.name === 'NOD_schedule_pause' && index >= 0
         ? { run: true, source: `message:${index}`, because: said[index]!.text }
         : { run: false };
@@ -259,7 +302,7 @@ async function serve() {
             const startedAt = new Date().toISOString();
             const stream = createAssistantMessageEventStream();
             void (async () => {
-              const next = scriptedReply(request.messages as Entry[]);
+              const next = scriptedReply(request.messages as Entry[], directory);
               const signal = (streamOptions as { signal?: AbortSignal } | undefined)?.signal;
               if (next.hold && !(await waitForGate(gate(directory, next.hold), signal))) {
                 const aborted = fauxAssistantMessage('', { stopReason: 'aborted' });

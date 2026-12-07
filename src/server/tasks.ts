@@ -4,7 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Task, TaskDetail, TaskStatus } from '../shared/contracts.ts';
 import type { ModelSelection, WorkKind } from '../shared/models.ts';
-import { createTaskMonitoring } from './task-monitoring.ts';
+import {
+  createTaskMonitoring,
+  MonitoringLimitError,
+  type MonitoringAuthority,
+} from './task-monitoring.ts';
+import { monitoringInput, monitoringPatchInput } from '../shared/task-monitoring.ts';
+import type { ModelAccess } from '../ports/models.ts';
 import { modelSelectionInput } from './models.ts';
 import { recordedAction, toolTitle } from './action-presentation.ts';
 import { workspaceCommandsSql, workspaceCommand } from './workspace-commands.ts';
@@ -41,7 +47,7 @@ import {
   taskMessageSql,
 } from './turn-chain.ts';
 import { resemblesTaskAcknowledgement } from '../shared/task-ack.ts';
-import { bareConfirmationAnswer } from './owner-instructions.ts';
+import { bareConfirmationAnswer, validateInstructionRevision } from './owner-instructions.ts';
 
 const now = z.string().trim().min(1);
 const waits = z.array(
@@ -50,7 +56,7 @@ const waits = z.array(
 const nextCheck = z.iso.datetime({ offset: true }).nullable();
 const wakeCheck = z
   .object({
-    kind: z.enum(['url_change', 'file_exists']),
+    kind: z.enum(['url_change', 'file_exists', 'source_change']),
     target: z.string().trim().min(1).max(2000),
     baseline: z.string().max(256).optional(),
     intervalMinutes: z.number().int().min(1).max(1440).optional(),
@@ -71,6 +77,7 @@ const input = z.discriminatedUnion('action', [
   z
     .object({
       action: z.literal('start'),
+      monitoring: monitoringInput.optional(),
       title: z.string().trim().min(1),
       key: z.string().trim().min(1).max(200).optional(),
       message: z.string().trim().min(1).optional(),
@@ -94,6 +101,15 @@ const input = z.discriminatedUnion('action', [
       waitingFor: waits.optional(),
       nextCheck: nextCheck.optional(),
       wakeCheck: wakeCheck.nullable().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('monitor'),
+      id: z.uuid().optional(),
+      operation: z.enum(['configure', 'pause', 'resume', 'checkpoint', 'status', 'sources']),
+      policy: monitoringPatchInput.optional(),
+      nextCheck: nextCheck.optional(),
     })
     .strict(),
   z
@@ -182,8 +198,14 @@ export function createTasks(options: {
     threadId: string,
     taskId: string,
     check: z.infer<typeof wakeCheck>,
+    monitored?: boolean,
   ) => Promise<{ changed: boolean; baseline?: string; summary?: string }>;
   onTaskDone?: (taskId: string) => void;
+  monitoringSources?: (
+    client?: PoolClient,
+  ) => Promise<
+    Array<{ id: string; label: string; revision: string; readable: boolean; changeToken?: string }>
+  >;
   now?: () => Date;
   monitoring?: Omit<Parameters<typeof createTaskMonitoring>[0], 'pool' | 'ownerId' | 'now'>;
 }) {
@@ -534,12 +556,99 @@ export function createTasks(options: {
     priorMessageId?: string,
     priorHandoff = false,
     sourcePrompt?: string,
+    authority?: MonitoringAuthority,
   ) {
     const request = input.parse(raw);
     if (request.action === 'list') return { tasks: await read(client) };
     const current = (
       await client.query('SELECT * FROM turns WHERE id=$1 AND owner_id=$2', [turn.turnId, ownerId])
     ).rows[0];
+    if (request.action === 'monitor') {
+      if (request.operation === 'sources') return options.monitoringSources?.(client) ?? [];
+      if (!request.id) throw failure('Choose the monitored task.');
+      const policy = await monitoring.get(client, request.id);
+      if (request.operation === 'status')
+        return policy
+          ? {
+              state: policy.state,
+              renewal: policy.renewal,
+              until: policy.until_at,
+              leaseUntil: policy.lease_until,
+              limits: policy.limits,
+              sources: policy.sources,
+            }
+          : { monitoring: null };
+      if (
+        !authority ||
+        current.proactive ||
+        !['user', 'task'].includes(current.source) ||
+        !sourceMessageId
+      )
+        throw failure(
+          'Monitoring authority and controls require an owner instruction, not a background checkpoint.',
+        );
+      if (authority.basis.kind === 'read')
+        throw failure('Monitoring controls require owner authority.');
+      await validateInstructionRevision(client, ownerId, authority.instructionRevision);
+      if (request.operation === 'configure') {
+        if (!request.policy) throw failure('Supply the monitoring policy changes.');
+        await monitoring.configure(client, request.id, request.policy, authority);
+        if (current.task_id === request.id)
+          await client.query(
+            `UPDATE task_monitoring_results r
+          SET detail=jsonb_set(detail,'{revision}',to_jsonb(m.revision)) FROM task_monitoring m
+          WHERE m.owner_id=$1 AND m.task_id=$2 AND r.owner_id=m.owner_id AND r.task_id=m.task_id
+          AND r.kind='cycle' AND r.turn_id=$3`,
+            [ownerId, request.id, turn.turnId],
+          );
+      } else if (request.operation === 'checkpoint') {
+        if (request.nextCheck === undefined)
+          throw failure('Supply a timestamp or null to change this checkpoint.');
+        await monitoring.checkpoint(client, request.id, request.nextCheck);
+        await client.query(
+          `UPDATE tasks SET next_check=$3,wake_check=CASE WHEN $3::timestamptz IS NULL THEN NULL ELSE wake_check END
+          WHERE owner_id=$1 AND id=$2 AND state='open'`,
+          [ownerId, request.id, request.nextCheck],
+        );
+      } else
+        await monitoring.control(
+          client,
+          request.id,
+          request.operation === 'pause' ? 'pause' : 'resume',
+          authority,
+        );
+      if (request.operation !== 'checkpoint') {
+        const affected = await client.query(
+          `UPDATE turns SET status='cancelled',finished_at=now()
+          WHERE owner_id=$1 AND session_id=(SELECT session_id FROM tasks WHERE owner_id=$1 AND id=$2)
+          AND id<>$3 AND status IN ('queued','running','waiting') RETURNING id`,
+          [ownerId, request.id, turn.turnId],
+        );
+        await client.query(
+          "UPDATE card_interactions SET status='cancelled',updated_at=now() WHERE owner_id=$1 AND turn_id=ANY($2::uuid[]) AND status='open'",
+          [ownerId, affected.rows.map((row) => row.id)],
+        );
+        afterCommit(client, () => abortTurns(affected.rows.map((row) => row.id)));
+      }
+      const updated = await monitoring.get(client, request.id);
+      if (updated?.state === 'active') {
+        await ensureMonitoringCheckpoint(client, request.id);
+        const at = await monitoring.clock(client);
+        await client.query(
+          `UPDATE tasks SET next_check=CASE WHEN next_check<$3 THEN $3 ELSE next_check END
+          WHERE owner_id=$1 AND id=$2`,
+          [ownerId, request.id, new Date(at.getTime() + 60_000)],
+        );
+        const next = (
+          await client.query('SELECT next_check FROM tasks WHERE id=$1 AND owner_id=$2', [
+            request.id,
+            ownerId,
+          ])
+        ).rows[0]?.next_check;
+        if (next) await wakeThreadAt(client, next);
+      }
+      return { state: updated?.state, limits: updated?.limits, leaseUntil: updated?.lease_until };
+    }
     if (request.action === 'reply') {
       if (current.task_id || current.session_id !== turn.threadId || !sourceMessageId)
         throw failure('Only the main chat can send owner updates to tasks.');
@@ -651,6 +760,13 @@ export function createTasks(options: {
           model ? JSON.stringify(model) : null,
         ],
       );
+      if (request.monitoring) {
+        if (!authority || current.proactive)
+          throw failure('Monitoring needs checked owner authority.');
+        await monitoring.configure(client, id, request.monitoring, authority);
+        if (request.nextCheck === null) await monitoring.checkpoint(client, id, null);
+        await ensureMonitoringCheckpoint(client, id);
+      }
       if (independent) {
         const source = (
           await client.query(
@@ -690,11 +806,33 @@ export function createTasks(options: {
               'wakeCheck url_change requires a public HTTPS URL without embedded credentials.',
             );
         } else if (
-          request.wakeCheck.target.startsWith('/') ||
-          request.wakeCheck.target.split(/[\\/]/).includes('..')
+          request.wakeCheck.kind === 'file_exists' &&
+          (request.wakeCheck.target.startsWith('/') ||
+            request.wakeCheck.target.split(/[\\/]/).includes('..'))
         ) {
           throw failure('wakeCheck file_exists requires a relative path inside the task folder.');
         }
+      }
+      if (
+        request.action === 'update' &&
+        request.wakeCheck &&
+        request.wakeCheck.kind !== 'file_exists'
+      ) {
+        const grant = await monitoring.get(client, id);
+        if (!grant && request.wakeCheck.kind === 'source_change')
+          throw failure('Connected-source prechecks require a monitoring grant.');
+        const target = request.wakeCheck.target;
+        if (
+          grant &&
+          !grant.sources.some(
+            (source) =>
+              source === target ||
+              (source.startsWith('https://') &&
+                target.startsWith('https://') &&
+                new URL(source).origin === new URL(target).origin),
+          )
+        )
+          throw failure('The precheck source is outside this monitoring grant.');
       }
       if (
         request.action === 'update' &&
@@ -755,6 +893,98 @@ export function createTasks(options: {
     return (await read(client, { id, closed: true }))[0];
   }
 
+  async function ensureMonitoringCheckpoint(client: PoolClient, id: string) {
+    const policy = await monitoring.get(client, id);
+    if (!policy || policy.state !== 'active' || policy.checkpoint_cleared) return;
+    const at = await monitoring.clock(client);
+    const next = new Date(
+      Math.min(
+        at.getTime() + Math.max(policy.limits.cycleMs + 60_000, 900_000),
+        policy.until_at?.getTime() ?? Infinity,
+      ),
+    );
+    const updated = await client.query(
+      `UPDATE tasks SET next_check=$3 WHERE id=$1 AND owner_id=$2
+      AND state='open' AND next_check IS NULL RETURNING next_check`,
+      [id, ownerId, next],
+    );
+    if (updated.rowCount) await wakeThreadAt(client, next);
+  }
+  async function holdMonitoring(
+    client: PoolClient,
+    row: { id: string; turn_id: string },
+    threadId: string,
+    error: unknown,
+  ) {
+    const policy = await monitoring.get(client, row.id);
+    if (!policy || policy.task_state !== 'open') return;
+    const reason = error instanceof Error ? error.message : 'Monitoring admission failed.';
+    const at = await monitoring.clock(client);
+    const candidate =
+      error instanceof MonitoringLimitError
+        ? (error.retryAt ??
+          (/API|price bound|token bound/.test(reason) ? null : new Date(at.getTime() + 900_000)))
+        : null;
+    const saved = (
+      await client.query('SELECT next_check FROM tasks WHERE owner_id=$1 AND id=$2', [
+        ownerId,
+        row.id,
+      ])
+    ).rows[0]?.next_check as Date | null;
+    const retry =
+      candidate && !policy.checkpoint_cleared
+        ? new Date(
+            Math.min(
+              Math.max(candidate.getTime(), saved?.getTime() ?? 0),
+              policy.until_at?.getTime() ?? Infinity,
+            ),
+          )
+        : null;
+    const notice = await client.query(
+      `UPDATE task_monitoring SET held_reason=$3,
+      state=CASE WHEN $4::timestamptz IS NULL THEN CASE WHEN $3 LIKE '%expired%' THEN 'expired' ELSE 'paused' END ELSE state END
+      WHERE owner_id=$1 AND task_id=$2 AND held_reason IS DISTINCT FROM $3 RETURNING task_id`,
+      [ownerId, row.id, reason, retry],
+    );
+    await client.query(
+      `UPDATE tasks SET next_check=$3,now_text=$4 WHERE owner_id=$1 AND id=$2 AND state='open'`,
+      [ownerId, row.id, retry, reason],
+    );
+    if (!retry && reason.includes('expired'))
+      await client.query(
+        "UPDATE tasks SET state='cancelled',closed_at=now() WHERE owner_id=$1 AND id=$2 AND state='open'",
+        [ownerId, row.id],
+      );
+    if (retry) await wakeThreadAt(client, retry);
+    if (notice.rowCount)
+      await insertAssistantMessage(client, { turnId: row.turn_id, threadId }, reason);
+  }
+  async function resumeMonitoring(
+    client: PoolClient,
+    row: { id: string; turn_id: string; next_check: Date; generation: number },
+    threadId: string,
+  ) {
+    const key = `task-check:${row.id}:${row.next_check.getTime()}:${row.generation}`;
+    if (!(await monitoring.cycle(client, row.id, key, undefined, row.generation))) return false;
+    await client.query(
+      'UPDATE tasks SET next_check=NULL,wake_check=NULL WHERE id=$1 AND owner_id=$2',
+      [row.id, ownerId],
+    );
+    await resumeTurn(
+      row.turn_id,
+      key,
+      'This monitored check is due. Read current evidence, deliver stable results once, and save the next useful checkpoint. Finish only when the objective ends.',
+      false,
+      client,
+    );
+    const turn = (
+      await client.query('SELECT id FROM turns WHERE source_id=$1 AND owner_id=$2', [key, ownerId])
+    ).rows[0];
+    if (!turn) throw new Error('The admitted monitoring turn was not saved.');
+    await monitoring.linkCycle(client, row.id, key, turn.id);
+    await ensureMonitoringCheckpoint(client, row.id);
+    return true;
+  }
   async function resumeDue(threadId: string) {
     const { immediate, prechecks } = await transaction(async (client) => {
       if ((await lockThread(client)).id !== threadId) return { immediate: false, prechecks: [] };
@@ -763,22 +993,56 @@ export function createTasks(options: {
         turn_id: string;
         next_check: Date;
         wake_check: z.infer<typeof wakeCheck> | null;
+        generation: number | null;
       }>(
         `WITH due AS (
-           SELECT t.id,t.next_check,t.wake_check,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
+           SELECT t.id,t.next_check,t.wake_check,m.generation::integer,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
              ORDER BY u.started_at DESC NULLS LAST,u.created_at DESC,u.id DESC LIMIT 1) AS turn_id
-           FROM tasks t WHERE t.owner_id=$1 AND t.state='open' AND t.next_check<=COALESCE($3::timestamptz,now())
+           FROM tasks t LEFT JOIN task_monitoring m ON m.task_id=t.id AND m.owner_id=t.owner_id
+           WHERE (m.task_id IS NULL OR m.state='active') AND t.owner_id=$1 AND t.state='open' AND t.next_check<=COALESCE($3::timestamptz,now())
              AND (t.activity_key IS NULL OR NOT EXISTS (SELECT 1 FROM preferences p WHERE p.owner_id=t.owner_id AND p.proactive_paused))
              AND EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id AND u.thread_id=$2)
              AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
                AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))
          )
-         SELECT due.id,due.turn_id,due.next_check,due.wake_check FROM due`,
+         SELECT due.id,due.turn_id,due.next_check,due.wake_check,due.generation FROM due`,
         [ownerId, threadId, options.now?.() ?? null],
       );
       const plain: typeof rows = [];
       const withCheck: typeof rows = [];
       for (const row of rows) {
+        if (row.generation !== null) {
+          try {
+            if (row.wake_check && options.evaluateWakeCheck) {
+              const admitted = await monitoring.source(client, row.id, row.generation);
+              if (admitted) {
+                const next = new Date(
+                  admitted.at.getTime() +
+                    Math.max(admitted.intervalMs, (row.wake_check.intervalMinutes ?? 15) * 60_000),
+                );
+                await client.query('UPDATE tasks SET next_check=$3 WHERE id=$1 AND owner_id=$2', [
+                  row.id,
+                  ownerId,
+                  next,
+                ]);
+                await client.query(
+                  'UPDATE task_monitoring SET generation=generation+1 WHERE owner_id=$1 AND task_id=$2',
+                  [ownerId, row.id],
+                );
+                row.next_check = next;
+                row.generation++;
+                await wakeThreadAt(client, next);
+                withCheck.push(row);
+              }
+            } else if (
+              await resumeMonitoring(client, { ...row, generation: row.generation }, threadId)
+            )
+              plain.push(row);
+          } catch (error) {
+            await holdMonitoring(client, row, threadId, error);
+          }
+          continue;
+        }
         if (
           row.wake_check &&
           wakeCheck.safeParse(row.wake_check).success &&
@@ -787,12 +1051,13 @@ export function createTasks(options: {
           withCheck.push(row);
         else plain.push(row);
       }
-      if (plain.length) {
+      const legacy = plain.filter((row) => row.generation === null);
+      if (legacy.length) {
         await client.query(
           'UPDATE tasks SET next_check=NULL WHERE id=ANY($1::uuid[]) AND owner_id=$2',
-          [plain.map((row) => row.id), ownerId],
+          [legacy.map((row) => row.id), ownerId],
         );
-        for (const row of plain)
+        for (const row of legacy)
           await resumeTurn(
             row.turn_id,
             `task-check:${row.id}:${row.next_check.getTime()}`,
@@ -805,6 +1070,70 @@ export function createTasks(options: {
     }, pool);
     let resumed = immediate;
     for (const row of prechecks) {
+      if (row.generation !== null) {
+        let outcome: { changed: boolean; baseline?: string; summary?: string } | undefined;
+        let failed: unknown;
+        try {
+          outcome = await options.evaluateWakeCheck!(threadId, row.id, row.wake_check!, true);
+        } catch (error) {
+          failed = error;
+        }
+        const woke = await transaction(async (client) => {
+          if ((await lockThread(client)).id !== threadId) return false;
+          const current = await monitoring.get(client, row.id, true);
+          if (
+            !current ||
+            current.task_state !== 'open' ||
+            current.generation !== row.generation ||
+            current.state !== 'active'
+          )
+            return false;
+          if (failed) {
+            const count = Math.min(10, (row.wake_check?.failures ?? 0) + 1);
+            const at = await monitoring.clock(client);
+            const next = new Date(
+              at.getTime() +
+                Math.max(current.limits.sourceIntervalMs, Math.min(360, 5 * 2 ** count) * 60_000),
+            );
+            await client.query(
+              `UPDATE tasks SET next_check=$3,wake_check=$4 WHERE owner_id=$1 AND id=$2`,
+              [ownerId, row.id, next, JSON.stringify({ ...row.wake_check, failures: count })],
+            );
+            await wakeThreadAt(client, next);
+            if (count === 3)
+              await insertAssistantMessage(
+                client,
+                { turnId: row.turn_id, threadId },
+                'Monitoring source checks failed three times. Checks will retry with bounded backoff; no reasoning request was started.',
+              );
+            return false;
+          }
+          if (!outcome?.changed) {
+            await client.query(`UPDATE tasks SET wake_check=$3 WHERE owner_id=$1 AND id=$2`, [
+              ownerId,
+              row.id,
+              JSON.stringify({
+                ...row.wake_check,
+                failures: 0,
+                baseline: outcome?.baseline ?? row.wake_check?.baseline,
+              }),
+            ]);
+            return false;
+          }
+          try {
+            return await resumeMonitoring(
+              client,
+              { ...row, generation: row.generation! },
+              threadId,
+            );
+          } catch (error) {
+            await holdMonitoring(client, row, threadId, error);
+            return false;
+          }
+        }, pool);
+        resumed ||= woke;
+        continue;
+      }
       const parsedCheck = wakeCheck.parse(row.wake_check);
       let outcome: { changed: boolean; baseline?: string; summary?: string };
       let failedReason: string | undefined;
@@ -886,6 +1215,114 @@ export function createTasks(options: {
     await resumeDue((await transaction((client) => lockThread(client), pool)).id);
   }
 
+  async function monitoringTurn(turn: TurnRef) {
+    let refused = false;
+    await transaction(async (client) => {
+      await lockThread(client);
+      await withTurnLock(
+        turn.turnId,
+        async () => {
+          const row = (
+            await client.query('SELECT task_id FROM turns WHERE id=$1 AND owner_id=$2', [
+              turn.turnId,
+              ownerId,
+            ])
+          ).rows[0];
+          if (!row?.task_id) return;
+          try {
+            const admitted = await monitoring.begin(client, row.task_id, turn.turnId);
+            if (admitted) {
+              await ensureMonitoringCheckpoint(client, row.task_id);
+              afterCommit(client, () => {
+                const timer = setTimeout(() => abortTurns([turn.turnId]), admitted.remainingMs);
+                timer.unref();
+              });
+            }
+          } catch (error) {
+            await holdMonitoring(
+              client,
+              { id: row.task_id, turn_id: turn.turnId },
+              turn.threadId,
+              error,
+            );
+            await client.query(
+              "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND owner_id=$2",
+              [turn.turnId, ownerId],
+            );
+            afterCommit(client, () => abortTurns([turn.turnId]));
+            refused = true;
+          }
+        },
+        client,
+      );
+    }, pool);
+    if (refused) throw new DOMException('Monitoring admission refused.', 'AbortError');
+  }
+  async function isMonitoringTurn(turnId: string) {
+    return Boolean(
+      (
+        await pool.query(
+          `SELECT 1 FROM turns u JOIN tasks t ON t.owner_id=u.owner_id AND t.session_id=u.session_id
+      JOIN task_monitoring m ON m.owner_id=t.owner_id AND m.task_id=t.id WHERE u.id=$1 AND u.owner_id=$2`,
+          [turnId, ownerId],
+        )
+      ).rowCount,
+    );
+  }
+  async function requestBudget(
+    turnId: string,
+    maximum: Parameters<NonNullable<ModelAccess['reserve']>>[0],
+    bound: Parameters<NonNullable<ModelAccess['reserve']>>[1],
+  ) {
+    const row = (
+      await pool.query(
+        `SELECT t.id,u.thread_id FROM turns u JOIN tasks t ON t.session_id=u.session_id AND t.owner_id=u.owner_id
+      JOIN task_monitoring m ON m.task_id=t.id AND m.owner_id=t.owner_id WHERE u.id=$1 AND u.owner_id=$2`,
+        [turnId, ownerId],
+      )
+    ).rows[0];
+    if (!row) return false;
+    let failure: unknown;
+    const admitted = await transaction(async (client) => {
+      await lockThread(client);
+      return withTurnLock(
+        turnId,
+        async () => {
+          try {
+            return await monitoring.request(client, row.id, turnId, maximum, bound);
+          } catch (error) {
+            failure = error;
+            await holdMonitoring(client, { id: row.id, turn_id: turnId }, row.thread_id, error);
+            await client.query(
+              "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1 AND owner_id=$2",
+              [turnId, ownerId],
+            );
+            afterCommit(client, () => abortTurns([turnId]));
+            return false;
+          }
+        },
+        client,
+      );
+    }, pool);
+    if (failure) throw failure;
+    return admitted;
+  }
+  async function saveMonitoringResult(
+    client: PoolClient,
+    turn: TurnRef,
+    result: Parameters<typeof monitoring.saveResult>[2],
+    save: () => Promise<string>,
+  ) {
+    const row = (
+      await client.query(`SELECT task_id FROM turns WHERE id=$1 AND owner_id=$2`, [
+        turn.turnId,
+        ownerId,
+      ])
+    ).rows[0];
+    return row?.task_id
+      ? monitoring.saveResult(client, row.task_id, result, save)
+      : { id: await save(), inserted: true };
+  }
   async function inherit(turn: TurnRef) {
     await withTurnLock(turn.turnId, async (client) => {
       const parent = (
@@ -963,7 +1400,12 @@ export function createTasks(options: {
     return {
       id: row.id,
       title: row.title,
-      brief: row.brief,
+      brief:
+        row.brief +
+        ((await monitoring.get(pool, row.id))
+          ? '\nThis is a bounded monitored objective. Read schedules-and-watches. Use task monitor status for its limits and sources. Save a future checkpoint after a check; result identities are required for findings; task finish completes the objective.'
+          : ''),
+      ...((await monitoring.get(pool, row.id)) ? { monitoring: true } : {}),
       doneWhen: row.done_when,
       revision: row.revision,
       messageId: row.message_id,
@@ -1208,6 +1650,7 @@ export function createTasks(options: {
     priorMessageId?: string,
     priorHandoff?: boolean,
     sourcePrompt?: string,
+    authority?: MonitoringAuthority,
   ) {
     const capture = snapshotAnalytics(options.analytics);
     const result = await transaction(async (client) => {
@@ -1224,6 +1667,7 @@ export function createTasks(options: {
             priorMessageId,
             priorHandoff,
             sourcePrompt,
+            authority,
           ),
         client,
       );
@@ -1240,6 +1684,10 @@ export function createTasks(options: {
   return {
     initialize,
     monitoring,
+    monitoringTurn,
+    requestBudget,
+    isMonitoringTurn,
+    saveMonitoringResult,
     execute,
     setModel,
     ownModels,
