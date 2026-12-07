@@ -308,3 +308,7 @@ If delivery cannot be confirmed, Nod keeps the draft and checks its status for s
 - [Workspace and files](/use/workspace/)
 - [Telegram and WhatsApp](/use/channels/)
 - [Approvals and the trust check](/trust/approvals/)
+
+## Answers and files
+
+Ordinary answers, research, analysis, reminders and updates arrive directly in your active chat app. Long answers use its existing formatting and message splitting. Ask for a file when you want one. Nod also creates files when your requested outcome requires an exportable artifact, such as an editable spreadsheet or a document to print or forward. Document generation remains available.
