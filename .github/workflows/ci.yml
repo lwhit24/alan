@@ -21,7 +21,7 @@ jobs:
   notes:
     name: Delete Git notes
     needs: checks
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && github.repository == 'n8n-io/nod' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -39,8 +39,8 @@ jobs:
 
   checks:
     name: Checks, tests and build
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ${{ github.repository == 'n8n-io/nod' && 'blacksmith-16vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ github.repository == 'n8n-io/nod' && 15 || 60 }}
     outputs:
       types: ${{ steps.scope.outputs.types }}
       build: ${{ steps.scope.outputs.build }}
@@ -235,8 +235,8 @@ jobs:
     name: Container and self-host checks
     needs: checks
     if: needs.checks.outputs.images == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 25
+    runs-on: ${{ github.repository == 'n8n-io/nod' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ github.repository == 'n8n-io/nod' && 25 || 60 }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -245,9 +245,13 @@ jobs:
       - name: Install tooling and dependencies
         uses: ./.github/actions/setup-node
       - name: Set up the Docker layer cache
+        if: github.repository == 'n8n-io/nod'
         uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
           cache-key: n8n-io/nod/ci
+      - name: Set up the standard Docker builder
+        if: github.repository != 'n8n-io/nod'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
       - name: Build the browser, workspace and server images
         run: |
           docker buildx build --load --platform linux/amd64 --file Dockerfile.browser --tag nod-ci-browser .
@@ -475,7 +479,7 @@ jobs:
 
   secrets:
     name: Secret scanning
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'n8n-io/nod' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: Check out complete history
