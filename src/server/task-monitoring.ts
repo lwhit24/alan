@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import type { TrustBasis } from './trust-basis.ts';
+import type { ModelAccess } from '../ports/models.ts';
 import { validateInstructionRevision, type InstructionRevision } from './owner-instructions.ts';
 
 export const monitoringLimits = z
@@ -16,8 +17,21 @@ export const monitoringLimits = z
     tokensWeek: z.number().int().min(1).max(4_000_000).default(1_000_000),
     readsDay: z.number().int().min(1).max(480).default(96),
     readsWeek: z.number().int().min(1).max(2688).default(672),
+    sourceIntervalMs: z.number().int().min(60_000).max(86_400_000).default(900_000),
+    modelIntervalMs: z.number().int().min(60_000).max(86_400_000).default(60_000),
     apiUsd: z.number().finite().min(0).max(5).default(0),
   })
+  .strict();
+
+const limitOverrides = z
+  .object(
+    Object.fromEntries(
+      Object.entries(monitoringLimits.shape).map(([key, value]) => [
+        key,
+        value.removeDefault().optional(),
+      ]),
+    ) as { [K in keyof typeof monitoringLimits.shape]: z.ZodOptional<z.ZodNumber> },
+  )
   .strict();
 
 export const monitoringInput = z
@@ -26,12 +40,35 @@ export const monitoringInput = z
     until: z.iso.datetime({ offset: true }).nullable().optional(),
     profile: z.enum(['standard', 'research']).default('standard'),
     sources: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
-    limits: monitoringLimits.partial().optional(),
+    limits: limitOverrides.optional(),
     urgentUntil: z.iso.datetime({ offset: true }).nullable().optional(),
   })
   .strict();
 
 type Limits = z.infer<typeof monitoringLimits>;
+type RequestBound = Parameters<NonNullable<ModelAccess['reserve']>>[1];
+type Capacity = {
+  task_id: string;
+  kind: string;
+  turn_id: string | null;
+  created_at: Date;
+  detail: {
+    maximumTokens?: number;
+    maximumUsd?: number;
+    revision?: number;
+    deadline?: number;
+    generation?: number;
+    started?: boolean;
+  };
+};
+export class MonitoringLimitError extends Error {
+  constructor(
+    message: string,
+    readonly retryAt?: Date,
+  ) {
+    super(message);
+  }
+}
 type Authority = { basis: TrustBasis; instructionRevision: InstructionRevision };
 type Policy = {
   task_id: string;
@@ -49,6 +86,7 @@ type Policy = {
   task_state: string;
   current_revision: number;
   session_id: string;
+  source_active: boolean;
 };
 
 export function createTaskMonitoring(options: {
@@ -77,6 +115,11 @@ export function createTaskMonitoring(options: {
         options.now?.() ?? null,
       ])
     ).rows[0]!.at;
+  }
+  async function lockOwner(client: PoolClient) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
+      `monitoring:${ownerId}`,
+    ]);
   }
   async function initialize() {
     await pool.query(`
@@ -110,7 +153,9 @@ export function createTaskMonitoring(options: {
   async function get(client: Pick<PoolClient, 'query'>, id: string, lock = false) {
     return (
       await client.query<Policy>(
-        `SELECT m.*,m.generation::integer,t.state AS task_state,t.revision AS current_revision,t.session_id
+        `SELECT m.*,m.generation::integer,t.state AS task_state,t.revision AS current_revision,t.session_id,
+       EXISTS(SELECT 1 FROM messages s WHERE s.id=t.source_message_id AND s.owner_id=t.owner_id
+         AND s.role='user' AND s.hidden_at IS NULL) AS source_active
        FROM task_monitoring m JOIN tasks t ON t.owner_id=m.owner_id AND t.id=m.task_id
        WHERE m.owner_id=$1 AND m.task_id=$2 ${lock ? 'FOR UPDATE OF m' : ''}`,
         [ownerId, id],
@@ -118,6 +163,7 @@ export function createTaskMonitoring(options: {
     ).rows[0];
   }
   async function configure(client: PoolClient, id: string, raw: unknown, authority: Authority) {
+    await lockOwner(client);
     const input = monitoringInput.parse(raw);
     if (authority.basis.kind === 'read') throw new Error('Monitoring needs owner authority.');
     await validateInstructionRevision(client, ownerId, authority.instructionRevision);
@@ -171,11 +217,14 @@ export function createTaskMonitoring(options: {
     return get(client, id);
   }
   async function eligible(client: PoolClient, id: string) {
+    await lockOwner(client);
     const policy = await get(client, id, true);
     if (!policy) return undefined;
     const at = await clock(client);
     if (policy.task_state !== 'open' || policy.state !== 'active')
       throw new Error('This monitoring objective is stopped or paused.');
+    if (!policy.source_active)
+      throw new Error('The owner instruction for this monitoring objective is unavailable.');
     if (policy.current_revision !== policy.task_revision)
       throw new Error('The owner changed this objective. Recheck its monitoring authority.');
     await validateInstructionRevision(client, ownerId, {
@@ -215,6 +264,7 @@ export function createTaskMonitoring(options: {
     );
   }
   async function checkpoint(client: PoolClient, id: string, next: string | null | undefined) {
+    await lockOwner(client);
     const policy = await get(client, id, true);
     if (!policy) return;
     const at = await clock(client);
@@ -240,6 +290,7 @@ export function createTaskMonitoring(options: {
     if (authority.basis.kind === 'read')
       throw new Error('Monitoring controls need owner authority.');
     await validateInstructionRevision(client, ownerId, authority.instructionRevision);
+    await lockOwner(client);
     const policy = await get(client, id, true);
     if (!policy || policy.task_state !== 'open')
       throw new Error('This monitoring objective is closed.');
@@ -250,6 +301,235 @@ export function createTaskMonitoring(options: {
       WHERE owner_id=$1 AND task_id=$2`,
       [ownerId, id, action === 'resume' ? 'active' : action === 'pause' ? 'paused' : 'stopped'],
     );
+  }
+  async function capacity(client: PoolClient, at: Date) {
+    return (
+      await client.query<Capacity>(
+        `SELECT task_id,kind,turn_id,created_at,detail
+      FROM task_monitoring_results WHERE owner_id=$1 AND created_at>$2
+      AND kind IN ('cycle','request','source') ORDER BY created_at`,
+        [ownerId, new Date(at.getTime() - 7 * 86400_000)],
+      )
+    ).rows;
+  }
+  function boundWindow(
+    rows: Capacity[],
+    at: Date,
+    window: number,
+    maximum: number,
+    label: string,
+    value: (row: Capacity) => number = () => 1,
+    extra = 1,
+  ) {
+    const recent = rows.filter((row) => row.created_at.getTime() > at.getTime() - window);
+    if (recent.reduce((sum, row) => sum + value(row), 0) + extra > maximum)
+      throw new MonitoringLimitError(
+        `Monitoring reached its ${label} limit.`,
+        new Date((recent[0]?.created_at.getTime() ?? at.getTime()) + window + 1000),
+      );
+  }
+  async function cycle(
+    client: PoolClient,
+    id: string,
+    key: string,
+    turnId?: string,
+    generation?: number,
+  ) {
+    const current = await eligible(client, id);
+    if (!current) return undefined;
+    const { policy, at } = current;
+    if (
+      turnId &&
+      !(await client.query('SELECT 1 FROM turns WHERE id=$1 AND owner_id=$2', [turnId, ownerId]))
+        .rowCount
+    )
+      throw new MonitoringLimitError('This monitoring turn is unavailable.');
+    if (generation !== undefined && policy.generation !== generation) return false;
+    const prior = await client.query(
+      `SELECT detail FROM task_monitoring_results
+      WHERE owner_id=$1 AND task_id=$2 AND kind='cycle' AND key=$3`,
+      [ownerId, id, key],
+    );
+    if (prior.rowCount) return false;
+    const busy = await client.query(
+      `SELECT 1 FROM task_monitoring_results r JOIN turns u ON u.id=r.turn_id AND u.owner_id=r.owner_id
+      WHERE r.owner_id=$1 AND r.kind='cycle' AND u.status IN ('queued','running')
+      AND ($2::uuid IS NULL OR u.id<>$2) LIMIT 1`,
+      [ownerId, turnId ?? null],
+    );
+    if (busy.rowCount)
+      throw new MonitoringLimitError(
+        'Another automatic monitoring cycle is active.',
+        new Date(at.getTime() + 60_000),
+      );
+    const rows = (await capacity(client, at)).filter((row) => row.kind === 'cycle');
+    const urgent = Boolean(policy.urgent_until && policy.urgent_until > at);
+    for (const [limits, selected] of [
+      [policy.limits, rows.filter((row) => row.task_id === id)],
+      [ownerLimits, rows],
+    ] as const) {
+      boundWindow(selected, at, 7 * 86400_000, limits.cyclesWeek, 'weekly execution');
+      boundWindow(
+        selected,
+        at,
+        86400_000,
+        urgent ? Math.max(12, limits.cyclesDay) : limits.cyclesDay,
+        'daily execution',
+      );
+      boundWindow(selected, at, 3600_000, urgent ? 12 : limits.cyclesHour, 'hourly execution');
+    }
+    const latest = rows.filter((row) => row.task_id === id).at(-1);
+    const spacing = urgent ? 300_000 : policy.limits.modelIntervalMs;
+    if (latest && latest.created_at.getTime() + spacing > at.getTime())
+      throw new MonitoringLimitError(
+        'Monitoring checks are too close together.',
+        new Date(latest.created_at.getTime() + spacing),
+      );
+    await record(client, id, 'cycle', key, turnId, {
+      revision: policy.revision,
+      generation: policy.generation,
+      deadline: at.getTime() + policy.limits.cycleMs,
+    });
+    return policy;
+  }
+  async function linkCycle(client: PoolClient, id: string, key: string, turnId: string) {
+    await client.query(
+      `UPDATE task_monitoring_results SET turn_id=$4
+      WHERE owner_id=$1 AND task_id=$2 AND kind='cycle' AND key=$3 AND turn_id IS NULL`,
+      [ownerId, id, key, turnId],
+    );
+  }
+  async function begin(client: PoolClient, id: string, turnId: string) {
+    const current = await eligible(client, id);
+    if (!current) return undefined;
+    let entry = (
+      await client.query<Capacity>(
+        `SELECT detail,created_at FROM task_monitoring_results
+      WHERE owner_id=$1 AND task_id=$2 AND kind='cycle' AND turn_id=$3`,
+        [ownerId, id, turnId],
+      )
+    ).rows[0];
+    if (!entry) {
+      await cycle(client, id, `turn:${turnId}`, turnId);
+      entry = (
+        await client.query<Capacity>(
+          `SELECT detail,created_at FROM task_monitoring_results
+        WHERE owner_id=$1 AND task_id=$2 AND kind='cycle' AND turn_id=$3`,
+          [ownerId, id, turnId],
+        )
+      ).rows[0]!;
+    }
+    const { policy, at } = current;
+    if (
+      entry.detail.revision !== policy.revision ||
+      (!entry.detail.started && entry.detail.generation !== policy.generation)
+    )
+      throw new MonitoringLimitError('This monitoring checkpoint was replaced.');
+    const deadline = Math.min(
+      entry.detail.deadline!,
+      entry.created_at.getTime() + policy.limits.cycleMs,
+    );
+    if (deadline <= at.getTime())
+      throw new MonitoringLimitError('This monitoring cycle has timed out.');
+    await client.query(
+      `UPDATE task_monitoring_results SET detail=detail || '{"started":true}'::jsonb
+      WHERE owner_id=$1 AND task_id=$2 AND kind='cycle' AND turn_id=$3`,
+      [ownerId, id, turnId],
+    );
+    return { policy, remainingMs: deadline - at.getTime() };
+  }
+  async function request(
+    client: PoolClient,
+    id: string,
+    turnId: string,
+    maximum: number | null | (() => number | null),
+    bound?: RequestBound,
+  ) {
+    const admitted = await begin(client, id, turnId);
+    if (!admitted) return false;
+    const { policy } = admitted;
+    const at = await clock(client);
+    if (!bound || !Number.isSafeInteger(bound.maximumTokens) || bound.maximumTokens < 1)
+      throw new MonitoringLimitError(
+        'This monitoring model request has no enforceable token bound.',
+      );
+    const maximumUsd =
+      bound.billing === 'subscription' ? 0 : typeof maximum === 'function' ? maximum() : maximum;
+    if (maximumUsd === null || !Number.isFinite(maximumUsd) || maximumUsd < 0)
+      throw new MonitoringLimitError('This metered monitoring request has no known price bound.');
+    if (maximumUsd > 0 && policy.limits.apiUsd === 0)
+      throw new MonitoringLimitError(
+        'Paid API expenditure is not authorised for this monitoring objective.',
+      );
+    const rows = (await capacity(client, at)).filter((row) => row.kind === 'request');
+    const inCycle = rows.filter((row) => row.turn_id === turnId);
+    if (inCycle.length >= policy.limits.requestsCycle)
+      throw new MonitoringLimitError('This monitoring cycle reached its model-request limit.');
+    if (
+      inCycle.reduce((n, row) => n + (row.detail.maximumTokens ?? 0), 0) + bound.maximumTokens >
+      policy.limits.tokensCycle
+    )
+      throw new MonitoringLimitError('This monitoring cycle reached its token capacity limit.');
+    for (const [limits, selected] of [
+      [policy.limits, rows.filter((row) => row.task_id === id)],
+      [ownerLimits, rows],
+    ] as const) {
+      boundWindow(selected, at, 7 * 86400_000, limits.requestsWeek, 'weekly model-request');
+      boundWindow(
+        selected,
+        at,
+        7 * 86400_000,
+        limits.tokensWeek,
+        'weekly token capacity',
+        (row) => row.detail.maximumTokens ?? 0,
+        bound.maximumTokens,
+      );
+      boundWindow(
+        selected,
+        at,
+        7 * 86400_000,
+        limits.apiUsd,
+        'metered API reservation',
+        (row) => row.detail.maximumUsd ?? 0,
+        maximumUsd,
+      );
+    }
+    await record(client, id, 'request', randomUUID(), turnId, {
+      maximumTokens: bound.maximumTokens,
+      maximumUsd,
+      billing: bound.billing,
+    });
+    return true;
+  }
+  async function source(client: PoolClient, id: string, generation: number) {
+    const current = await eligible(client, id);
+    if (!current) return undefined;
+    const { policy, at } = current;
+    if (policy.generation !== generation) return false;
+    const rows = (await capacity(client, at)).filter((row) => row.kind === 'source');
+    const urgent = Boolean(policy.urgent_until && policy.urgent_until > at);
+    for (const [limits, selected] of [
+      [policy.limits, rows.filter((row) => row.task_id === id)],
+      [ownerLimits, rows],
+    ] as const) {
+      boundWindow(selected, at, 7 * 86400_000, limits.readsWeek, 'weekly source-read');
+      boundWindow(
+        selected,
+        at,
+        86400_000,
+        urgent ? Math.max(limits.readsDay, limits === ownerLimits ? 480 : 240) : limits.readsDay,
+        'daily source-read',
+      );
+    }
+    const last = rows.filter((row) => row.task_id === id).at(-1);
+    const intervalMs = urgent ? 60_000 : policy.limits.sourceIntervalMs;
+    if (last && last.created_at.getTime() + intervalMs > at.getTime())
+      throw new MonitoringLimitError(
+        'Monitoring source checks are too close together.',
+        new Date(last.created_at.getTime() + intervalMs),
+      );
+    await record(client, id, 'source', String(generation));
+    return { policy, at, intervalMs };
   }
   return {
     initialize,
@@ -262,6 +542,11 @@ export function createTaskMonitoring(options: {
     ownerLimits,
     checkpoint,
     control,
+    cycle,
+    linkCycle,
+    begin,
+    request,
+    source,
     requestKey: () => randomUUID(),
   };
 }

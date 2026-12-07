@@ -8,6 +8,7 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import type { Agent, AgentSessionOptions } from '../ports/agent.ts';
+import type { ModelAccess } from '../ports/models.ts';
 import type { ExecutionScope } from '../shared/execution.ts';
 import type { ModelSelection, WorkKind, WorkUsage, WorkUsageResponse } from '../shared/models.ts';
 import type { ProviderUsageEvent, UsageTelemetry } from '../ports/provider-usage.ts';
@@ -301,6 +302,13 @@ export function createLedger({
   const ownerReply = new AsyncLocalStorage<true>();
   const preparation = new AsyncLocalStorage<{ id: string; closed?: boolean }>();
   let preparationDeclined: { month: number; maximumUsd: number } | undefined;
+  let monitoringBudget:
+    | ((
+        turnId: string,
+        maximum: Parameters<NonNullable<ModelAccess['reserve']>>[0],
+        bound: Parameters<NonNullable<ModelAccess['reserve']>>[1],
+      ) => Promise<boolean>)
+    | undefined;
   const activeExecution = new AsyncLocalStorage<
     ExecutionScope & Pick<AgentSessionOptions, 'onEvent'>
   >();
@@ -448,7 +456,14 @@ export function createLedger({
     };
   }
 
-  async function reserve(maximum: number | null | (() => number | null)) {
+  async function reserve(
+    maximum: number | null | (() => number | null),
+    bound?: Parameters<NonNullable<ModelAccess['reserve']>>[1],
+  ) {
+    const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
+    if (turnId && (await monitoringBudget?.(turnId, maximum, bound))) {
+      if (await limitReached()) throw new Error(spendingLimitReached);
+    }
     const scope = preparation.getStore();
     if (scope?.closed) throw new Error('This automatic preparation has stopped.');
     await flushUsage();
@@ -1497,6 +1512,9 @@ export function createLedger({
   return {
     initialize,
     reserve,
+    setMonitoringBudget: (admit: NonNullable<typeof monitoringBudget>) => {
+      monitoringBudget = admit;
+    },
     withPreparation,
     preparationLimit,
     flush: flushUsage,

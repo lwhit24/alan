@@ -23,7 +23,7 @@ test(
     });
     try {
       await pool.query(`CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,hidden_at timestamptz);
-      CREATE TABLE turns(id uuid PRIMARY KEY);
+        CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,status text);
       CREATE TABLE preferences(owner_id text PRIMARY KEY,rules text);
       CREATE TABLE tasks(id uuid PRIMARY KEY,owner_id text,state text,revision integer,
         session_id uuid,source_message_id uuid REFERENCES messages(id));`);
@@ -103,6 +103,110 @@ test(
         transaction((client) => monitoring.eligible(client, id), pool),
         /stopped/,
       );
+      await pool.query("UPDATE tasks SET state='open'");
+      const steps = [
+        'confirm event',
+        'read timeline',
+        'read lineups',
+        'read substitutions',
+        'read shots',
+        'read chances',
+        'compare phases',
+        'check turning point',
+        'cross-check report',
+        'assess uncertainty',
+        'draft analysis',
+        'verify conclusions',
+      ];
+      const runResearch = async (profile: 'standard' | 'research', cycleMs?: number) => {
+        await transaction(
+          (client) =>
+            monitoring.configure(
+              client,
+              id,
+              { renewal: 'ongoing', profile, ...(cycleMs ? { limits: { cycleMs } } : {}) },
+              authority,
+            ),
+          pool,
+        );
+        const turnId = randomUUID();
+        await pool.query("INSERT INTO turns VALUES($1,'fixture-owner','running')", [turnId]);
+        let completed = 0;
+        let failure: unknown;
+        for (const step of steps) {
+          try {
+            await transaction(
+              (client) =>
+                monitoring.request(client, id, turnId, null, {
+                  billing: 'subscription',
+                  maximumTokens: 20_000,
+                }),
+              pool,
+            );
+            assert.ok(step);
+            completed++;
+            at = new Date(at.getTime() + 35_000);
+          } catch (error) {
+            failure = error;
+            break;
+          }
+        }
+        await pool.query("UPDATE turns SET status='completed' WHERE id=$1", [turnId]);
+        at = new Date(at.getTime() + 60_000);
+        return { completed, failure, turnId };
+      };
+      const standard = await runResearch('standard');
+      assert.ok(standard.completed < steps.length);
+      assert.match(String(standard.failure), /model-request limit/);
+      const short = await runResearch('research', 300_000);
+      assert.ok(short.completed < steps.length);
+      assert.match(String(short.failure), /timed out/);
+      const research = await runResearch('research');
+      assert.equal(research.completed, steps.length);
+      assert.equal(research.failure, undefined);
+      const fresh = createTaskMonitoring(options);
+      const counts = async () =>
+        Number(
+          (
+            await pool.query(
+              "SELECT count(*) AS n FROM task_monitoring_results WHERE kind='request'",
+            )
+          ).rows[0].n,
+        );
+      const beforePaid = await counts();
+      await pool.query("UPDATE turns SET status='running' WHERE id=$1", [research.turnId]);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.request(client, id, research.turnId, 0.01, {
+              billing: 'api',
+              maximumTokens: 100,
+            }),
+          pool,
+        ),
+        /not authorised/,
+      );
+      assert.equal(await counts(), beforePaid);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.request(client, id, research.turnId, null, {
+              billing: 'api',
+              maximumTokens: 100,
+            }),
+          pool,
+        ),
+        /no known price/,
+      );
+      await transaction(
+        (client) =>
+          fresh.request(client, id, research.turnId, null, {
+            billing: 'subscription',
+            maximumTokens: 100,
+          }),
+        pool,
+      );
+      assert.equal(await counts(), beforePaid + 1);
     } finally {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);

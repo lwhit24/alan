@@ -1554,15 +1554,21 @@ export async function createPiModelRuntime(
         const prepared = audio?.active
           ? await audio.payload(body, options?.signal ?? AbortSignal.timeout(120000))
           : body;
-        settleBudget = await access.reserve?.(() => {
-          const prices = target.cost;
-          return boundedPrice(prices)
-            ? (Buffer.byteLength(JSON.stringify(prepared)) *
-                Math.max(prices.input * 2, prices.cacheWrite, prices.cacheRead) +
-                output * prices.output) /
-                1_000_000
-            : null;
-        });
+        settleBudget = await access.reserve?.(
+          () => {
+            const prices = target.cost;
+            return boundedPrice(prices)
+              ? (Buffer.byteLength(JSON.stringify(prepared)) *
+                  Math.max(prices.input * 2, prices.cacheWrite, prices.cacheRead) +
+                  output * prices.output) /
+                  1_000_000
+              : null;
+          },
+          {
+            billing: subscription ? 'subscription' : 'api',
+            maximumTokens: Buffer.byteLength(JSON.stringify(prepared)) + output,
+          },
+        );
         phase = 'payload';
         armSilence(false);
         return prepared;

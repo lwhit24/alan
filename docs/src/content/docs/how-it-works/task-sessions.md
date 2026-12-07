@@ -11,7 +11,7 @@ Quick answers, simple lookups, status questions and short work in your connected
 
 ## The architecture
 
-Bounded monitoring keeps its policy beside the existing task. The policy distinguishes finite owner authority from an ongoing instruction and a seven-day execution lease. Renewing an authorised lease preserves resource accounting and saved result identities. Limits are configurable pilot values; metered API permission starts at zero. The policy store alone does not enable automatic execution or grant permission to connected accounts.
+Bounded monitoring keeps its policy beside the existing task. The policy distinguishes finite owner authority from an ongoing instruction and a seven-day execution lease. Renewing an authorised lease preserves resource accounting and saved result identities. Limits are configurable pilot values; metered API permission starts at zero. The policy store alone does not enable automatic execution or grant permission to connected accounts. Capacity admission distinguishes subscription requests from metered API requests, counts helpers, and rejects unknown metered pricing. Pilot limits default to eight requests and five minutes per cycle; the configurable research profile starts at sixteen requests and ten minutes. A controlled twelve-stage, seven-minute research fixture exceeds the standard allowance and fits the research profile. This validates the limits and continuation contract, not live research quality or provider latency. Subscription estimates remain distinct from API charges.
 
 ```mermaid
 flowchart TD
