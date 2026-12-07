@@ -1,3 +1,4 @@
+import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import type { FlightSearch } from '../ports/flights.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
@@ -367,6 +368,7 @@ export function createAgentRuntime(dependencies: {
     const progress = toolProgress();
     let completed = false;
     let lastReply = '';
+    let lastResultKey = '';
     let lastReplyTo: string | null | undefined;
     let lastPresentation = '';
     let fallbackNoted: string | undefined;
@@ -478,23 +480,33 @@ export function createAgentRuntime(dependencies: {
       replyToMessageId?: string | null,
       presentation?: Presentation,
       handoff?: boolean,
+      result?: MonitoringResult,
     ): Promise<ReplyDelivery> => {
       signal.throwIfAborted();
       const trimmed = stripToolMarkup(text);
+      const resultKey = result
+        ? JSON.stringify([result.source, result.event, result.kind, result.revision ?? 'original'])
+        : '';
       const visual = presentation ? JSON.stringify(presentation) : '';
       const outcome: ReplyDelivery['presentation'] = presentation ? 'original' : 'none';
       const sameTarget = !replyToMessageId || !lastReplyTo || replyToMessageId === lastReplyTo;
       if (
         (!trimmed && !visual) ||
-        (sameTarget && restates(trimmed, lastReply) && (!visual || visual === lastPresentation))
+        (sameTarget &&
+          resultKey === lastResultKey &&
+          restates(trimmed, lastReply) &&
+          (!visual || visual === lastPresentation))
       )
         return { delivered: false, presentation: outcome };
       if (handoff) await context.reply(trimmed, id, replyToMessageId, presentation, true);
+      else if (result)
+        await context.reply(trimmed, id, replyToMessageId, presentation, false, result);
       else await context.reply(trimmed, id, replyToMessageId, presentation);
       lastPresentation = visual;
       lastReplyTo = replyToMessageId;
       if (id) persistedStreams.add(id);
       lastReply = trimmed;
+      lastResultKey = resultKey;
       return { delivered: true, presentation: outcome };
     };
     const reply = deliverReply;
@@ -1187,9 +1199,10 @@ export function createAgentRuntime(dependencies: {
           presentation?: Presentation,
           handoff?: boolean,
           partial?: boolean,
+          result?: MonitoringResult,
         ) => {
           const chat = !context.taskContext && !handoff;
-          const delivery = await reply(text, id, replyToMessageId, presentation, handoff);
+          const delivery = await reply(text, id, replyToMessageId, presentation, handoff, result);
           if (delivery.delivered && chat && !partial) {
             spoke = true;
           }

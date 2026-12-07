@@ -132,3 +132,9 @@ An open task can save `nextCheck` to resume its own session later. Saving the ch
 Omitting `nextCheck` preserves the saved checkpoint. A timestamp replaces it; explicit `null` clears the checkpoint and its change precheck without closing the task. Monitoring checkpoint edits advance a persisted generation so an earlier check cannot overwrite a later edit.
 
 A due checkpoint waits while the session has an active turn or an unanswered question. Stopping or closing the task prevents future checks. Pausing automatic preparation stops checks for observer-started tasks; tasks the owner started keep their existing behaviour. Spending admission and Trust still apply on resume. Checkpoints alone do not enforce an aggregate monitoring horizon or per-event delivery identity, so an indefinite monitoring request needs additional bounded delegation before it can be promised reliably.
+
+## Monitoring findings
+
+A monitored finding has a stable source, event, result kind and semantic revision. Its receipt and ordinary saved message commit together. Repeating that identity returns the existing receipt across checkpoint edits and restarts, without another message or speech delivery. Changing a checkpoint does not create a new result. A genuinely changed result or an owner-requested regeneration needs a new semantic revision.
+
+Intermediate findings keep the objective open, including when its checkpoint is temporarily absent. Completing a monitored objective is explicit task completion, cancellation or expiry, rather than an inference from a delivered intermediate answer. Ordinary tasks retain their existing final-message behaviour. The normal channel outbox still handles formatting and splitting; an uncertain provider delivery is never automatically resent. Logical duplicate prevention is not a promise of physical exactly-once delivery or reading.

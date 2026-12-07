@@ -207,6 +207,74 @@ test(
         pool,
       );
       assert.equal(await counts(), beforePaid + 1);
+      await transaction(
+        (client) =>
+          fresh.configure(
+            client,
+            id,
+            { renewal: 'ongoing', sources: ['fixture:events'] },
+            authority,
+          ),
+        pool,
+      );
+      const identity = { source: 'fixture:events', event: 'fixture-event-1', kind: 'analysis' };
+      let writes = 0;
+      const publish = (service: typeof monitoring, event = identity.event) =>
+        transaction(
+          async (client) =>
+            service.saveResult(client, id, { ...identity, event }, async () => {
+              const messageId = randomUUID();
+              await client.query(
+                "INSERT INTO messages VALUES($1,'fixture-owner','assistant',NULL)",
+                [messageId],
+              );
+              writes++;
+              return messageId;
+            }),
+          pool,
+        );
+      const delivered = await Promise.all([publish(fresh), publish(createTaskMonitoring(options))]);
+      assert.equal(writes, 1);
+      assert.equal(delivered[0]!.id, delivered[1]!.id);
+      assert.deepEqual(delivered.map((row) => row.inserted).sort(), [false, true]);
+      const beforeCheckpoint = (await fresh.get(pool, id))!.generation;
+      await transaction((client) => fresh.checkpoint(client, id, null), pool);
+      assert.ok((await fresh.get(pool, id))!.generation > beforeCheckpoint);
+      assert.equal((await publish(createTaskMonitoring(options))).inserted, false);
+      assert.equal(writes, 1);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.saveResult(
+              client,
+              id,
+              { ...identity, source: 'another-owner:source' },
+              async () => randomUUID(),
+            ),
+          pool,
+        ),
+        /outside/,
+      );
+      await assert.rejects(
+        transaction(async (client) => {
+          await fresh.saveResult(
+            client,
+            id,
+            { ...identity, event: 'rolled-back-event' },
+            async () => {
+              const messageId = randomUUID();
+              await client.query(
+                "INSERT INTO messages VALUES($1,'fixture-owner','assistant',NULL)",
+                [messageId],
+              );
+              return messageId;
+            },
+          );
+          throw new Error('Synthetic rollback');
+        }, pool),
+        /Synthetic rollback/,
+      );
+      assert.equal((await publish(fresh, 'rolled-back-event')).inserted, true);
     } finally {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);

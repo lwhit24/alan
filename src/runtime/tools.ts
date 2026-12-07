@@ -1,3 +1,4 @@
+import { monitoringResultInput } from '../shared/task-monitoring.ts';
 import { isEnterKey } from '../shared/browser-keys.ts';
 import {
   Kind,
@@ -557,6 +558,7 @@ export const toolDefinitions = {
       presentation: Type.Optional(presentation),
       replyToMessageId: Type.Optional(Type.String({ pattern: '^[0-9a-fA-F-]{36}$' })),
       intent: Type.Optional(literals(['update', 'final', 'handoff'])),
+      result: Type.Optional(modelInput('MonitoringResult', monitoringResultInput)),
     }),
     true,
   ),
@@ -1371,7 +1373,7 @@ export function nodTools(
     if ('record' in checked) await checked.record?.();
     return { page, choice: checked.choice };
   };
-  return [
+  const tools: NodTool[] = [
     ...(context.proactivity
       ? [
           bind(toolDefinitions.read_source, async (p) =>
@@ -1553,6 +1555,7 @@ export function nodTools(
               visual,
               false,
               p.intent === 'update',
+              p.result,
             );
       const outcome = {
         none: 'The text answer is already visible to the owner.',
@@ -1873,4 +1876,9 @@ export function nodTools(
       return context.createAudio(p.text);
     }),
   ];
+  if (!context.taskContext?.monitoring) {
+    const message = tools.find((tool) => tool.name === 'send_message');
+    if (message) message.parameters = Type.Omit(toolDefinitions.send_message.strict, ['result']);
+  }
+  return tools;
 }

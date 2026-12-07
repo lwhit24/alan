@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import type { TrustBasis } from './trust-basis.ts';
 import type { ModelAccess } from '../ports/models.ts';
+import { monitoringResultInput, type MonitoringResult } from '../shared/task-monitoring.ts';
 import { validateInstructionRevision, type InstructionRevision } from './owner-instructions.ts';
 
 export const monitoringLimits = z
@@ -531,6 +532,44 @@ export function createTaskMonitoring(options: {
     await record(client, id, 'source', String(generation));
     return { policy, at, intervalMs };
   }
+  async function saveResult(
+    client: PoolClient,
+    id: string,
+    result: MonitoringResult | undefined,
+    save: () => Promise<string>,
+  ) {
+    const policy = await get(client, id);
+    if (!policy) {
+      if (result) throw new Error('A result identity needs a monitored task.');
+      return { id: await save(), inserted: true };
+    }
+    const current = await eligible(client, id);
+    if (!result)
+      throw new Error('Monitored findings need a stable source, event and result identity.');
+    const parsed = monitoringResultInput.parse(result);
+    if (!current!.policy.sources.includes(parsed.source))
+      throw new Error('This source is outside the monitoring grant.');
+    const key = createHash('sha256').update(JSON.stringify(parsed)).digest('hex');
+    const prior = (
+      await client.query<{ message_id: string | null }>(
+        `SELECT message_id FROM task_monitoring_results
+      WHERE owner_id=$1 AND task_id=$2 AND kind='result' AND key=$3`,
+        [ownerId, id, key],
+      )
+    ).rows[0];
+    if (prior) {
+      if (!prior.message_id)
+        throw new Error('This result was already recorded; its message was removed.');
+      return { id: prior.message_id, inserted: false };
+    }
+    const messageId = await save();
+    await client.query(
+      `INSERT INTO task_monitoring_results(owner_id,task_id,kind,key,message_id,detail,created_at)
+      VALUES($1,$2,'result',$3,$4,$5,$6)`,
+      [ownerId, id, key, messageId, JSON.stringify(parsed), await clock(client)],
+    );
+    return { id: messageId, inserted: true };
+  }
   return {
     initialize,
     get,
@@ -547,6 +586,6 @@ export function createTaskMonitoring(options: {
     begin,
     request,
     source,
-    requestKey: () => randomUUID(),
+    saveResult,
   };
 }

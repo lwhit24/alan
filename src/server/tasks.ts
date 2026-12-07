@@ -926,6 +926,7 @@ export function createTasks(options: {
                  FROM turns u WHERE u.id=$1 AND u.owner_id=$2 AND t.id=u.task_id AND t.owner_id=u.owner_id
                    AND t.state='open' AND t.applied_revision=t.revision AND (t.waiting_for='[]'::jsonb OR t.session_id IS DISTINCT FROM t.id)
                    AND (t.next_check IS NULL OR t.next_check<=now())
+                   AND NOT EXISTS(SELECT 1 FROM task_monitoring m WHERE m.owner_id=t.owner_id AND m.task_id=t.id)
                  RETURNING t.id`,
                 [turn.turnId, ownerId, result, finishMessageId ?? null],
               )

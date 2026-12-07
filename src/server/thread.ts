@@ -1,3 +1,4 @@
+import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import {
   mapFrame,
   pictureAlt,
@@ -358,6 +359,12 @@ export interface ThreadDependencies {
   ) => Promise<unknown>;
   taskContext?: (turn: TurnRef) => Promise<RuntimeContext['taskContext']>;
   settleTask?: (turn: TurnRef, result: string, finishMessageId?: string) => Promise<void>;
+  saveTaskResult?: (
+    client: PoolClient,
+    turn: TurnRef,
+    result: MonitoringResult | undefined,
+    save: () => Promise<string>,
+  ) => Promise<{ id: string; inserted: boolean }>;
   taskLedger?: (threadId: string) => Promise<NonNullable<RuntimeContext['tasks']>>;
   startTurn?: (turn: TurnRef) => Promise<void>;
   runTurn: (context: RuntimeContext) => Promise<RuntimeResult>;
@@ -2549,6 +2556,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
     replyToMessageId?: string | null,
     presentation?: Presentation,
     handoff = false,
+    result?: MonitoringResult,
   ) => {
     const source = text;
     const postedFor = sourceMessageId;
@@ -2582,7 +2590,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       }
     }
     try {
-      const id = await current(async (client) => {
+      const save = async (client: PoolClient) => {
         afterRollback(client, () => {
           rolledBack = true;
         });
@@ -2646,7 +2654,23 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           undefined,
           dependencies.analytics,
         );
-      });
+      };
+      const write = async (client: PoolClient) =>
+        dependencies.saveTaskResult
+          ? dependencies.saveTaskResult(client, ref, result, () => save(client))
+          : { id: await save(client), inserted: true };
+      const saved = dependencies.saveTaskResult
+        ? await transaction(
+            async (client) => {
+              await lockThread(client);
+              return withTurnLock({ turnId, signal, fenceToken }, () => write(client), client);
+            },
+            pool,
+            signal,
+          )
+        : await current(write);
+      if (!saved.inserted) return;
+      const { id } = saved;
       const spoken = presentation && !text.trim() ? presentationText(presentation) : text;
       replyCommitted ||= Boolean(text.trim() || attachments.length || created.size || presentation);
       if (spoken.trim()) replies.push({ id, text: spoken, source });
@@ -2977,9 +3001,9 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
       readAudio: (audio, requestSignal) =>
         readAttachment(audio, 25 * 1024 * 1024, requestSignal, 'audio/'),
       emit,
-      reply: async (text, streamId, replyToMessageId, presentation, handoff) => {
+      reply: async (text, streamId, replyToMessageId, presentation, handoff, result) => {
         const pending = shared.slice();
-        await post(text, pending, streamId, replyToMessageId, presentation, handoff);
+        await post(text, pending, streamId, replyToMessageId, presentation, handoff, result);
         shared.splice(0, pending.length);
       },
       validatePresentation: async (presentation) => {
