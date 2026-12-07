@@ -11136,8 +11136,12 @@ test('cloud model requests use the connection’s Region, API key and Azure depl
   assert.ok(vertexCalls[0].url.startsWith('https://aiplatform.googleapis.com/'));
   assert.equal(vertexCalls[0].key, 'fixture-vertex-key');
 
-  const proxy = process.env.HTTPS_PROXY;
+  const proxyNames = ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy'] as const;
+  const proxies = Object.fromEntries(proxyNames.map((name) => [name, process.env[name]]));
   process.env.HTTPS_PROXY = `http://127.0.0.1:${port}`;
+  process.env.https_proxy = process.env.HTTPS_PROXY;
+  process.env.NO_PROXY = '';
+  process.env.no_proxy = '';
   try {
     const bedrockDefinition = (await backend.catalog('amazon-bedrock', 'api_key')).find(
       ({ choice }) => choice.id === 'eu.anthropic.claude-opus-5-5',
@@ -11153,8 +11157,9 @@ test('cloud model requests use the connection’s Region, API key and Azure depl
     assert.equal(failed.stopReason, 'error');
     assert.ok(!JSON.stringify(failed).includes('fixture-bedrock-key'));
   } finally {
-    if (proxy === undefined) delete process.env.HTTPS_PROXY;
-    else process.env.HTTPS_PROXY = proxy;
+    for (const name of proxyNames)
+      if (proxies[name] === undefined) delete process.env[name];
+      else process.env[name] = proxies[name];
   }
   assert.deepEqual([...tunnels], ['bedrock-runtime.eu-west-1.amazonaws.com:443']);
 });
