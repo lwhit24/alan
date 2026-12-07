@@ -122,3 +122,9 @@ See [Track tasks](/use/tasks/) for controls and screenshots.
 - [Threads and turns](/how-it-works/threads-and-turns/): execution and session lifecycle.
 - [Workspace and files](/use/workspace/): file access and delivery.
 - [Memory](/how-it-works/memory/): shared owner context.
+
+## Planned task checkpoints
+
+An open task can save `nextCheck` to resume its own session later. Saving the checkpoint wakes the thread at that time; the task does not need to keep a model request running while it waits. Each resumed run can inspect current evidence and save another checkpoint within the owner’s delegated goal. This does not create a separate schedule or grant permission for new actions. Finish the task when its goal is complete.
+
+A due checkpoint waits while the session has an active turn or an unanswered question. Stopping or closing the task prevents future checks. Pausing automatic preparation stops checks for observer-started tasks; tasks the owner started keep their existing behaviour. Spending admission and Trust still apply on resume. Checkpoints alone do not enforce an aggregate monitoring horizon or per-event delivery identity, so an indefinite monitoring request needs additional bounded delegation before it can be promised reliably.
