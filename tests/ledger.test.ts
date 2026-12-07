@@ -8,6 +8,34 @@ import { createTaskMonitoring } from '../src/server/task-monitoring.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
 
+test('monitoring authority checks refuse metered helpers before a policy exists and preserve the refusal', async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  t.mock.method(pool, 'query', async () =>
+    assert.fail('Authority admission must happen before database or provider work.'),
+  );
+  const ledger = createLedger({ pool, ownerId: 'fixture-owner' });
+  let dispatched = 0;
+  const api = async () => {
+    await ledger.reserve(0.01, { billing: 'api', maximumTokens: 100 });
+    dispatched++;
+  };
+  await assert.rejects(ledger.withSubscriptionOnly(api), /subscription-based Trust model/);
+  await assert.rejects(
+    ledger.withSubscriptionOnly(async () => {
+      await api().catch(() => undefined);
+      return { confirm: true };
+    }),
+    /metered API expenditure is not authorised/,
+  );
+  assert.equal(dispatched, 0);
+  await ledger.withSubscriptionOnly(async () => {
+    const settle = await ledger.reserve(null, { billing: 'subscription', maximumTokens: 100 });
+    await settle(null, 50);
+  });
+  await ledger.reserve(0.01, { billing: 'api', maximumTokens: 100 });
+});
+
 test(
   'monitoring authority and renewable leases persist without resetting capacity',
   {

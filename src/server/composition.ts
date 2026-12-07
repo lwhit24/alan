@@ -2402,7 +2402,9 @@ async function initializeApplication(
                 }
               : null,
           };
-          const verdict = await trust.check(turn, 'NOD_task_monitoring', args);
+          const verdict = await ledger.withSubscriptionOnly(() =>
+            trust.check(turn, 'NOD_task_monitoring', args),
+          );
           if (verdict.confirm)
             throw new Error(
               'The owner did not authorise this monitoring change. Ask about the exact objective or restriction first.',
@@ -2412,10 +2414,12 @@ async function initializeApplication(
             (monitoringRequest.monitoring?.limits as { apiUsd?: number } | undefined)?.apiUsd ??
             0;
           if (apiUsd > 0) {
-            const paid = await trust.check(turn, 'NOD_task_monitoring_api_budget', {
-              task: monitoringRequest.id,
-              weeklyUsd: apiUsd,
-            });
+            const paid = await ledger.withSubscriptionOnly(() =>
+              trust.check(turn, 'NOD_task_monitoring_api_budget', {
+                task: monitoringRequest.id,
+                weeklyUsd: apiUsd,
+              }),
+            );
             if (paid.confirm || paid.basis.kind === 'read')
               throw new Error('Paid API expenditure needs explicit owner authorisation.');
           }

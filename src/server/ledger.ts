@@ -301,6 +301,7 @@ export function createLedger({
   const pastLimit = new AsyncLocalStorage<true>();
   const ownerReply = new AsyncLocalStorage<true>();
   const preparation = new AsyncLocalStorage<{ id: string; closed?: boolean }>();
+  const subscriptionOnly = new AsyncLocalStorage<{ refusal?: Error }>();
   let monitoringTurn: ((turnId: string) => Promise<boolean>) | undefined;
   let preparationDeclined: { month: number; maximumUsd: number } | undefined;
   let monitoringBudget:
@@ -461,6 +462,13 @@ export function createLedger({
     maximum: number | null | (() => number | null),
     bound?: Parameters<NonNullable<ModelAccess['reserve']>>[1],
   ) {
+    const setup = subscriptionOnly.getStore();
+    if (setup && bound?.billing !== 'subscription') {
+      setup.refusal = new Error(
+        'Monitoring authority checks require a subscription-based Trust model; metered API expenditure is not authorised.',
+      );
+      throw setup.refusal;
+    }
     const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
     const monitoringSettlement = turnId
       ? await monitoringBudget?.(turnId, maximum, bound)
@@ -1523,6 +1531,13 @@ export function createLedger({
   return {
     initialize,
     reserve,
+    withSubscriptionOnly: <T>(operation: () => Promise<T>) =>
+      subscriptionOnly.run({}, async () => {
+        const result = await operation();
+        const refused = subscriptionOnly.getStore()?.refusal;
+        if (refused) throw refused;
+        return result;
+      }),
     setMonitoringBudget: (
       admit: NonNullable<typeof monitoringBudget>,
       monitored?: typeof monitoringTurn,
