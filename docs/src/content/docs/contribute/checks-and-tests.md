@@ -121,6 +121,8 @@ flowchart LR
 
 The network has no internet access, and your source folders are mounted read-only. The run fails if any test is skipped.
 
+GitHub Actions runs the supported integration suite directly on its Linux runner, with a disposable PostgreSQL service and the native browser fixture, avoiding the local Docker integration image build. Manual and scheduled CI runs select the full suite; pull requests select affected checks. Forks use standard GitHub-hosted Ubuntu runners for CI, docs builds and security analysis. Upstream retains its Blacksmith runners. Enable Actions in the fork before running CI. Deployment and release workflows are separate; the upstream docs deployment does not run on forks.
+
 Keep independent browser cases in the matching test files so they can run in separate processes. Use short retry intervals in fixtures that check retry results, not the delay. Keep the same request count and failure checks.
 
 Don't let a test sleep through a real-time window, such as a timeout, a backoff, a rate limit or a refresh interval. Pass a short value through an option, move the stored deadline, or use the test runner's mock timers. A test that only waits makes every run slower for everyone.

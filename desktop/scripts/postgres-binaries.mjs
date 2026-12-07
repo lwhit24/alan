@@ -72,7 +72,7 @@ async function download(build, cacheDir) {
   const cached = join(cacheDir, file);
   const saved = await readFile(cached).catch(() => undefined);
   if (saved && sha256(saved) === build.sha256) return saved;
-  const url = `https://repo1.maven.org/maven2/io/zonky/test/postgres/${build.artifact}/${postgresVersion}/${file}`;
+  const url = `https://repo.maven.apache.org/maven2/io/zonky/test/postgres/${build.artifact}/${postgresVersion}/${file}`;
   let bytes;
   for (let attempt = 1; !bytes; attempt++) {
     try {
