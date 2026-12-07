@@ -1333,6 +1333,10 @@ test('a browser that will not close is killed with its process groups so the nex
   const alive = async (pid: number) => {
     for (let waited = 0; waited < 2000; waited += 50) {
       try {
+        if (process.platform === 'linux') {
+          const status = await readFile(`/proc/${pid}/status`, 'utf8').catch(() => '');
+          if (/^State:\s+Z/m.test(status)) return false;
+        }
         process.kill(pid, 0);
       } catch {
         return false;

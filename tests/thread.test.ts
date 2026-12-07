@@ -2558,6 +2558,153 @@ test(
         },
       );
 
+      await t.test(
+        'bounded event analysis persists checkpoints across worker restart without idle model calls',
+        async (t) => {
+          const previousObserver = inspectObserver;
+          const previousChecks = dependencies.taskChecks;
+          dependencies.taskChecks = undefined;
+          let clock = new Date('2035-01-01T12:00:00Z');
+          let service = createTasks({ pool: db.pool, ownerId, now: () => clock });
+          const prompt =
+            'Monitor two synthetic fixtures and report each sixty minutes after confirmed completion, then stop.';
+          const checkpoints = [
+            '2035-01-01T14:00:00Z',
+            '2035-01-01T14:15:00Z',
+            '2035-01-01T15:15:00Z',
+            '2035-01-08T15:00:00Z',
+          ];
+          const fixtures = [
+            {
+              id: 'synthetic-match-1',
+              expectedEnd: checkpoints[0]!,
+              completedAt: checkpoints[1]!,
+            },
+            {
+              id: 'synthetic-match-2',
+              expectedEnd: '2035-01-08T14:00:00Z',
+              completedAt: '2035-01-08T14:00:00Z',
+            },
+          ];
+          const completed = new Set<string>();
+          let task: Task | undefined;
+          let calls = 0;
+          let phase = 0;
+          inspectObserver = async (context) => {
+            if (context.prompt === prompt && !context.background) {
+              task = (await context.task!({
+                action: 'start',
+                title: 'Synthetic event analysis',
+                doneWhen: 'Two confirmed results delivered',
+                message: 'Tracking two synthetic events.',
+              })) as Task;
+              return { status: 'succeeded' };
+            }
+            if (!task || context.taskContext?.id !== task.id) return;
+            calls++;
+            const fixture = fixtures.find(({ id }) => !completed.has(id));
+            assert.ok(fixture);
+            const isComplete = clock.getTime() >= Date.parse(fixture.completedAt);
+            if (phase === 1) assert.equal(isComplete, false);
+            if (phase === 2) assert.equal(isComplete, true);
+            if (phase === 3 || phase === 4) {
+              assert.ok(isComplete);
+              assert.ok(clock.getTime() >= Date.parse(fixture.completedAt) + 60 * 60_000);
+              assert.equal(completed.has(fixture.id), false);
+              completed.add(fixture.id);
+              await context.reply(`Synthetic analysis ${phase === 3 ? 1 : 2}: verified complete.`);
+            }
+            if (phase === 4) {
+              await context.task!({
+                action: 'finish',
+                id: task.id,
+                status: 'done',
+                result: 'Both synthetic analyses delivered.',
+              });
+            } else {
+              await context.task!({
+                action: 'update',
+                id: task.id,
+                nextCheck:
+                  phase === 2
+                    ? new Date(Date.parse(fixture.completedAt) + 60 * 60_000).toISOString()
+                    : phase === 0
+                      ? fixture.expectedEnd
+                      : phase === 1
+                        ? fixture.completedAt
+                        : new Date(
+                            Date.parse(fixtures.find(({ id }) => !completed.has(id))!.completedAt) +
+                              60 * 60_000,
+                          ).toISOString(),
+              });
+            }
+            phase++;
+            return { status: 'succeeded' };
+          };
+          t.after(async () => {
+            inspectObserver = previousObserver;
+            dependencies.taskChecks = previousChecks;
+            if (task)
+              await db.pool.query("UPDATE tasks SET state='cancelled' WHERE id=$1", [task.id]);
+            await db.pool.query(
+              `DELETE FROM ${bossSchema}.job WHERE name='thread-drain'
+               AND start_after>='2035-01-01'::timestamptz AND data->>'threadId'=$1`,
+              [threadId],
+            );
+          });
+          const request = await userMessages.submit(prompt);
+          await waitFor(settled(request.turnId));
+          await waitFor(() => calls === 1);
+          await waitFor(
+            async () =>
+              !(
+                await db.pool.query(
+                  "SELECT 1 FROM turns WHERE session_id=$1 AND status IN ('queued','running')",
+                  [task!.id],
+                )
+              ).rowCount,
+          );
+          await thread.stopThreadWorkers();
+          await thread.initializeThreads();
+          await thread.startThreadWorkers(dependencies);
+          const idleCalls = calls;
+          await service.resumeDue(threadId);
+          assert.equal(calls, idleCalls);
+          for (let step = 0; step < checkpoints.length; step++) {
+            service = createTasks({ pool: db.pool, ownerId, now: () => clock });
+            clock = new Date(checkpoints[step]!);
+            await Promise.all([service.resumeDue(threadId), service.resumeDue(threadId)]);
+            await waitFor(() => calls === step + 2);
+            await waitFor(
+              async () =>
+                !(
+                  await db.pool.query(
+                    "SELECT 1 FROM turns WHERE session_id=$1 AND status IN ('queued','running')",
+                    [task!.id],
+                  )
+                ).rowCount,
+            );
+            await service.resumeDue(threadId);
+            assert.equal(calls, step + 2);
+          }
+          assert.equal((await tasks.read()).find(({ id }) => id === task!.id)?.status, 'done');
+          const reports = await db.pool.query(
+            "SELECT text FROM messages WHERE owner_id=$1 AND text LIKE 'Synthetic analysis %: verified complete.' ORDER BY created_at,id",
+            [ownerId],
+          );
+          assert.deepEqual(
+            reports.rows.map(({ text }) => text),
+            [
+              'Synthetic analysis 1: verified complete.',
+              'Synthetic analysis 2: verified complete.',
+            ],
+          );
+          clock = new Date('2035-02-01T00:00:00Z');
+          await service.resumeDue(threadId);
+          assert.equal(calls, 5);
+        },
+      );
+
       await t.test('a task resumes its own session when its next check is due', async (t) => {
         const previousObserver = inspectObserver;
         const prompt = 'Track a synthetic reply after connecting its source.';

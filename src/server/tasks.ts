@@ -183,6 +183,7 @@ export function createTasks(options: {
     check: z.infer<typeof wakeCheck>,
   ) => Promise<{ changed: boolean; baseline?: string; summary?: string }>;
   onTaskDone?: (taskId: string) => void;
+  now?: () => Date;
 }) {
   const { pool, ownerId } = options;
   const refresh = options.refresh ?? (() => {});
@@ -752,14 +753,14 @@ export function createTasks(options: {
         `WITH due AS (
            SELECT t.id,t.next_check,t.wake_check,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
              ORDER BY u.started_at DESC NULLS LAST,u.created_at DESC,u.id DESC LIMIT 1) AS turn_id
-           FROM tasks t WHERE t.owner_id=$1 AND t.state='open' AND t.next_check<=now()
+           FROM tasks t WHERE t.owner_id=$1 AND t.state='open' AND t.next_check<=COALESCE($3::timestamptz,now())
              AND (t.activity_key IS NULL OR NOT EXISTS (SELECT 1 FROM preferences p WHERE p.owner_id=t.owner_id AND p.proactive_paused))
              AND EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id AND u.thread_id=$2)
              AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
                AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))
          )
          SELECT due.id,due.turn_id,due.next_check,due.wake_check FROM due`,
-        [ownerId, threadId],
+        [ownerId, threadId, options.now?.() ?? null],
       );
       const plain: typeof rows = [];
       const withCheck: typeof rows = [];

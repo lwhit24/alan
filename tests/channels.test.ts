@@ -2178,6 +2178,27 @@ test(
       await transport.post(approval);
       assert.equal(webhookChecks, 3);
       assert.ok(deliveries.at(-1)?.reply_markup);
+      const prose = Array.from(
+        { length: 500 },
+        (_, index) => `Research finding ${index}: synthetic evidence.`,
+      ).join('\n');
+      const proseStart = deliveries.length;
+      const proseResult = await transport.post({
+        channelId: approval.channelId,
+        accountId: approval.accountId,
+        threadId: approval.threadId,
+        text: prose,
+      });
+      assert.ok(proseResult.ids && proseResult.ids.length > 1);
+      const proseParts = deliveries.slice(proseStart);
+      assert.ok(proseParts.every((part) => typeof part.text === 'string' && !part.reply_markup));
+      for (let index = 0; index < 500; index++) {
+        assert.equal(
+          proseParts.filter((part) => String(part.text).includes(`Research finding ${index}:`))
+            .length,
+          1,
+        );
+      }
       const long = await transport.post({
         ...approval,
         text: 'Long fixture sentence. '.repeat(230),
