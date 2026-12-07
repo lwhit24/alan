@@ -339,7 +339,7 @@ export function createTaskMonitoring(options: {
     if (action === 'resume' && policy.until_at && policy.until_at <= (await clock(client)))
       throw new Error('This monitoring objective has expired.');
     await client.query(
-      `UPDATE task_monitoring SET state=$3,revision=revision+1,generation=generation+1,authority=$4,task_revision=$5
+      `UPDATE task_monitoring SET state=$3,revision=revision+1,generation=generation+1,authority=$4,task_revision=$5,held_reason=NULL
       WHERE owner_id=$1 AND task_id=$2`,
       [
         ownerId,

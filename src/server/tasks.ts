@@ -61,6 +61,7 @@ const wakeCheck = z
     baseline: z.string().max(256).optional(),
     intervalMinutes: z.number().int().min(1).max(1440).optional(),
     failures: z.number().int().min(0).max(10).optional(),
+    pending: z.boolean().optional(),
   })
   .strict();
 const credentialUrl = /(?<![\w/])(?:[a-z][a-z\d+.-]*:)?\/\/[^/\s?#<>]*@/iu;
@@ -855,6 +856,24 @@ export function createTasks(options: {
         (request.nextCheck !== undefined || request.wakeCheck !== undefined)
       )
         await monitoring.checkpoint(client, id, request.nextCheck);
+      if (
+        request.action === 'update' &&
+        request.wakeCheck &&
+        request.wakeCheck.baseline === undefined &&
+        (await monitoring.get(client, id))
+      ) {
+        const previous = (
+          await client.query('SELECT wake_check FROM tasks WHERE id=$1 AND owner_id=$2', [
+            id,
+            ownerId,
+          ])
+        ).rows[0]?.wake_check;
+        if (
+          previous?.kind === request.wakeCheck.kind &&
+          previous.target === request.wakeCheck.target
+        )
+          request.wakeCheck.baseline = previous.baseline;
+      }
       const updated =
         request.action === 'update'
           ? await client.query(
@@ -891,6 +910,12 @@ export function createTasks(options: {
                 priorMessageId ?? null,
               ],
             );
+      if (request.action === 'update' && request.nextCheck)
+        await client.query(
+          `UPDATE tasks t SET wake_check=wake_check-'pending'
+        WHERE t.id=$1 AND t.owner_id=$2 AND EXISTS(SELECT 1 FROM task_monitoring m WHERE m.owner_id=t.owner_id AND m.task_id=t.id)`,
+          [id, ownerId],
+        );
       if (!updated.rowCount)
         throw failure(
           'The task is closed, its step index is out of range, or it has an owner update to read.',
@@ -982,10 +1007,10 @@ export function createTasks(options: {
   ) {
     const key = `task-check:${row.id}:${row.next_check.getTime()}:${row.generation}`;
     if (!(await monitoring.cycle(client, row.id, key, undefined, row.generation))) return false;
-    await client.query(
-      'UPDATE tasks SET next_check=NULL,wake_check=NULL WHERE id=$1 AND owner_id=$2',
-      [row.id, ownerId],
-    );
+    await client.query('UPDATE tasks SET next_check=NULL WHERE id=$1 AND owner_id=$2', [
+      row.id,
+      ownerId,
+    ]);
     await resumeTurn(
       row.turn_id,
       key,
@@ -1124,7 +1149,10 @@ export function createTasks(options: {
               );
             return false;
           }
-          if (!outcome?.changed) {
+          const pending =
+            row.wake_check?.pending ||
+            (row.wake_check?.kind !== 'file_exists' && !row.wake_check?.baseline);
+          if (!outcome?.changed && !pending) {
             await client.query(`UPDATE tasks SET wake_check=$3 WHERE owner_id=$1 AND id=$2`, [
               ownerId,
               row.id,
@@ -1137,11 +1165,23 @@ export function createTasks(options: {
             return false;
           }
           try {
-            return await resumeMonitoring(
+            const resumed = await resumeMonitoring(
               client,
               { ...row, generation: row.generation! },
               threadId,
             );
+            if (resumed)
+              await client.query('UPDATE tasks SET wake_check=$3 WHERE owner_id=$1 AND id=$2', [
+                ownerId,
+                row.id,
+                JSON.stringify({
+                  ...row.wake_check,
+                  baseline: outcome?.baseline ?? row.wake_check?.baseline,
+                  failures: 0,
+                  pending: true,
+                }),
+              ]);
+            return resumed;
           } catch (error) {
             await holdMonitoring(client, row, threadId, error);
             return false;
