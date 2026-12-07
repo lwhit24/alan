@@ -9781,12 +9781,19 @@ test('ChatGPT discovery preserves account visibility and reasoning controls thro
     'gpt-6.2-sol',
   ]);
   for (const definition of definitions) {
+    let admissions = 0;
     const { runtime, model } = await createPiModelRuntime({
       provider: 'openai',
       method: 'subscription',
       definition,
       effort: 'low',
       read: async () => credential,
+      reserve: async (_estimate, bound) => {
+        admissions++;
+        assert.equal(bound?.billing, 'subscription');
+        assert.ok(bound.maximumTokens > 0);
+        return async () => {};
+      },
     });
     for (const reasoning of definition.choice.efforts) {
       assert.ok(reasoning !== 'off');
@@ -9798,6 +9805,7 @@ test('ChatGPT discovery preserves account visibility and reasoning controls thro
           reasoning,
           fetch: async (input, init) => {
             calls++;
+            assert.ok(admissions > 0);
             assert.equal(String(input), 'https://api.openai.com/v1/responses');
             assert.equal(
               new Headers(init?.headers).get('authorization'),
@@ -14619,7 +14627,9 @@ test('preparation reserves model cost before dispatch and blocks a request witho
               },
         },
       },
-      reserve: async (estimate) => {
+      reserve: async (estimate, bound) => {
+        assert.equal(bound?.billing, 'api');
+        assert.ok(bound.maximumTokens >= 100);
         const maximum = typeof estimate === 'function' ? estimate() : estimate;
         reservations++;
         assert.equal(calls, 0);

@@ -1559,6 +1559,11 @@ export function nodTools(
           : [],
     },
     bind(toolDefinitions.send_message, async (p) => {
+      if (context.taskContext?.monitoring && !p.result)
+        throw new MessageRejectedError(
+          'invalid_arguments',
+          'A monitored finding needs a stable source, event, kind and revision. Use ask_user for a necessary question.',
+        );
       const visual =
         p.presentation === undefined
           ? undefined

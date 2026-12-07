@@ -570,11 +570,13 @@ export function createTasks(options: {
       if (request.operation === 'status')
         return policy
           ? {
-              state: policy.state,
+              state: policy.task_state === 'open' ? policy.state : 'stopped',
               renewal: policy.renewal,
               until: policy.until_at,
               leaseUntil: policy.lease_until,
               limits: policy.limits,
+              ownerLimits: monitoring.ownerLimits,
+              urgentUntil: policy.urgent_until,
               sources: policy.sources,
             }
           : { monitoring: null };
@@ -605,6 +607,20 @@ export function createTasks(options: {
         if (request.nextCheck === undefined)
           throw failure('Supply a timestamp or null to change this checkpoint.');
         await monitoring.checkpoint(client, request.id, request.nextCheck);
+        if (policy)
+          await client.query(
+            `UPDATE task_monitoring m SET authority=$3,task_revision=t.revision
+          FROM tasks t WHERE m.owner_id=$1 AND m.task_id=$2 AND t.owner_id=m.owner_id AND t.id=m.task_id`,
+            [
+              ownerId,
+              request.id,
+              JSON.stringify({
+                ...policy.authority,
+                basis: authority.basis,
+                instructionRevision: authority.instructionRevision,
+              }),
+            ],
+          );
         await client.query(
           `UPDATE tasks SET next_check=$3,wake_check=CASE WHEN $3::timestamptz IS NULL THEN NULL ELSE wake_check END
           WHERE owner_id=$1 AND id=$2 AND state='open'`,
@@ -1215,6 +1231,19 @@ export function createTasks(options: {
     await resumeDue((await transaction((client) => lockThread(client), pool)).id);
   }
 
+  async function ownerMonitoringControl(client: Pick<PoolClient, 'query'>, turnId: string) {
+    return Boolean(
+      (
+        await client.query(
+          `SELECT 1 FROM turns u JOIN tasks t ON t.owner_id=u.owner_id AND t.session_id=u.session_id
+      JOIN messages m ON m.owner_id=u.owner_id AND m.id=u.message_id
+      WHERE u.id=$1 AND u.owner_id=$2 AND u.source IN ('user','task') AND NOT u.proactive
+      AND m.role='user' AND m.hidden_at IS NULL AND m.id<>t.source_message_id AND NOT ${withdrawnSql('m')}`,
+          [turnId, ownerId],
+        )
+      ).rowCount,
+    );
+  }
   async function monitoringTurn(turn: TurnRef) {
     let refused = false;
     await transaction(async (client) => {
@@ -1228,7 +1257,7 @@ export function createTasks(options: {
               ownerId,
             ])
           ).rows[0];
-          if (!row?.task_id) return;
+          if (!row?.task_id || (await ownerMonitoringControl(client, turn.turnId))) return;
           try {
             const admitted = await monitoring.begin(client, row.task_id, turn.turnId);
             if (admitted) {
@@ -1282,6 +1311,13 @@ export function createTasks(options: {
       )
     ).rows[0];
     if (!row) return false;
+    if (await ownerMonitoringControl(pool, turnId)) {
+      if (bound?.billing === 'api')
+        throw new MonitoringLimitError(
+          'Paid API expenditure is not authorised for monitoring control. Use the subscription reasoning model.',
+        );
+      return false;
+    }
     let failure: unknown;
     const admitted = await transaction(async (client) => {
       await lockThread(client);
@@ -1305,7 +1341,17 @@ export function createTasks(options: {
       );
     }, pool);
     if (failure) throw failure;
-    return admitted;
+    if (!admitted) return false;
+    return async (_spentUsd: number | null, tokens?: number) => {
+      await transaction(async (client) => {
+        await lockThread(client);
+        await withTurnLock(
+          turnId,
+          () => monitoring.settleRequest(client, row.id, admitted, tokens),
+          client,
+        );
+      }, pool).catch((error) => logFailure('monitoring_capacity_settle', error));
+    };
   }
   async function saveMonitoringResult(
     client: PoolClient,
@@ -1319,6 +1365,8 @@ export function createTasks(options: {
         ownerId,
       ])
     ).rows[0];
+    if (!result && (await ownerMonitoringControl(client, turn.turnId)))
+      return { id: await save(), inserted: true };
     return row?.task_id
       ? monitoring.saveResult(client, row.task_id, result, save)
       : { id: await save(), inserted: true };
@@ -1397,15 +1445,17 @@ export function createTasks(options: {
       )
     ).rows[0];
     if (!row) return;
+    const monitored = Boolean(await monitoring.get(pool, row.id));
+    const control = monitored && (await ownerMonitoringControl(pool, turn.turnId));
     return {
       id: row.id,
       title: row.title,
       brief:
         row.brief +
-        ((await monitoring.get(pool, row.id))
+        (monitored
           ? '\nThis is a bounded monitored objective. Read schedules-and-watches. Use task monitor status for its limits and sources. Save a future checkpoint after a check; result identities are required for findings; task finish completes the objective.'
           : ''),
-      ...((await monitoring.get(pool, row.id)) ? { monitoring: true } : {}),
+      ...(monitored && !control ? { monitoring: true } : {}),
       doneWhen: row.done_when,
       revision: row.revision,
       messageId: row.message_id,

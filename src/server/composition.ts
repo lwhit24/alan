@@ -2416,7 +2416,7 @@ async function initializeApplication(
               task: monitoringRequest.id,
               weeklyUsd: apiUsd,
             });
-            if (paid.confirm)
+            if (paid.confirm || paid.basis.kind === 'read')
               throw new Error('Paid API expenditure needs explicit owner authorisation.');
           }
           monitoringAuthority = {
@@ -3157,7 +3157,7 @@ async function initializeApplication(
     }
   }
   await startThreadConsumers?.();
-  await tasks.wakeDue();
+  void admission.run(() => tasks.wakeDue())?.catch((error) => logFailure('task_recovery', error));
   await onboardingSuggestions.initialize();
   if (adapters.model.configured)
     void admission.run(integrations.resumeWritingStyle)?.catch(() => {});

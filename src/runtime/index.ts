@@ -568,6 +568,7 @@ export function createAgentRuntime(dependencies: {
       bufferedText = '';
     };
     const queueStreamReply = (text: string, id: string) => {
+      if (context.taskContext?.monitoring) return;
       streamSubmitted = true;
       if (!context.taskContext) {
         spoke = true;
@@ -1790,9 +1791,8 @@ export function createAgentRuntime(dependencies: {
       );
       await settlePrompt();
       if (
-        context.scheduledRun &&
+        ((context.scheduledRun && !speaks) || context.taskContext?.monitoring) &&
         !context.proactivity &&
-        !speaks &&
         status === 'succeeded' &&
         !stopped &&
         !reported &&
@@ -1806,7 +1806,9 @@ export function createAgentRuntime(dependencies: {
           try {
             await session!.prompt(
               instruct(
-                'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
+                context.taskContext?.monitoring
+                  ? 'This monitored finding has not been delivered. Call send_message with its stable source/event/kind/revision identity, or ask_user for a necessary question. If there is no finding, keep the next checkpoint and end quietly.'
+                  : 'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
               ),
               [],
               undefined,
@@ -1820,7 +1822,13 @@ export function createAgentRuntime(dependencies: {
             modelIncomplete = undefined;
             contextExhausted = false;
           }
-          if (status === 'succeeded' && !stopped && !reported && !scheduleObserved) {
+          if (
+            status === 'succeeded' &&
+            !stopped &&
+            !reported &&
+            !scheduleObserved &&
+            !context.taskContext?.monitoring
+          ) {
             if (!nudgeSucceeded) await deliverReply(undelivered);
             else {
               const retryText = finalText.trim();
@@ -1831,6 +1839,7 @@ export function createAgentRuntime(dependencies: {
       }
       if (
         speaks &&
+        !context.taskContext?.monitoring &&
         !context.proactivity &&
         status === 'succeeded' &&
         !answered &&
@@ -1839,7 +1848,10 @@ export function createAgentRuntime(dependencies: {
       )
         await deliverReply(lastNote);
       const result =
-        context.taskContext && taskResult && taskResult.trim() !== lastReply
+        context.taskContext &&
+        !context.taskContext.monitoring &&
+        taskResult &&
+        taskResult.trim() !== lastReply
           ? taskResult
           : undefined;
       const spokenReply = result?.trim() || lastReply;
@@ -1847,7 +1859,9 @@ export function createAgentRuntime(dependencies: {
         context.taskContext && status === 'succeeded'
           ? finalDelivered
             ? lastReply || context.taskContext.title
-            : taskResult.trim()
+            : context.taskContext.monitoring
+              ? ''
+              : taskResult.trim()
           : '';
       waitingForUser = status !== 'succeeded';
       completed = true;

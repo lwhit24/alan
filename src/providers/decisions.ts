@@ -386,7 +386,7 @@ export function createDecisionModel(options: {
                   1_000_000
                 : null))
             : null;
-        await settleBudget?.(costUsd);
+        await settleBudget?.(costUsd, usage ? usage.input_tokens + usage.output_tokens : undefined);
         report?.({
           id,
           provider: connection.provider,

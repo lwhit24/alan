@@ -26,6 +26,9 @@ export const monitoringLimits = z
     sourceIntervalMs: z.number().int().min(60_000).max(86_400_000).default(900_000),
     modelIntervalMs: z.number().int().min(60_000).max(86_400_000).default(60_000),
     urgentModelIntervalMs: z.number().int().min(60_000).max(86_400_000).default(300_000),
+    urgentCycles: z.number().int().min(1).max(48).default(12),
+    urgentReadsDay: z.number().int().min(1).max(480).default(240),
+    urgentSourceIntervalMs: z.number().int().min(60_000).max(86_400_000).default(60_000),
     urgentWindowMs: z.number().int().min(60_000).max(86_400_000).default(21_600_000),
     apiUsd: z.number().finite().min(0).max(5).default(0),
   })

@@ -308,7 +308,7 @@ export function createLedger({
         turnId: string,
         maximum: Parameters<NonNullable<ModelAccess['reserve']>>[0],
         bound: Parameters<NonNullable<ModelAccess['reserve']>>[1],
-      ) => Promise<boolean>)
+      ) => Promise<false | Awaited<ReturnType<NonNullable<ModelAccess['reserve']>>>>)
     | undefined;
   const activeExecution = new AsyncLocalStorage<
     ExecutionScope & Pick<AgentSessionOptions, 'onEvent'>
@@ -462,13 +462,14 @@ export function createLedger({
     bound?: Parameters<NonNullable<ModelAccess['reserve']>>[1],
   ) {
     const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
-    if (turnId && (await monitoringBudget?.(turnId, maximum, bound))) {
-      if (await limitReached()) throw new Error(spendingLimitReached);
-    }
+    const monitoringSettlement = turnId
+      ? await monitoringBudget?.(turnId, maximum, bound)
+      : undefined;
+    if (monitoringSettlement && (await limitReached())) throw new Error(spendingLimitReached);
     const scope = preparation.getStore();
     if (scope?.closed) throw new Error('This automatic preparation has stopped.');
     await flushUsage();
-    if (!scope) return async () => {};
+    if (!scope) return monitoringSettlement || (async () => {});
     const maximumUsd = typeof maximum === 'function' ? maximum() : maximum;
     if (maximumUsd === null || !Number.isFinite(maximumUsd) || maximumUsd < 0)
       throw new Error('Automatic preparation stopped because this model has no cost estimate.');
@@ -512,7 +513,8 @@ export function createLedger({
       );
     }, pool);
     let settled = false;
-    const settle = async (spentUsd: number | null) => {
+    const settle = async (spentUsd: number | null, tokens?: number) => {
+      if (monitoringSettlement) await monitoringSettlement(spentUsd, tokens);
       if (settled || spentUsd === null || !Number.isFinite(spentUsd) || spentUsd < 0) return;
       settled = true;
       await pool

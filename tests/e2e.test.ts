@@ -420,6 +420,39 @@ test(
         .length,
       1,
     );
+    const [anchor] = await nod.query<{ message_id: string }>(
+      'SELECT message_id FROM tasks WHERE id=$1',
+      [task.id],
+    );
+    const control = async (text: string) => {
+      await nod.send(text, { replyTo: anchor!.message_id });
+      await nod.settle();
+    };
+    await control('Pause this monitoring objective.');
+    assert.equal(
+      (await nod.query('SELECT state FROM task_monitoring WHERE task_id=$1', [task.id]))[0].state,
+      'paused',
+    );
+    await control('Resume this monitoring objective.');
+    assert.equal(
+      (await nod.query('SELECT state FROM task_monitoring WHERE task_id=$1', [task.id]))[0].state,
+      'active',
+    );
+    await control('Use the standard research allowance for this monitoring objective.');
+    assert.equal(
+      (
+        await nod.query(
+          "SELECT (limits->>'requestsCycle')::int AS n FROM task_monitoring WHERE task_id=$1",
+          [task.id],
+        )
+      )[0].n,
+      8,
+    );
+    await control('Clear the next check for this monitoring objective.');
+    assert.equal(
+      (await nod.query('SELECT next_check FROM tasks WHERE id=$1', [task.id]))[0].next_check,
+      null,
+    );
     await nod.release('monitor-result-ready');
     const due = async () => {
       await nod.query(
@@ -428,7 +461,9 @@ test(
       await nod.query("UPDATE tasks SET next_check=now()-interval '1 minute' WHERE id=$1", [
         task.id,
       ]);
-      await nod.query("UPDATE task_monitoring SET lease_until=now()-interval '1 minute'");
+      await nod.query(
+        "UPDATE task_monitoring SET lease_until=now()-interval '1 minute',checkpoint_cleared=false",
+      );
       await nod.crash();
       await nod.restart();
     };
@@ -474,5 +509,53 @@ test(
       stopped,
     );
     assert.equal((await nod.query("SELECT 1 FROM turns WHERE status='failed'")).length, 0);
+  },
+);
+
+test(
+  'end to end, journey, reply and platform objectives use the same continuation contract',
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 180_000 },
+  async (t) => {
+    for (const instruction of [
+      'Keep an eye on my journey and tell me if I need to change route.',
+      'Let me know when they respond to that email.',
+      'Tell me if my train’s departure platform changes.',
+    ])
+      await t.test(instruction, async (t) => {
+        const nod = await startNod({ checker: true });
+        t.after(() => nod.close());
+        await nod.send(instruction);
+        await nod.settle();
+        const [task] = await nod.query<{ id: string }>(
+          "SELECT id FROM tasks WHERE title='Synthetic monitored research'",
+        );
+        assert.ok(task);
+        await nod.release('monitor-result-ready');
+        await nod.release('monitor-objective-complete');
+        await nod.query(
+          "UPDATE task_monitoring_results SET created_at=created_at-interval '2 minutes' WHERE kind='cycle'",
+        );
+        await nod.query("UPDATE tasks SET next_check=now()-interval '1 minute' WHERE id=$1", [
+          task.id,
+        ]);
+        await nod.crash();
+        await nod.restart();
+        await nod.until(
+          async () =>
+            (await nod.query("SELECT 1 FROM tasks WHERE id=$1 AND state='done'", [task.id]))
+              .length === 1,
+        );
+        await nod.settle();
+        assert.equal(
+          (await nod.query("SELECT 1 FROM messages WHERE text='Synthetic monitored finding'"))
+            .length,
+          1,
+        );
+        assert.equal(
+          (await nod.query("SELECT 1 FROM task_monitoring_results WHERE kind='result'")).length,
+          1,
+        );
+        assert.equal((await nod.query("SELECT 1 FROM approvals WHERE status='pending'")).length, 0);
+      });
   },
 );

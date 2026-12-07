@@ -1373,7 +1373,7 @@ export async function createPiModelRuntime(
     let status: number | undefined;
     let transportCause: string | undefined;
     let completeRequest: ((error?: string, status?: number) => Promise<void>) | undefined;
-    let settleBudget: ((spentUsd: number | null) => Promise<void>) | undefined;
+    let settleBudget: Awaited<ReturnType<NonNullable<ModelAccess['reserve']>>> | undefined;
     const silence = new AbortController();
     const quiet = { ms: 0, streaming: false };
     let silenceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1618,7 +1618,14 @@ export async function createPiModelRuntime(
           }
           if (event.type === 'done' || event.type === 'error') {
             const message = event.type === 'done' ? event.message : event.error;
-            await settleBudget?.(piUsageMetrics(message.usage).costUsd ?? null);
+            const metrics = piUsageMetrics(message.usage);
+            const tokens = [
+              metrics.inputTokens,
+              metrics.outputTokens,
+              metrics.cacheReadTokens,
+              metrics.cacheWriteTokens,
+            ].reduce((sum: number, value) => sum + (value ?? 0), 0);
+            await settleBudget?.(metrics.costUsd ?? null, tokens > 0 ? tokens : undefined);
             requestFacts.set(message, {
               requestPhase: phase,
               requestKind: cacheWarm ? 'cache_warm' : 'regular',
