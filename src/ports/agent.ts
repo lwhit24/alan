@@ -1,3 +1,4 @@
+import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import type { Presentation } from '../shared/presentation.ts';
 import type { AnswerChoices } from '../shared/answer-choices.ts';
 import type { ProviderUsageEvent } from './provider-usage.ts';
@@ -167,7 +168,12 @@ export interface RuntimeContext {
   memory?: string;
   memoryBrief?: MemoryBrief;
   learnedSkills?: Array<{ name: string; description: string }>;
-  checkIn?: { budgetUsd: number; spentUsd: number; planUsd?: number };
+  checkIn?: {
+    budgetUsd: number;
+    spentUsd: number;
+    planUsd?: number;
+    includePlanEstimate?: boolean;
+  };
   spendingLimitReached?: { monthlyUsd: number };
   previousFailure?: string;
   withdrawnRequest?: 'stopped' | 'failed';
@@ -178,6 +184,7 @@ export interface RuntimeContext {
     title: string;
     brief: string;
     doneWhen: string;
+    monitoring?: boolean;
     revision: number;
     messageId?: string | null;
   };
@@ -200,6 +207,7 @@ export interface RuntimeContext {
     replyToMessageId?: string | null,
     presentation?: Presentation,
     handoff?: boolean,
+    result?: MonitoringResult,
   ): Promise<void>;
   validatePresentation?(presentation: Presentation): Promise<void>;
   reactToMessage?(

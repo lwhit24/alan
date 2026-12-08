@@ -389,6 +389,62 @@ test('partial delivery continues across browser and app reads in chat and saved 
   }
 });
 
+test('monitored findings require result identities and plain completion cannot bypass delivery receipts', async () => {
+  for (const deliver of [false, true]) {
+    let prompts = 0;
+    const identities: unknown[] = [];
+    const { result, replies } = await fixture(
+      async (tools, emit) => {
+        prompts++;
+        if (prompts === 1) {
+          await assert.rejects(
+            call(tools, 'send_message', { text: 'Synthetic finding', intent: 'update' }),
+            /stable source/,
+          );
+          emit({ type: 'final', text: 'Unidentified synthetic finding' });
+        } else if (deliver) {
+          await call(tools, 'send_message', {
+            text: 'Identified synthetic finding',
+            intent: 'update',
+            result: { source: 'fixture:source', event: 'fixture:event', kind: 'finding' },
+          });
+          await call(tools, 'send_message', {
+            text: 'Identified synthetic finding',
+            intent: 'update',
+            result: { source: 'fixture:source', event: 'fixture:next-event', kind: 'finding' },
+          });
+          emit({ type: 'final', text: '' });
+        } else emit({ type: 'final', text: 'Unidentified finding again' });
+      },
+      {
+        background: true,
+        automatic: true,
+        taskContext: {
+          id: randomUUID(),
+          title: 'Synthetic monitor',
+          brief: 'Monitor this fixture.',
+          doneWhen: 'The owner stops',
+          revision: 1,
+          monitoring: true,
+        },
+        reply: async (_text, _stream, _reply, _presentation, _handoff, identity) => {
+          identities.push(identity);
+        },
+      },
+    );
+    assert.equal(prompts, 2);
+    assert.deepEqual(replies, []);
+    assert.equal(identities.length, deliver ? 2 : 0);
+    if (deliver)
+      assert.deepEqual(identities[0], {
+        source: 'fixture:source',
+        event: 'fixture:event',
+        kind: 'finding',
+      });
+    assert.equal(result.result, undefined);
+  }
+});
+
 test('native visual replies need no filler and deduplicate only identical content', async () => {
   const visual: Presentation = {
     version: 1,

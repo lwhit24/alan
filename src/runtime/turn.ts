@@ -1,3 +1,4 @@
+import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import type { Presentation } from '../shared/presentation.ts';
 import type { AnswerChoices } from '../shared/answer-choices.ts';
 import type { RuntimeContext } from '../ports/agent.ts';
@@ -20,6 +21,7 @@ export interface Turn {
     presentation?: Presentation,
     handoff?: boolean,
     partial?: boolean,
+    result?: MonitoringResult,
   ): Promise<ReplyDelivery>;
   pause(
     reason: 'question' | 'approval' | 'credentials' | 'browser',

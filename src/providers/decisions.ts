@@ -254,6 +254,7 @@ export function createDecisionModel(options: {
         priced
           ? (Buffer.byteLength(requestBody) * Math.max(service.rate, 0.125)) / 1_000_000
           : null,
+        { billing: 'api', maximumTokens: Buffer.byteLength(requestBody) + 16_384 },
       );
       const started = performance.now();
       let dispatched = false;
@@ -385,7 +386,7 @@ export function createDecisionModel(options: {
                   1_000_000
                 : null))
             : null;
-        await settleBudget?.(costUsd);
+        await settleBudget?.(costUsd, usage ? usage.input_tokens + usage.output_tokens : undefined);
         report?.({
           id,
           provider: connection.provider,

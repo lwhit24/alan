@@ -4,7 +4,596 @@ import test from 'node:test';
 import pg from 'pg';
 import type { ProviderUsageEvent } from '../src/ports/provider-usage.ts';
 import { createLedger } from '../src/server/ledger.ts';
+import { createTaskMonitoring, monitoringRetryAt } from '../src/server/task-monitoring.ts';
+import { transaction } from '../src/server/transaction.ts';
 import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
+
+test('monitoring source delays accept HTTP dates and seconds while rejecting invalid delays', () => {
+  const at = Date.parse('2038-01-01T00:00:00Z');
+  assert.equal(monitoringRetryAt('28800', at)?.getTime(), at + 8 * 3_600_000);
+  assert.equal(
+    monitoringRetryAt('Fri, 01 Jan 2038 08:00:00 GMT', at)?.getTime(),
+    at + 8 * 3_600_000,
+  );
+  for (const value of [null, 'bad', '-1', '99999999999999999999999', '0'])
+    assert.equal(monitoringRetryAt(value, at), undefined);
+});
+
+test('monitoring authority checks refuse metered helpers before a policy exists and preserve the refusal', async (t) => {
+  const pool = new pg.Pool();
+  t.after(() => pool.end());
+  t.mock.method(pool, 'query', async () =>
+    assert.fail('Authority admission must happen before database or provider work.'),
+  );
+  const ledger = createLedger({ pool, ownerId: 'fixture-owner' });
+  let dispatched = 0;
+  const api = async () => {
+    await ledger.reserve(0.01, { billing: 'api', maximumTokens: 100 });
+    dispatched++;
+  };
+  await assert.rejects(ledger.withSubscriptionOnly(api), /subscription-based Trust model/);
+  await assert.rejects(
+    ledger.withSubscriptionOnly(async () => {
+      await api().catch(() => undefined);
+      return { confirm: true };
+    }),
+    /metered API expenditure is not authorised/,
+  );
+  assert.equal(dispatched, 0);
+  await ledger.withSubscriptionOnly(async () => {
+    const settle = await ledger.reserve(null, { billing: 'subscription', maximumTokens: 100 });
+    await settle(null, 50);
+  });
+  await ledger.reserve(0.01, { billing: 'api', maximumTokens: 100 });
+});
+
+test(
+  'monitoring authority and renewable leases persist without resetting capacity',
+  {
+    skip: !process.env.TEST_DATABASE_URL,
+  },
+  async () => {
+    const schema = `test_monitor_${randomUUID().replaceAll('-', '')}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const pool = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+    });
+    try {
+      await pool.query(`CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,hidden_at timestamptz,turn_id uuid);
+        CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,status text,withdrawn boolean DEFAULT false,message_id uuid);
+      CREATE TABLE preferences(owner_id text PRIMARY KEY,rules text);
+      CREATE TABLE tasks(id uuid PRIMARY KEY,owner_id text,state text,revision integer,
+        session_id uuid,source_message_id uuid REFERENCES messages(id));`);
+      const id = randomUUID();
+      const message = randomUUID();
+      await pool.query(
+        "INSERT INTO messages(id,owner_id,role,hidden_at) VALUES($1,'fixture-owner','user',NULL)",
+        [message],
+      );
+      await pool.query("INSERT INTO tasks VALUES($1,'fixture-owner','open',1,$1,$2)", [
+        id,
+        message,
+      ]);
+      let at = new Date('2035-01-01T12:00:00Z');
+      const options = { pool, ownerId: 'fixture-owner', now: () => at };
+      let monitoring = createTaskMonitoring(options);
+      await monitoring.initialize();
+      const authority = {
+        basis: { kind: 'message' as const, messageId: message, quote: 'Keep monitoring' },
+        instructionRevision: {},
+      };
+      await transaction(
+        (client) => monitoring.configure(client, id, { renewal: 'ongoing' }, authority),
+        pool,
+      );
+      await transaction((client) => monitoring.record(client, id, 'source', 'fixture-read'), pool);
+      at = new Date('2035-01-10T12:00:00Z');
+      monitoring = createTaskMonitoring(options);
+      await monitoring.initialize();
+      const renewed = await transaction((client) => monitoring.eligible(client, id), pool);
+      assert.equal(renewed!.policy.lease_until.toISOString(), '2035-01-17T12:00:00.000Z');
+      assert.equal(
+        (await pool.query('SELECT count(*)::int AS n FROM task_monitoring_results')).rows[0].n,
+        1,
+      );
+      const other = createTaskMonitoring({ ...options, ownerId: 'another-owner' });
+      assert.equal(await other.get(pool, id), undefined);
+      const before = (await monitoring.get(pool, id))!.generation;
+      await transaction((client) => monitoring.checkpoint(client, id, null), pool);
+      assert.equal((await monitoring.get(pool, id))!.generation, before + 1);
+      await transaction((client) => monitoring.control(client, id, 'pause', authority), pool);
+      await assert.rejects(
+        transaction((client) => createTaskMonitoring(options).eligible(client, id), pool),
+        /paused/,
+      );
+      await transaction((client) => monitoring.control(client, id, 'resume', authority), pool);
+      await assert.rejects(
+        transaction((client) => monitoring.checkpoint(client, id, at.toISOString()), pool),
+        /minute ahead/,
+      );
+      await assert.rejects(
+        transaction(
+          (client) => other.configure(client, id, { renewal: 'ongoing' }, authority),
+          pool,
+        ),
+        /owner-started/,
+      );
+      await transaction(
+        (client) =>
+          monitoring.configure(
+            client,
+            id,
+            {
+              renewal: 'finite',
+              until: '2035-01-11T12:00:00Z',
+              limits: { requestsCycle: 12, cycleMs: 600_000 },
+            },
+            authority,
+          ),
+        pool,
+      );
+      at = new Date('2035-01-12T12:00:00Z');
+      await assert.rejects(
+        transaction((client) => monitoring.eligible(client, id), pool),
+        /expired/,
+      );
+      at = new Date('2035-01-10T12:00:00Z');
+      await pool.query("UPDATE tasks SET state='cancelled'");
+      await assert.rejects(
+        transaction((client) => monitoring.eligible(client, id), pool),
+        /stopped/,
+      );
+      await pool.query("UPDATE tasks SET state='open'");
+      const steps = [
+        'confirm event',
+        'read timeline',
+        'read lineups',
+        'read substitutions',
+        'read shots',
+        'read chances',
+        'compare phases',
+        'check turning point',
+        'cross-check report',
+        'assess uncertainty',
+        'draft analysis',
+        'verify conclusions',
+      ];
+      const runResearch = async (profile: 'standard' | 'research', cycleMs?: number) => {
+        await transaction(
+          (client) =>
+            monitoring.configure(
+              client,
+              id,
+              { renewal: 'ongoing', profile, ...(cycleMs ? { limits: { cycleMs } } : {}) },
+              authority,
+            ),
+          pool,
+        );
+        const turnId = randomUUID();
+        await pool.query(
+          "INSERT INTO turns(id,owner_id,status) VALUES($1,'fixture-owner','running')",
+          [turnId],
+        );
+        let completed = 0;
+        let failure: unknown;
+        for (const step of steps) {
+          try {
+            await transaction(
+              (client) =>
+                monitoring.request(client, id, turnId, null, {
+                  billing: 'subscription',
+                  maximumTokens: 20_000,
+                }),
+              pool,
+            );
+            assert.ok(step);
+            completed++;
+            at = new Date(at.getTime() + 35_000);
+          } catch (error) {
+            failure = error;
+            break;
+          }
+        }
+        await pool.query("UPDATE turns SET status='completed' WHERE id=$1", [turnId]);
+        at = new Date(at.getTime() + 60_000);
+        return { completed, failure, turnId };
+      };
+      const standard = await runResearch('standard');
+      assert.ok(standard.completed < steps.length);
+      assert.match(String(standard.failure), /model-request limit/);
+      const short = await runResearch('research', 300_000);
+      assert.ok(short.completed < steps.length);
+      assert.match(String(short.failure), /timed out/);
+      const research = await runResearch('research');
+      assert.equal(research.completed, steps.length);
+      assert.equal(research.failure, undefined);
+      const fresh = createTaskMonitoring(options);
+      const counts = async () =>
+        Number(
+          (
+            await pool.query(
+              "SELECT count(*) AS n FROM task_monitoring_results WHERE kind='request'",
+            )
+          ).rows[0].n,
+        );
+      const beforePaid = await counts();
+      await pool.query("UPDATE turns SET status='running' WHERE id=$1", [research.turnId]);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.request(client, id, research.turnId, 0.01, {
+              billing: 'api',
+              maximumTokens: 100,
+            }),
+          pool,
+        ),
+        /not authorised/,
+      );
+      assert.equal(await counts(), beforePaid);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.request(client, id, research.turnId, null, {
+              billing: 'api',
+              maximumTokens: 100,
+            }),
+          pool,
+        ),
+        /no known price/,
+      );
+      await transaction(
+        (client) =>
+          fresh.request(client, id, research.turnId, null, {
+            billing: 'subscription',
+            maximumTokens: 100,
+          }),
+        pool,
+      );
+      assert.equal(await counts(), beforePaid + 1);
+      await transaction(
+        (client) =>
+          fresh.configure(
+            client,
+            id,
+            { renewal: 'ongoing', sources: ['fixture:events'] },
+            authority,
+          ),
+        pool,
+      );
+      const identity = { source: 'fixture:events', event: 'fixture-event-1', kind: 'analysis' };
+      let writes = 0;
+      const publish = (service: typeof monitoring, event = identity.event) =>
+        transaction(
+          async (client) =>
+            service.saveResult(client, id, { ...identity, event }, async () => {
+              const messageId = randomUUID();
+              await client.query(
+                "INSERT INTO messages(id,owner_id,role,hidden_at) VALUES($1,'fixture-owner','assistant',NULL)",
+                [messageId],
+              );
+              writes++;
+              return messageId;
+            }),
+          pool,
+        );
+      const delivered = await Promise.all([publish(fresh), publish(createTaskMonitoring(options))]);
+      assert.equal(writes, 1);
+      assert.equal(delivered[0]!.id, delivered[1]!.id);
+      assert.deepEqual(delivered.map((row) => row.inserted).sort(), [false, true]);
+      const beforeCheckpoint = (await fresh.get(pool, id))!.generation;
+      await transaction((client) => fresh.checkpoint(client, id, null), pool);
+      assert.ok((await fresh.get(pool, id))!.generation > beforeCheckpoint);
+      assert.equal((await publish(createTaskMonitoring(options))).inserted, false);
+      assert.equal(writes, 1);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            fresh.saveResult(
+              client,
+              id,
+              { ...identity, source: 'another-owner:source' },
+              async () => randomUUID(),
+            ),
+          pool,
+        ),
+        /outside/,
+      );
+      await assert.rejects(
+        transaction(async (client) => {
+          await fresh.saveResult(
+            client,
+            id,
+            { ...identity, event: 'rolled-back-event' },
+            async () => {
+              const messageId = randomUUID();
+              await client.query(
+                "INSERT INTO messages(id,owner_id,role,hidden_at) VALUES($1,'fixture-owner','assistant',NULL)",
+                [messageId],
+              );
+              return messageId;
+            },
+          );
+          throw new Error('Synthetic rollback');
+        }, pool),
+        /Synthetic rollback/,
+      );
+      assert.equal((await publish(fresh, 'rolled-back-event')).inserted, true);
+      for (const revision of ['source-version-1', 'source-version-2']) {
+        const save = () =>
+          transaction(
+            (client) =>
+              fresh.saveResult(client, id, { ...identity, revision }, async () => {
+                const messageId = randomUUID();
+                await client.query(
+                  "INSERT INTO messages(id,owner_id,role,hidden_at) VALUES($1,'fixture-owner','assistant',NULL)",
+                  [messageId],
+                );
+                return messageId;
+              }),
+            pool,
+          );
+        assert.equal((await save()).inserted, true);
+        assert.equal((await save()).inserted, false);
+      }
+    } finally {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  },
+);
+
+test(
+  'monitoring capacity admission serializes owners, settles known tokens and preserves restrictions',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async () => {
+    const schema = `test_monitor_bounds_${randomUUID().replaceAll('-', '')}`;
+    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const pool = new pg.Pool({
+      connectionString: process.env.TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
+    });
+    try {
+      await pool.query(`CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text,role text,hidden_at timestamptz,turn_id uuid);
+        CREATE TABLE turns(id uuid PRIMARY KEY,owner_id text,status text,withdrawn boolean DEFAULT false,message_id uuid);
+        CREATE TABLE preferences(owner_id text PRIMARY KEY,rules text);
+        CREATE TABLE tasks(id uuid PRIMARY KEY,owner_id text,state text,revision integer,session_id uuid,source_message_id uuid REFERENCES messages(id));`);
+      let at = new Date('2038-01-01T00:00:00Z');
+      const ownerId = 'fixture-owner';
+      const source = randomUUID();
+      await pool.query(
+        "INSERT INTO messages(id,owner_id,role,hidden_at) VALUES($1,$2,'user',NULL)",
+        [source, ownerId],
+      );
+      await pool.query("INSERT INTO preferences VALUES($1,'')", [ownerId]);
+      const options = { pool, ownerId, now: () => at };
+      let service = createTaskMonitoring(options);
+      await service.initialize();
+      const id = randomUUID();
+      const turn = randomUUID();
+      const other = randomUUID();
+      const otherTurn = randomUUID();
+      for (const task of [id, other])
+        await pool.query("INSERT INTO tasks VALUES($1,$2,'open',1,$1,$3)", [task, ownerId, source]);
+      for (const value of [turn, otherTurn])
+        await pool.query("INSERT INTO turns(id,owner_id,status) VALUES($1,$2,'completed')", [
+          value,
+          ownerId,
+        ]);
+      const authority = {
+        basis: {
+          kind: 'message' as const,
+          messageId: source,
+          quote: 'Monitor the synthetic source until I stop',
+        },
+        instructionRevision: { rules: '' },
+      };
+      const config = (task: string, policy: unknown, grant = authority) =>
+        transaction((client) => service.configure(client, task, policy, grant), pool);
+      await config(id, {
+        renewal: 'finite',
+        until: '2038-01-06T00:00:00Z',
+        profile: 'research',
+        sources: ['fixture:source'],
+        limits: { tokensCycle: 100, requestsCycle: 4 },
+      });
+      await config(id, { limits: { requestsWeek: 12 } });
+      const preserved = (await service.get(pool, id))!;
+      assert.equal(preserved.until_at!.toISOString(), '2038-01-06T00:00:00.000Z');
+      assert.equal(preserved.limits.requestsCycle, 4);
+      assert.equal(preserved.limits.cycleMs, 600_000);
+      assert.deepEqual(preserved.sources, ['fixture:source']);
+      await assert.rejects(config(id, { until: null }), /ongoing authority/);
+      await assert.rejects(config(id, { limits: { apiUsd: 1 } }), /explicit owner/);
+      const request = (task: string, turnId: string, tokens: number) =>
+        transaction(
+          (client) =>
+            service.request(client, task, turnId, null, {
+              billing: 'subscription',
+              maximumTokens: tokens,
+            }),
+          pool,
+        );
+      const reserved = await request(id, turn, 90);
+      assert.equal(typeof reserved, 'string');
+      await assert.rejects(request(id, turn, 20), /token capacity/);
+      await transaction(
+        (client) => service.settleRequest(client, id, reserved as string, 10),
+        pool,
+      );
+      await transaction((client) => service.settleRequest(client, id, reserved as string, 1), pool);
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT (detail->>'maximumTokens')::int AS n FROM task_monitoring_results WHERE key=$1",
+            [reserved],
+          )
+        ).rows[0].n,
+        10,
+      );
+      await request(id, turn, 90);
+      await assert.rejects(request(id, turn, 1), /token capacity/);
+      service = createTaskMonitoring(options);
+      await service.initialize();
+      await assert.rejects(request(id, turn, 1), /token capacity/);
+      const foreign = createTaskMonitoring({ ...options, ownerId: 'another-owner' });
+      assert.equal(await foreign.get(pool, id), undefined);
+      at = new Date('2038-01-09T00:00:00Z');
+      await config(id, { renewal: 'ongoing', until: null, limits: { tokensCycle: 1000 } });
+      await config(other, { renewal: 'ongoing', sources: ['fixture:other'] });
+      service = createTaskMonitoring({ ...options, ownerLimits: { requestsWeek: 1 } });
+      const concurrent = await Promise.allSettled([
+        request(id, turn, 20),
+        request(other, otherTurn, 20),
+      ]);
+      assert.equal(concurrent.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+      assert.equal(concurrent.filter((outcome) => outcome.status === 'rejected').length, 1);
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM task_monitoring_results WHERE kind='request' AND created_at>='2038-01-09'",
+          )
+        ).rows[0].n,
+        1,
+      );
+      at = new Date('2038-01-17T00:00:00Z');
+      service = createTaskMonitoring(options);
+      await config(id, {
+        urgentUntil: '2038-01-17T01:00:00Z',
+        limits: { urgentCycles: 2, urgentReadsDay: 2, readsDay: 1 },
+      });
+      await assert.rejects(
+        config(other, { urgentUntil: '2038-01-17T01:00:00Z' }),
+        /Another urgent/,
+      );
+      for (let read = 0; read < 2; read++) {
+        const policy = (await service.get(pool, id))!;
+        assert.ok(
+          await transaction((client) => service.source(client, id, policy.generation), pool),
+        );
+        await transaction(
+          (client) => service.checkpoint(client, id, new Date(at.getTime() + 60_000).toISOString()),
+          pool,
+        );
+        at = new Date(at.getTime() + 60_000);
+      }
+      await assert.rejects(
+        transaction(
+          async (client) => service.source(client, id, (await service.get(client, id))!.generation),
+          pool,
+        ),
+        /daily source-read/,
+      );
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT 1 FROM task_monitoring_results WHERE kind='request' AND created_at>='2038-01-17'",
+          )
+        ).rowCount,
+        0,
+      );
+      const policy = (await service.get(pool, id))!;
+      await assert.rejects(
+        transaction((client) => service.checkpoint(client, id, at.toISOString()), pool),
+        /minute ahead/,
+      );
+      assert.equal((await service.get(pool, id))!.generation, policy.generation);
+      at = new Date(at.getTime() + 86_400_000);
+      const sharedSource = 'https://fixture.example.test/a';
+      const before = (await service.get(pool, id))!.generation;
+      await transaction((client) => service.source(client, id, before, sharedSource), pool);
+      const cooldown = new Date(at.getTime() + 8 * 3_600_000);
+      await transaction((client) => service.sourceBackoff(client, id, before, cooldown), pool);
+      await assert.rejects(
+        transaction(
+          async (client) =>
+            service.source(
+              client,
+              other,
+              (await service.get(client, other))!.generation,
+              'https://fixture.example.test/b',
+            ),
+          pool,
+        ),
+        /source requested a delay/,
+      );
+      await pool.query('UPDATE messages SET hidden_at=now() WHERE id=$1', [source]);
+      await assert.rejects(
+        transaction((client) => service.eligible(client, id), pool),
+        /instruction.*unavailable/,
+      );
+      await pool.query('UPDATE messages SET hidden_at=NULL WHERE id=$1', [source]);
+      await pool.query('UPDATE turns SET withdrawn=true,message_id=$1 WHERE id=$2', [source, turn]);
+      await assert.rejects(
+        transaction((client) => service.eligible(client, id), pool),
+        /instruction.*unavailable/,
+      );
+      await pool.query('UPDATE turns SET withdrawn=false WHERE id=$1', [turn]);
+      await pool.query("UPDATE preferences SET rules='Synthetic rule changed' WHERE owner_id=$1", [
+        ownerId,
+      ]);
+      await assert.rejects(
+        transaction((client) => service.eligible(client, id), pool),
+        /rules changed/,
+      );
+      at = new Date('2038-01-18T00:00:00Z');
+      const paidAuthority = {
+        ...authority,
+        instructionRevision: { rules: 'Synthetic rule changed' },
+        apiUsd: 1,
+        apiRules: 'Synthetic rule changed',
+      };
+      await config(id, { limits: { apiUsd: 1 } }, paidAuthority);
+      const paidTurn = randomUUID();
+      await pool.query("INSERT INTO turns(id,owner_id,status) VALUES($1,$2,'completed')", [
+        paidTurn,
+        ownerId,
+      ]);
+      assert.equal(
+        typeof (await transaction(
+          (client) =>
+            service.request(client, id, paidTurn, 0.1, { billing: 'api', maximumTokens: 10 }),
+          pool,
+        )),
+        'string',
+      );
+      await pool.query(
+        "UPDATE preferences SET rules='Synthetic later restriction' WHERE owner_id=$1",
+        [ownerId],
+      );
+      const renewedAuthority = {
+        ...authority,
+        instructionRevision: { rules: 'Synthetic later restriction' },
+      };
+      await transaction((client) => service.control(client, id, 'pause', renewedAuthority), pool);
+      await transaction((client) => service.control(client, id, 'resume', renewedAuthority), pool);
+      at = new Date(at.getTime() + 300_000);
+      const afterChange = randomUUID();
+      await pool.query("INSERT INTO turns(id,owner_id,status) VALUES($1,$2,'completed')", [
+        afterChange,
+        ownerId,
+      ]);
+      await assert.rejects(
+        transaction(
+          (client) =>
+            service.request(client, id, afterChange, 0.1, { billing: 'api', maximumTokens: 10 }),
+          pool,
+        ),
+        /rules changed/,
+      );
+      await config(id, { limits: { apiUsd: 0 } }, renewedAuthority);
+      assert.equal(typeof (await request(id, afterChange, 10)), 'string');
+      assert.equal((await service.get(pool, id))!.limits.apiUsd, 0);
+    } finally {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  },
+);
 
 test(
   'usage write failures preserve model outcomes and remain strict before new work',

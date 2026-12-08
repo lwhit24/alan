@@ -77,7 +77,8 @@ export interface ModelAccess {
   read(): Promise<ModelCredential | undefined>;
   reserve?(
     maximumUsd: number | null | (() => number | null),
-  ): Promise<(spentUsd: number | null) => Promise<void>>;
+    bound?: { billing: 'subscription' | 'api'; maximumTokens: number },
+  ): Promise<(spentUsd: number | null, tokens?: number) => Promise<void>>;
   prepareRequest?(
     modelId: string,
     automatic: boolean,

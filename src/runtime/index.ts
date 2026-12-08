@@ -1,3 +1,4 @@
+import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import type { FlightSearch } from '../ports/flights.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
 import { proactiveUpdateSchema, sourceReadSchema } from '../shared/proactivity.ts';
@@ -367,6 +368,7 @@ export function createAgentRuntime(dependencies: {
     const progress = toolProgress();
     let completed = false;
     let lastReply = '';
+    let lastResultKey = '';
     let lastReplyTo: string | null | undefined;
     let lastPresentation = '';
     let fallbackNoted: string | undefined;
@@ -385,7 +387,9 @@ export function createAgentRuntime(dependencies: {
             ? event.usage
             : undefined;
       if (usage) {
-        checkInSpent += usage.costUsd ?? usage.estimateUsd ?? 0;
+        checkInSpent +=
+          usage.costUsd ??
+          (context.checkIn?.includePlanEstimate === false ? 0 : (usage.estimateUsd ?? 0));
         if (usage.costUsd == null) checkInPlan += usage.estimateUsd ?? 0;
       }
     };
@@ -478,23 +482,33 @@ export function createAgentRuntime(dependencies: {
       replyToMessageId?: string | null,
       presentation?: Presentation,
       handoff?: boolean,
+      result?: MonitoringResult,
     ): Promise<ReplyDelivery> => {
       signal.throwIfAborted();
       const trimmed = stripToolMarkup(text);
+      const resultKey = result
+        ? JSON.stringify([result.source, result.event, result.kind, result.revision ?? 'original'])
+        : '';
       const visual = presentation ? JSON.stringify(presentation) : '';
       const outcome: ReplyDelivery['presentation'] = presentation ? 'original' : 'none';
       const sameTarget = !replyToMessageId || !lastReplyTo || replyToMessageId === lastReplyTo;
       if (
         (!trimmed && !visual) ||
-        (sameTarget && restates(trimmed, lastReply) && (!visual || visual === lastPresentation))
+        (sameTarget &&
+          resultKey === lastResultKey &&
+          restates(trimmed, lastReply) &&
+          (!visual || visual === lastPresentation))
       )
         return { delivered: false, presentation: outcome };
       if (handoff) await context.reply(trimmed, id, replyToMessageId, presentation, true);
+      else if (result)
+        await context.reply(trimmed, id, replyToMessageId, presentation, false, result);
       else await context.reply(trimmed, id, replyToMessageId, presentation);
       lastPresentation = visual;
       lastReplyTo = replyToMessageId;
       if (id) persistedStreams.add(id);
       lastReply = trimmed;
+      lastResultKey = resultKey;
       return { delivered: true, presentation: outcome };
     };
     const reply = deliverReply;
@@ -554,6 +568,7 @@ export function createAgentRuntime(dependencies: {
       bufferedText = '';
     };
     const queueStreamReply = (text: string, id: string) => {
+      if (context.taskContext?.monitoring) return;
       streamSubmitted = true;
       if (!context.taskContext) {
         spoke = true;
@@ -1187,9 +1202,10 @@ export function createAgentRuntime(dependencies: {
           presentation?: Presentation,
           handoff?: boolean,
           partial?: boolean,
+          result?: MonitoringResult,
         ) => {
           const chat = !context.taskContext && !handoff;
-          const delivery = await reply(text, id, replyToMessageId, presentation, handoff);
+          const delivery = await reply(text, id, replyToMessageId, presentation, handoff, result);
           if (delivery.delivered && chat && !partial) {
             spoke = true;
           }
@@ -1775,9 +1791,8 @@ export function createAgentRuntime(dependencies: {
       );
       await settlePrompt();
       if (
-        context.scheduledRun &&
+        ((context.scheduledRun && !speaks) || context.taskContext?.monitoring) &&
         !context.proactivity &&
-        !speaks &&
         status === 'succeeded' &&
         !stopped &&
         !reported &&
@@ -1791,7 +1806,9 @@ export function createAgentRuntime(dependencies: {
           try {
             await session!.prompt(
               instruct(
-                'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
+                context.taskContext?.monitoring
+                  ? 'This monitored finding has not been delivered. Call send_message with its stable source/event/kind/revision identity, or ask_user for a necessary question. If there is no finding, keep the next checkpoint and end quietly.'
+                  : 'You ended this scheduled run with plain text instead of calling send_message, so nothing was sent to the owner.\nIf this schedule asks for a delivery in every run (such as a briefing, digest, reminder or report) or found an alert, useful result or blocker the owner asked for, call send_message now with the complete message for the owner, or ask_user when blocked on a necessary question. Otherwise—when this is a watch, check-in or background action with nothing to send—reply with NO_REPLY and call no tools.',
               ),
               [],
               undefined,
@@ -1805,7 +1822,13 @@ export function createAgentRuntime(dependencies: {
             modelIncomplete = undefined;
             contextExhausted = false;
           }
-          if (status === 'succeeded' && !stopped && !reported && !scheduleObserved) {
+          if (
+            status === 'succeeded' &&
+            !stopped &&
+            !reported &&
+            !scheduleObserved &&
+            !context.taskContext?.monitoring
+          ) {
             if (!nudgeSucceeded) await deliverReply(undelivered);
             else {
               const retryText = finalText.trim();
@@ -1816,6 +1839,7 @@ export function createAgentRuntime(dependencies: {
       }
       if (
         speaks &&
+        !context.taskContext?.monitoring &&
         !context.proactivity &&
         status === 'succeeded' &&
         !answered &&
@@ -1824,7 +1848,10 @@ export function createAgentRuntime(dependencies: {
       )
         await deliverReply(lastNote);
       const result =
-        context.taskContext && taskResult && taskResult.trim() !== lastReply
+        context.taskContext &&
+        !context.taskContext.monitoring &&
+        taskResult &&
+        taskResult.trim() !== lastReply
           ? taskResult
           : undefined;
       const spokenReply = result?.trim() || lastReply;
@@ -1832,7 +1859,9 @@ export function createAgentRuntime(dependencies: {
         context.taskContext && status === 'succeeded'
           ? finalDelivered
             ? lastReply || context.taskContext.title
-            : taskResult.trim()
+            : context.taskContext.monitoring
+              ? ''
+              : taskResult.trim()
           : '';
       waitingForUser = status !== 'succeeded';
       completed = true;

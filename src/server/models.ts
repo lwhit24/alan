@@ -340,9 +340,9 @@ export function createModelService(options: {
   });
   let analytics: CaptureAnalytics | undefined;
   let requestBudget: ModelAccess['reserve'];
-  const reserve: NonNullable<ModelAccess['reserve']> = async (maximumUsd) => {
+  const reserve: NonNullable<ModelAccess['reserve']> = async (maximumUsd, bound) => {
     if (!requestBudget) throw new Error('The model request budget is not configured.');
-    return requestBudget(maximumUsd);
+    return requestBudget(maximumUsd, bound);
   };
   function connectionChanged(
     provider: ModelProvider,

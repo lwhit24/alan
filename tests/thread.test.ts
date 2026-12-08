@@ -1,3 +1,4 @@
+import { MonitoringLimitError } from '../src/server/task-monitoring.ts';
 import type { Presentation } from '../src/shared/presentation.ts';
 import {
   choiceAnswerText,
@@ -2638,6 +2639,26 @@ test(
                           ).toISOString(),
               });
             }
+            if (phase === 0) {
+              const saved = checkpoints[0]!;
+              await context.task!({
+                action: 'update',
+                id: task.id,
+                nextCheck: saved,
+                wakeCheck: { kind: 'file_exists', target: 'synthetic-checkpoint.txt' },
+              });
+              await context.task!({ action: 'update', id: task.id, now: 'Waiting for evidence' });
+              const row = async () =>
+                (
+                  await db.pool.query('SELECT state,next_check,wake_check FROM tasks WHERE id=$1', [
+                    task!.id,
+                  ])
+                ).rows[0];
+              assert.equal((await row()).next_check.toISOString(), new Date(saved).toISOString());
+              await context.task!({ action: 'update', id: task.id, nextCheck: null });
+              assert.deepEqual(await row(), { state: 'open', next_check: null, wake_check: null });
+              await context.task!({ action: 'update', id: task.id, nextCheck: saved });
+            }
             phase++;
             return { status: 'succeeded' };
           };
@@ -2702,6 +2723,310 @@ test(
           clock = new Date('2035-02-01T00:00:00Z');
           await service.resumeDue(threadId);
           assert.equal(calls, 5);
+        },
+      );
+
+      await t.test(
+        'monitored deterministic checks remain idle and fence stale results after checkpoint edits',
+        async (t) => {
+          const previous = {
+            task: dependencies.task,
+            taskContext: dependencies.taskContext,
+            startTurn: dependencies.startTurn,
+            settleTask: dependencies.settleTask,
+            saveTaskResult: dependencies.saveTaskResult,
+            taskChecks: dependencies.taskChecks,
+          };
+          const previousObserver = inspectObserver;
+          let clock = new Date('2037-01-01T12:00:00Z');
+          let value = 'initial';
+          let reads = 0;
+          let cycles = 0;
+          let failSource = false;
+          let releaseCheck: (() => void) | undefined;
+          let checkingStarted: (() => void) | undefined;
+          let blocked: Promise<void> | undefined;
+          const service = createTasks({
+            pool: db.pool,
+            ownerId,
+            now: () => clock,
+            monitoring: {
+              bindings: async (sources) =>
+                Object.fromEntries(sources.map((source) => [source, 'fixture-account-v1'])),
+            },
+            evaluateWakeCheck: async (_thread, _task, check) => {
+              reads++;
+              checkingStarted?.();
+              if (blocked) await blocked;
+              if (failSource)
+                throw new MonitoringLimitError(
+                  'Synthetic source unavailable',
+                  new Date(clock.getTime() + 8 * 3_600_000),
+                );
+              return { changed: check.baseline !== value, baseline: value };
+            },
+          });
+          const prompt =
+            'Follow the synthetic source until I stop and tell me about meaningful changes.';
+          let task: Task | undefined;
+          dependencies.taskChecks = undefined;
+          dependencies.task = (turn, raw, source, prior, handoff, sourcePrompt) =>
+            service.execute(
+              turn,
+              raw,
+              source,
+              prior,
+              handoff,
+              sourcePrompt,
+              source
+                ? {
+                    basis: { kind: 'message', messageId: source, quote: prompt },
+                    instructionRevision: {},
+                  }
+                : undefined,
+            );
+          dependencies.taskContext = service.context;
+          dependencies.startTurn = async (turn) => {
+            await service.inherit(turn);
+            await service.monitoringTurn(turn);
+          };
+          dependencies.settleTask = service.settle;
+          dependencies.saveTaskResult = service.saveMonitoringResult;
+          inspectObserver = async (context) => {
+            if (context.prompt === prompt && !context.background) {
+              await assert.rejects(
+                context.task!({
+                  action: 'start',
+                  title: 'Rejected past checkpoint',
+                  message: 'Synthetic rejected checkpoint',
+                  doneWhen: 'Synthetic end',
+                  monitoring: { renewal: 'ongoing', sources: ['fixture:source'] },
+                  nextCheck: clock.toISOString(),
+                }),
+                /minute ahead/,
+              );
+              assert.equal(
+                (await db.pool.query("SELECT 1 FROM tasks WHERE title='Rejected past checkpoint'"))
+                  .rowCount,
+                0,
+              );
+              task = (await context.task!({
+                action: 'start',
+                title: 'Synthetic bounded source',
+                message: 'Following the synthetic source.',
+                doneWhen: 'The owner stops',
+                monitoring: { renewal: 'ongoing', sources: ['fixture:source'] },
+              })) as Task;
+              return { status: 'succeeded' };
+            }
+            if (!task || context.taskContext?.id !== task.id) return;
+            cycles++;
+            if (cycles === 3)
+              throw new Error('Synthetic interruption before acknowledging the changed source');
+            await context.reply(
+              'Synthetic change ' + value,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              { source: 'fixture:source', event: value, kind: 'finding' },
+            );
+            await context.task!({
+              action: 'update',
+              id: task.id,
+              nextCheck: new Date(clock.getTime() + 900_000).toISOString(),
+              ...(cycles === 1
+                ? {
+                    wakeCheck: { kind: 'source_change', target: 'fixture:source', baseline: value },
+                  }
+                : {}),
+            });
+            return { status: 'succeeded', completed: 'An intermediate finding' };
+          };
+          t.after(async () => {
+            releaseCheck?.();
+            inspectObserver = previousObserver;
+            Object.assign(dependencies, previous);
+            if (task)
+              await db.pool.query("UPDATE tasks SET state='cancelled' WHERE id=$1", [task.id]);
+            await db.pool.query(
+              `DELETE FROM ${bossSchema}.job WHERE name='thread-drain' AND start_after>='2037-01-01'::timestamptz AND data->>'threadId'=$1`,
+              [threadId],
+            );
+          });
+          const submitted = await userMessages.submit(prompt);
+          await waitFor(settled(submitted.turnId));
+          await waitFor(() => cycles === 1);
+          const idle = async () =>
+            !(
+              await db.pool.query(
+                "SELECT 1 FROM turns WHERE session_id=$1 AND status IN ('queued','running')",
+                [task!.id],
+              )
+            ).rowCount;
+          await waitFor(idle);
+          assert.equal((await tasks.read()).find(({ id }) => id === task!.id)?.status, 'scheduled');
+          clock = new Date(clock.getTime() + 900_000);
+          await service.resumeDue(threadId);
+          assert.equal(reads, 1);
+          assert.equal(cycles, 1);
+          value = 'changed';
+          clock = new Date(clock.getTime() + 900_000);
+          await Promise.all([service.resumeDue(threadId), service.resumeDue(threadId)]);
+          await waitFor(() => cycles === 2);
+          await waitFor(idle);
+          assert.equal(reads, 2);
+          assert.equal(
+            (
+              await db.pool.query(
+                "SELECT count(*)::int AS n FROM task_monitoring_results WHERE task_id=$1 AND kind='result'",
+                [task!.id],
+              )
+            ).rows[0].n,
+            2,
+          );
+          const retained = (
+            await db.pool.query('SELECT wake_check FROM tasks WHERE id=$1', [task!.id])
+          ).rows[0].wake_check;
+          assert.equal(retained.baseline, value);
+          assert.equal(retained.pending, undefined);
+          clock = new Date(clock.getTime() + 900_000);
+          await service.resumeDue(threadId);
+          assert.equal(cycles, 2);
+          value = 'pending-change';
+          clock = new Date(clock.getTime() + 900_000);
+          await service.resumeDue(threadId);
+          await waitFor(() => cycles === 3);
+          await waitFor(idle);
+          assert.equal(
+            (await db.pool.query('SELECT wake_check FROM tasks WHERE id=$1', [task!.id])).rows[0]
+              .wake_check.pending,
+            true,
+          );
+          clock = new Date(clock.getTime() + 900_000);
+          await service.resumeDue(threadId);
+          await waitFor(() => cycles === 4);
+          await waitFor(idle);
+          assert.equal(
+            (await db.pool.query('SELECT wake_check FROM tasks WHERE id=$1', [task!.id])).rows[0]
+              .wake_check.pending,
+            undefined,
+          );
+          assert.equal(
+            (
+              await db.pool.query(
+                "SELECT count(*)::int AS n FROM task_monitoring_results WHERE task_id=$1 AND kind='result'",
+                [task!.id],
+              )
+            ).rows[0].n,
+            3,
+          );
+          const started = new Promise<void>((resolve) => {
+            checkingStarted = resolve;
+          });
+          blocked = new Promise<void>((resolve) => {
+            releaseCheck = resolve;
+          });
+          value = 'stale';
+          clock = new Date(clock.getTime() + 900_000);
+          const inFlight = service.resumeDue(threadId);
+          await started;
+          await transaction(async (client) => {
+            await thread.lockThread(client);
+            await service.monitoring.checkpoint(client, task!.id, null);
+            await client.query(
+              'UPDATE tasks SET next_check=NULL,wake_check=NULL WHERE owner_id=$1 AND id=$2',
+              [ownerId, task!.id],
+            );
+          }, db.pool);
+          releaseCheck!();
+          await inFlight;
+          blocked = undefined;
+          checkingStarted = undefined;
+          assert.equal(cycles, 4);
+          assert.equal(
+            (await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])).rows[0]
+              .next_check,
+            null,
+          );
+          const generation = (await service.monitoring.get(db.pool, task!.id))!.generation;
+          assert.equal(
+            await transaction(
+              (client) =>
+                service.monitoring.cycle(
+                  client,
+                  task!.id,
+                  'stale-callback',
+                  undefined,
+                  generation - 1,
+                ),
+              db.pool,
+            ),
+            false,
+          );
+          const authority = {
+            basis: { kind: 'message' as const, messageId: submitted.messageId, quote: prompt },
+            instructionRevision: {},
+          };
+          await transaction(async (client) => {
+            await thread.lockThread(client);
+            await service.monitoring.control(client, task!.id, 'pause', authority);
+            await client.query('UPDATE tasks SET next_check=$2,wake_check=$3 WHERE id=$1', [
+              task!.id,
+              clock,
+              JSON.stringify({ kind: 'source_change', target: 'fixture:source', baseline: value }),
+            ]);
+          }, db.pool);
+          await service.resumeDue(threadId);
+          assert.equal(reads, 6);
+          assert.equal(cycles, 4);
+          await transaction(async (client) => {
+            await thread.lockThread(client);
+            await service.monitoring.control(client, task!.id, 'resume', authority);
+            await service.monitoring.checkpoint(
+              client,
+              task!.id,
+              new Date(clock.getTime() + 900_000).toISOString(),
+            );
+          }, db.pool);
+          failSource = true;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const next = (
+              await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])
+            ).rows[0].next_check as Date;
+            clock = new Date(Math.max(next.getTime(), clock.getTime() + 900_000));
+            await service.resumeDue(threadId);
+            const saved = (
+              await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])
+            ).rows[0].next_check as Date;
+            assert.ok(saved.getTime() >= clock.getTime() + 8 * 3_600_000);
+          }
+          assert.equal(cycles, 4);
+          assert.equal(
+            (await db.pool.query('SELECT wake_check FROM tasks WHERE id=$1', [task!.id])).rows[0]
+              .wake_check.failures,
+            3,
+          );
+          assert.equal(
+            (
+              await db.pool.query(
+                "SELECT 1 FROM messages WHERE text LIKE 'Monitoring source checks failed three times.%'",
+              )
+            ).rowCount,
+            1,
+          );
+          const stopped = await transaction(async (client) => {
+            await thread.lockThread(client);
+            return thread.cancelTurns(client, threadId, { background: true });
+          }, db.pool);
+          assert.ok(stopped.tasks.some((item) => item.sessionId === task!.id));
+          clock = new Date(clock.getTime() + 86_400_000);
+          await service.resumeDue(threadId);
+          assert.equal(cycles, 4);
+          assert.equal(
+            (await db.pool.query('SELECT state FROM tasks WHERE id=$1', [task!.id])).rows[0].state,
+            'cancelled',
+          );
         },
       );
 

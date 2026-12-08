@@ -8,6 +8,7 @@ import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import type { Agent, AgentSessionOptions } from '../ports/agent.ts';
+import type { ModelAccess } from '../ports/models.ts';
 import type { ExecutionScope } from '../shared/execution.ts';
 import type { ModelSelection, WorkKind, WorkUsage, WorkUsageResponse } from '../shared/models.ts';
 import type { ProviderUsageEvent, UsageTelemetry } from '../ports/provider-usage.ts';
@@ -300,7 +301,16 @@ export function createLedger({
   const pastLimit = new AsyncLocalStorage<true>();
   const ownerReply = new AsyncLocalStorage<true>();
   const preparation = new AsyncLocalStorage<{ id: string; closed?: boolean }>();
+  const subscriptionOnly = new AsyncLocalStorage<{ refusal?: Error }>();
+  let monitoringTurn: ((turnId: string) => Promise<boolean>) | undefined;
   let preparationDeclined: { month: number; maximumUsd: number } | undefined;
+  let monitoringBudget:
+    | ((
+        turnId: string,
+        maximum: Parameters<NonNullable<ModelAccess['reserve']>>[0],
+        bound: Parameters<NonNullable<ModelAccess['reserve']>>[1],
+      ) => Promise<false | Awaited<ReturnType<NonNullable<ModelAccess['reserve']>>>>)
+    | undefined;
   const activeExecution = new AsyncLocalStorage<
     ExecutionScope & Pick<AgentSessionOptions, 'onEvent'>
   >();
@@ -448,11 +458,26 @@ export function createLedger({
     };
   }
 
-  async function reserve(maximum: number | null | (() => number | null)) {
+  async function reserve(
+    maximum: number | null | (() => number | null),
+    bound?: Parameters<NonNullable<ModelAccess['reserve']>>[1],
+  ) {
+    const setup = subscriptionOnly.getStore();
+    if (setup && bound?.billing !== 'subscription') {
+      setup.refusal = new Error(
+        'Monitoring authority checks require a subscription-based Trust model; metered API expenditure is not authorised.',
+      );
+      throw setup.refusal;
+    }
+    const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
+    const monitoringSettlement = turnId
+      ? await monitoringBudget?.(turnId, maximum, bound)
+      : undefined;
+    if (monitoringSettlement && (await limitReached())) throw new Error(spendingLimitReached);
     const scope = preparation.getStore();
     if (scope?.closed) throw new Error('This automatic preparation has stopped.');
     await flushUsage();
-    if (!scope) return async () => {};
+    if (!scope) return monitoringSettlement || (async () => {});
     const maximumUsd = typeof maximum === 'function' ? maximum() : maximum;
     if (maximumUsd === null || !Number.isFinite(maximumUsd) || maximumUsd < 0)
       throw new Error('Automatic preparation stopped because this model has no cost estimate.');
@@ -496,7 +521,8 @@ export function createLedger({
       );
     }, pool);
     let settled = false;
-    const settle = async (spentUsd: number | null) => {
+    const settle = async (spentUsd: number | null, tokens?: number) => {
+      if (monitoringSettlement) await monitoringSettlement(spentUsd, tokens);
       if (settled || spentUsd === null || !Number.isFinite(spentUsd) || spentUsd < 0) return;
       settled = true;
       await pool
@@ -744,6 +770,8 @@ export function createLedger({
             'Automatic preparation cannot reserve the cost of speech generation. Ask for the audio in chat.',
           );
         if (await limitReached()) throw new Error(spendingLimitReached);
+        const turnId = activeExecution.getStore()?.turnId ?? activeTurn.getStore()?.id;
+        if (turnId) await monitoringBudget?.(turnId, null, { billing: 'api', maximumTokens: 1 });
         try {
           return await base.synthesize(
             text,
@@ -815,6 +843,7 @@ export function createLedger({
 
   async function checkIn(sessionId: string, turnId: string) {
     await flushUsage();
+    const monitored = (await monitoringTurn?.(turnId)) ?? false;
     const [{ taskUsd }, spent] = await Promise.all([
       limits(),
       pool.query(
@@ -823,19 +852,24 @@ export function createLedger({
              WHERE t.owner_id=$1 AND t.session_id=$2 AND t.source IN ('user','task')
                AND (t.created_at,t.id)<=(c.created_at,c.id)
            ORDER BY t.created_at DESC,t.id DESC LIMIT 1
-         ) SELECT COALESCE(sum(COALESCE(cost_usd,(details->>'estimateUsd')::float8)),0)::float8 AS spent,
+         ) SELECT COALESCE(sum(CASE WHEN $4 THEN cost_usd ELSE COALESCE(cost_usd,(details->>'estimateUsd')::float8) END),0)::float8 AS spent,
            COALESCE(sum((details->>'estimateUsd')::float8) FILTER (WHERE cost_usd IS NULL),0)::float8 AS plan
          FROM model_usage m LEFT JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id
          WHERE m.owner_id=$1 AND COALESCE(m.session_id,t.session_id)=$2
            AND (m.created_at>=COALESCE((SELECT created_at FROM boundary),'-infinity')
              OR m.turn_id=(SELECT id FROM boundary))`,
-        [ownerId, sessionId, turnId],
+        [ownerId, sessionId, turnId, monitored],
       ),
     ]);
     const { spent: spentUsd, plan: planUsd } = spent.rows[0];
     return taskUsd === null
       ? undefined
-      : { budgetUsd: taskUsd, spentUsd, ...(planUsd > 0 ? { planUsd } : {}) };
+      : {
+          budgetUsd: taskUsd,
+          spentUsd,
+          ...(monitored ? { includePlanEstimate: false } : {}),
+          ...(planUsd > 0 ? { planUsd } : {}),
+        };
   }
 
   async function attributeMediaUsage(client: PoolClient, ids: string[], turnId: string) {
@@ -1497,6 +1531,20 @@ export function createLedger({
   return {
     initialize,
     reserve,
+    withSubscriptionOnly: <T>(operation: () => Promise<T>) =>
+      subscriptionOnly.run({}, async () => {
+        const result = await operation();
+        const refused = subscriptionOnly.getStore()?.refusal;
+        if (refused) throw refused;
+        return result;
+      }),
+    setMonitoringBudget: (
+      admit: NonNullable<typeof monitoringBudget>,
+      monitored?: typeof monitoringTurn,
+    ) => {
+      monitoringBudget = admit;
+      monitoringTurn = monitored;
+    },
     withPreparation,
     preparationLimit,
     flush: flushUsage,
