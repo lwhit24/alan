@@ -4944,3 +4944,176 @@ test(
     }
   },
 );
+
+test(
+  'durable channel receipts acknowledge before media and recover without repeating acknowledgements',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+    transport.channels[0].persistentAcknowledgements = true;
+    let sequence = 0;
+    let downloads = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const acknowledged: string[] = [];
+    const make = (id: string): InboundMessage => ({
+      channelId: 'imessage',
+      accountId: 'bot',
+      senderId: '111',
+      threadId: 'owner-chat',
+      messageId: id,
+      text: '',
+      sentAt: new Date(),
+      receipt: { id },
+      attachments: [
+        {
+          name: 'synthetic.png',
+          mimeType: 'image/png',
+          size: 1,
+          read: async () => {
+            downloads++;
+            return new Uint8Array([1]);
+          },
+        },
+      ],
+    });
+    transport.restore = (_provider, receipt) => make(String(receipt.id));
+    transport.receive = async () => ({
+      status: 200,
+      body: {},
+      messages: [make(`receipt-${sequence}`)],
+    });
+    transport.acknowledge = async (message, kind) => {
+      const row = (
+        await pool.query('SELECT state,receipt FROM channel_inbox WHERE source_id=$1', [
+          `channel:imessage:bot:${message.messageId}`,
+        ])
+      ).rows[0];
+      assert.equal(row.state, 'received');
+      assert.equal(row.receipt.id, message.messageId);
+      acknowledged.push(`${message.messageId}:${kind}`);
+    };
+    let channels = await create({
+      activeThread: async () => ({ id: threadId }),
+      media: {
+        prepare: async (files) => {
+          await files[0].read();
+          await gate;
+          return {
+            text: 'synthetic image',
+            usageIds: [],
+            save: async () => [],
+            dispose: async () => {},
+          };
+        },
+      },
+    });
+    let app = Fastify();
+    channels.registerRoutes(app);
+    assert.equal(
+      (await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} })).statusCode,
+      200,
+    );
+    await until(() => downloads === 1);
+    assert.deepEqual(acknowledged, ['receipt-0:read', 'receipt-0:received']);
+    assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 0);
+    await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+    assert.equal(downloads, 1);
+    const closing = app.close();
+    release();
+    await closing;
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT state FROM channel_inbox WHERE source_id='channel:imessage:bot:receipt-0'",
+        )
+      ).rows[0].state,
+      'received',
+    );
+    await pool.query(
+      "UPDATE channel_inbox SET acknowledgements='{" +
+        '"read":"sending","received":"sent"' +
+        "}' WHERE source_id='channel:imessage:bot:receipt-0'",
+    );
+    channels = await create({
+      activeThread: async () => ({ id: threadId }),
+      media: {
+        prepare: async () => ({
+          text: 'recovered image',
+          usageIds: [],
+          save: async () => [],
+          dispose: async () => {},
+        }),
+      },
+    });
+    app = Fastify();
+    channels.registerRoutes(app);
+    try {
+      await channels.drain();
+      await until(
+        async () =>
+          (
+            await pool.query(
+              "SELECT state FROM channel_inbox WHERE source_id='channel:imessage:bot:receipt-0'",
+            )
+          ).rows[0].state === 'submitted',
+      );
+      assert.equal(
+        (await pool.query("SELECT acknowledgements->>'read' AS state FROM channel_inbox")).rows[0]
+          .state,
+        'uncertain',
+      );
+      assert.equal(acknowledged.length, 2);
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      await channels.drain();
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
+      sequence++;
+      transport.channels[0].allowedSenderIds = [];
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM channel_inbox')).rows[0].n, 1);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+test(
+  'accepted output part IDs survive partial failure and restart without replay',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { pool, create, transport, receive, turnOf, reply } = await outboxFixture(t);
+    let sends = 0;
+    const id = randomUUID();
+    transport.post = async (input) => {
+      sends++;
+      assert.equal(input.idempotencyKey, id);
+      await input.onPart!('accepted-part-1');
+      throw new Error('Synthetic connection lost before the second part was confirmed');
+    };
+    let channels = await create();
+    receive('111', 'request', 'owner-chat');
+    await channels.drain();
+    await reply((await turnOf('request')).turn_id, 'A split reply', id, 0);
+    await channels.drain();
+    await channels.drain();
+    assert.deepEqual(
+      (
+        await pool.query(
+          'SELECT state,provider_message_ids FROM channel_outbox WHERE message_id=$1',
+          [id],
+        )
+      ).rows[0],
+      { state: 'uncertain', provider_message_ids: ['accepted-part-1'] },
+    );
+    await channels.close();
+    channels = await create();
+    try {
+      await channels.drain();
+      assert.equal(sends, 1);
+    } finally {
+      await channels.close();
+    }
+  },
+);

@@ -19,6 +19,7 @@ export interface MessagingChannel {
   available?: boolean;
   error?: string;
   presenceMs?: number;
+  persistentAcknowledgements?: boolean;
 }
 
 export interface MessagingAttachment {
@@ -40,6 +41,7 @@ export interface InboundMessage {
   attachments?: MessagingAttachment[];
   replyToMessageId?: string;
   sentAt: Date;
+  receipt?: Record<string, unknown>;
 }
 
 export interface InboundReaction {
@@ -106,6 +108,8 @@ export interface MessagingWebhookResult {
 
 export interface MessagingTransport {
   channels: MessagingChannel[];
+  restore?(channelId: string, receipt: Record<string, unknown>): InboundMessage | undefined;
+  acknowledge?(message: InboundMessage, kind: 'read' | 'received'): Promise<void>;
   canDeliverLiteral?(input: { channelId: string; text: string; literal: string }): boolean;
   onInput?(listener: () => void): void;
   link?(request: ChannelPairingRequest): void;
@@ -130,6 +134,8 @@ export interface MessagingTransport {
     attachments?: MessagingAttachment[];
     replyToMessageId?: string;
     replyToText?: string;
+    idempotencyKey?: string;
+    onPart?: (id: string) => Promise<void>;
     attachmentFailure?: (files: { name: string; reason?: string }[]) => Promise<string | undefined>;
   }): Promise<{ id: string; ids?: string[]; approvalButtons?: true }>;
   react?(input: {

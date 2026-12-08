@@ -367,6 +367,8 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
   ALTER TABLE channel_inbox ADD COLUMN IF NOT EXISTS attachments jsonb NOT NULL DEFAULT '[]';
   ALTER TABLE channel_inbox ADD COLUMN IF NOT EXISTS conversation_thread_id uuid;
   ALTER TABLE channel_inbox ADD COLUMN IF NOT EXISTS media_usage_ids text[] NOT NULL DEFAULT '{}';
+  ALTER TABLE channel_inbox ADD COLUMN IF NOT EXISTS receipt jsonb;
+  ALTER TABLE channel_inbox ADD COLUMN IF NOT EXISTS acknowledgements jsonb NOT NULL DEFAULT '{}';
   ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS provider_message_ids text[] NOT NULL DEFAULT '{}';
   ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS approval_delivery text
     CHECK (approval_delivery IN ('buttons','written'));
@@ -385,6 +387,13 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
        claim_id=NULL,updated_at=now()
      FROM channel_inbox i WHERE o.source_id=i.source_id AND i.owner_id=$1
        AND o.state IN ('preparing','sending')`,
+    [ownerId],
+  );
+  await pool.query(
+    `UPDATE channel_inbox SET acknowledgements=jsonb_strip_nulls(jsonb_build_object(
+      'read',CASE WHEN acknowledgements->>'read'='sending' THEN 'uncertain' ELSE acknowledgements->>'read' END,
+      'received',CASE WHEN acknowledgements->>'received'='sending' THEN 'uncertain' ELSE acknowledgements->>'received' END))
+    WHERE owner_id=$1 AND (acknowledgements->>'read'='sending' OR acknowledgements->>'received'='sending')`,
     [ownerId],
   );
   let closed = false;
@@ -440,7 +449,8 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     if (closed || replacing || !permitted(inbox)) throw new Error('Channel configuration changed.');
     const receipt = await client.query(
       `INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,message_id,state,owner_id,channel)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,'discarded',$9,$10) ON CONFLICT(source_id) DO NOTHING`,
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,'discarded',$9,$10) ON CONFLICT(source_id) DO UPDATE
+       SET state='discarded',receipt=NULL WHERE channel_inbox.owner_id=$9 AND channel_inbox.state='received'`,
       [
         inbox.sourceId,
         inbox.provider,
@@ -567,6 +577,50 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
   }
 
   async function accept(message: InboundMessage, channelId: string) {
+    if (message.receipt) {
+      const parsed = messageSchema.safeParse(message);
+      const identity = {
+        provider: channelId,
+        account_id: message.accountId,
+        sender_id: message.senderId,
+      };
+      if (
+        !parsed.success ||
+        parsed.data.channelId !== channelId ||
+        closed ||
+        replacing ||
+        !permitted(identity)
+      )
+        return;
+      const receipt = JSON.stringify(message.receipt);
+      if (Buffer.byteLength(receipt) > 256 * 1024) throw new Error('Channel receipt is too large.');
+      await transaction(async (client) => {
+        if (closed || replacing || !permitted(identity))
+          throw new Error('Channel configuration changed.');
+        const thread = await options.activeThread?.(client);
+        await client.query(
+          `INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,message_id,state,owner_id,channel,conversation_thread_id,receipt)
+          VALUES($1,$2,$3,$4,$5,'',$6,$7,'received',$8,$9,$10,$11) ON CONFLICT(source_id) DO NOTHING`,
+          [
+            `channel:${channelId}:${message.accountId}:${message.messageId}`,
+            channelId,
+            message.accountId,
+            message.senderId,
+            message.threadId,
+            message.sentAt,
+            inboundMessageId(
+              ownerId,
+              `channel:${channelId}:${message.accountId}:${message.messageId}`,
+            ),
+            ownerId,
+            conversationChannel(identity),
+            thread?.id ?? null,
+            receipt,
+          ],
+        );
+      }, pool);
+      return;
+    }
     if (!message.attachments?.length) return acceptMessage(message, channelId);
     const source = `${channelId}:${message.accountId}:${message.messageId}`;
     const existing = pendingMedia.get(source);
@@ -579,6 +633,103 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
       await pending;
     } finally {
       if (pendingMedia.get(source) === pending) pendingMedia.delete(source);
+    }
+  }
+
+  async function recoverReceipts() {
+    if (closed || replacing || pendingMedia.size >= 4) return;
+    const rows = (
+      await pool.query<InboxRow & { receipt: Record<string, unknown> }>(
+        "SELECT * FROM channel_inbox WHERE owner_id=$1 AND state='received' ORDER BY created_at LIMIT 4",
+        [ownerId],
+      )
+    ).rows;
+    for (const row of rows) {
+      if (pendingMedia.has(row.source_id)) continue;
+      const currentTransport = transport;
+      const stopSignal = options.stopSignal?.();
+      const work = (async () => {
+        const valid = await transaction(async (client) => {
+          const thread = row.conversation_thread_id
+            ? await options.activeThread?.(client)
+            : undefined;
+          if (
+            permitted(row) &&
+            (!row.conversation_thread_id || row.conversation_thread_id === thread?.id)
+          )
+            return true;
+          await client.query(
+            "UPDATE channel_inbox SET state='discarded',receipt=NULL WHERE owner_id=$1 AND source_id=$2 AND state='received'",
+            [ownerId, row.source_id],
+          );
+          return false;
+        }, pool);
+        if (!valid || closed || replacing || currentTransport !== transport) return;
+        const message = currentTransport.restore?.(row.provider, row.receipt);
+        if (
+          !message ||
+          `channel:${message.channelId}:${message.accountId}:${message.messageId}` !==
+            row.source_id ||
+          message.senderId !== row.sender_id ||
+          message.threadId !== row.thread_id
+        ) {
+          await pool.query(
+            "UPDATE channel_inbox SET state='discarded',receipt=NULL WHERE owner_id=$1 AND source_id=$2 AND state='received'",
+            [ownerId, row.source_id],
+          );
+          return;
+        }
+        for (const kind of ['read', 'received'] as const) {
+          if (
+            closed ||
+            replacing ||
+            currentTransport !== transport ||
+            !permitted(row) ||
+            stopSignal?.aborted
+          )
+            return;
+          const claimed = await pool.query(
+            `UPDATE channel_inbox SET acknowledgements=jsonb_set(acknowledgements,ARRAY[$3::text],'"sending"')
+            WHERE owner_id=$1 AND source_id=$2 AND state='received' AND NOT acknowledgements ? $3`,
+            [ownerId, row.source_id, kind],
+          );
+          if (!claimed.rowCount) continue;
+          let state = 'sent';
+          try {
+            await currentTransport.acknowledge?.(message, kind);
+          } catch (cause) {
+            state = 'uncertain';
+            logFailure('channel_acknowledgement_failed', cause);
+          }
+          await pool.query(
+            'UPDATE channel_inbox SET acknowledgements=jsonb_set(acknowledgements,ARRAY[$3::text],to_jsonb($4::text)) WHERE owner_id=$1 AND source_id=$2',
+            [ownerId, row.source_id, kind, state],
+          );
+        }
+        if (!closed && !replacing && currentTransport === transport && !stopSignal?.aborted)
+          await acceptMessage(message, row.provider, true, stopSignal);
+      })()
+        .catch((cause) => logFailure('channel_receipt_failed', cause))
+        .finally(async () => {
+          let changed = false;
+          try {
+            if (stopSignal?.aborted && !closed && !replacing)
+              await pool.query(
+                "UPDATE channel_inbox SET state='discarded',receipt=NULL WHERE owner_id=$1 AND source_id=$2 AND state='received'",
+                [ownerId, row.source_id],
+              );
+            const current = await pool.query(
+              'SELECT state FROM channel_inbox WHERE owner_id=$1 AND source_id=$2',
+              [ownerId, row.source_id],
+            );
+            changed = current.rows[0]?.state !== 'received';
+          } catch (cause) {
+            logFailure('channel_receipt_cleanup_failed', cause);
+          }
+          pendingMedia.delete(row.source_id);
+          if (changed && !closed && !replacing) void drain();
+        });
+      pendingMedia.set(row.source_id, work);
     }
   }
 
@@ -861,8 +1012,15 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     return result.rows[0];
   }
 
-  async function acceptMessage(message: InboundMessage, channelId: string) {
-    const receiveSignal = receiving.signal;
+  async function acceptMessage(
+    message: InboundMessage,
+    channelId: string,
+    recovery = false,
+    stopSignal?: AbortSignal,
+  ) {
+    const receiveSignal = stopSignal
+      ? AbortSignal.any([receiving.signal, stopSignal])
+      : receiving.signal;
     const parsed = messageSchema.safeParse(message);
     const dropped = (reason: string) =>
       logRepeatedFailure('channel_inbound_dropped', `${channelId}:${reason}`, undefined, {
@@ -878,24 +1036,27 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     let media: Awaited<ReturnType<ChannelMedia['prepare']>> | undefined;
     try {
       const sourceId = `channel:${channelId}:${accountId}:${messageId}`;
-      const recorded = (
-        await pool.query('SELECT state FROM channel_inbox WHERE source_id=$1 AND owner_id=$2', [
-          sourceId,
-          ownerId,
-        ])
+      const received = (
+        await pool.query(
+          'SELECT state,conversation_thread_id FROM channel_inbox WHERE source_id=$1 AND owner_id=$2',
+          [sourceId, ownerId],
+        )
       ).rows[0];
+      const recorded = recovery && received?.state === 'received' ? undefined : received;
       const hasMedia = Boolean(parsed.data.attachments?.length);
       const modelMissingAtIntake = hasMedia && options.modelConfigured?.() === false;
       if (recorded && hasMedia) return;
-      const mediaThreadId = hasMedia
-        ? (await transaction(async (client) => options.activeThread?.(client), pool))?.id
-        : undefined;
+      const mediaThreadId = recovery
+        ? received?.conversation_thread_id
+        : hasMedia
+          ? (await transaction(async (client) => options.activeThread?.(client), pool))?.id
+          : undefined;
       async function currentConversation(client: PoolClient) {
         if (!mediaThreadId || (await options.activeThread?.(client))?.id === mediaThreadId)
           return true;
         await client.query(
           `INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,state,owner_id,channel,conversation_thread_id)
-           VALUES($1,$2,$3,$4,$5,'',$6,'discarded',$7,$8,$9) ON CONFLICT(source_id) DO NOTHING`,
+           VALUES($1,$2,$3,$4,$5,'',$6,'discarded',$7,$8,$9) ON CONFLICT(source_id) DO UPDATE SET state='discarded',receipt=NULL WHERE channel_inbox.owner_id=$7 AND channel_inbox.state='received'`,
           [
             sourceId,
             channelId,
@@ -1002,13 +1163,13 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
         }
         if (!(await currentConversation(database))) return true;
         let attachments: Artifact[] = [];
-        let conversationThreadId: string | undefined;
+        let conversationThreadId: string | undefined = recovery ? mediaThreadId : undefined;
         if (media && !verification) {
           await database.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [sourceId]);
           if (
             (
               await database.query(
-                'SELECT 1 FROM channel_inbox WHERE source_id=$1 AND owner_id=$2',
+                "SELECT 1 FROM channel_inbox WHERE source_id=$1 AND owner_id=$2 AND state<>'received'",
                 [sourceId, ownerId],
               )
             ).rowCount
@@ -1021,7 +1182,10 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           await options.attributeMediaUsage?.(database, media.usageIds, verification.turnId);
         await database.query(
           `INSERT INTO channel_inbox(source_id,provider,account_id,sender_id,thread_id,text,received_at,message_id,state,turn_id,owner_id,channel,provider_reply_id,attachments,conversation_thread_id,media_usage_ids)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(source_id) DO NOTHING`,
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(source_id) DO UPDATE SET
+           text=EXCLUDED.text,state=EXCLUDED.state,turn_id=EXCLUDED.turn_id,provider_reply_id=EXCLUDED.provider_reply_id,
+           attachments=EXCLUDED.attachments,media_usage_ids=EXCLUDED.media_usage_ids,receipt=NULL
+           WHERE channel_inbox.owner_id=$11 AND channel_inbox.state='received'`,
           [
             sourceId,
             channelId,
@@ -1184,7 +1348,10 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     if (closed || replacing) return false;
     const pending = (
       await pool.query<InboxRow>(
-        "SELECT * FROM channel_inbox WHERE state='pending' AND owner_id=$1 ORDER BY created_at LIMIT 1",
+        `SELECT i.* FROM channel_inbox i WHERE i.state='pending' AND i.owner_id=$1
+         AND NOT EXISTS (SELECT 1 FROM channel_inbox older WHERE older.owner_id=i.owner_id AND older.provider=i.provider
+         AND older.account_id=i.account_id AND older.sender_id=i.sender_id AND older.state='received' AND older.created_at<i.created_at)
+         ORDER BY i.created_at LIMIT 1`,
         [ownerId],
       )
     ).rows[0];
@@ -1630,6 +1797,16 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           accountId: row.account_id,
           threadId: row.thread_id,
           text,
+          idempotencyKey: row.message_id,
+          onPart: async (id: string) => {
+            const saved = await database.query(
+              `UPDATE channel_outbox o SET provider_message_ids=array_append(o.provider_message_ids,$3),updated_at=now()
+              FROM channel_inbox i WHERE o.message_id=$1 AND o.claim_id=$2 AND o.state='sending' AND i.source_id=o.source_id
+              AND i.owner_id=$4 AND NOT $3=ANY(o.provider_message_ids)`,
+              [row.message_id, claimId, id, ownerId],
+            );
+            if (!saved.rowCount) throw new Error('Channel delivery claim changed.');
+          },
           ...(approval
             ? {
                 approval:
@@ -1929,7 +2106,20 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
   }
 
   async function acknowledgeStep(work: LiveWork[]) {
-    const pending = new Set(work.flatMap((item) => item.receivedMessageIds ?? []));
+    const persistent = new Set(
+      channels.filter((channel) => channel.persistentAcknowledgements).map((channel) => channel.id),
+    );
+    const received = work.flatMap((item) => item.receivedMessageIds ?? []);
+    const skipped =
+      received.length && persistent.size
+        ? (
+            await pool.query<{ message_id: string }>(
+              'SELECT message_id FROM channel_inbox WHERE owner_id=$1 AND message_id=ANY($2::uuid[]) AND provider=ANY($3::text[])',
+              [ownerId, received, [...persistent]],
+            )
+          ).rows.map((row) => row.message_id)
+        : [];
+    const pending = new Set(received.filter((id) => !skipped.includes(id)));
     const changes: Array<[string, string | null]> = [
       ...[...pending]
         .filter((id) => !acknowledged.has(id))
@@ -2031,6 +2221,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
               return false;
             }
           };
+          await attempt(recoverReceipts);
           await attempt(enqueueOutbox);
           let inbox = true;
           let outbox = true;

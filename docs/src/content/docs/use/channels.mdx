@@ -145,6 +145,10 @@ For a short reply with one image, video or document, the reply text is its capti
 
 ## Connection and delivery
 
+A channel can save a verified receipt before preparing its files. For channels with persistent acknowledgements, read and received acknowledgements follow that save. File processing resumes after a restart, and an acknowledgement with an uncertain outcome is not repeated automatically.
+
+When a transport reports individual message or file IDs, Nod saves each accepted part before sending the next. A partial send keeps those IDs and stays uncertain; restarting does not resend the whole reply.
+
 Nod saves the WhatsApp device keys encrypted in its database. The keys stay on the server. They do not enter the model, sandbox, analytics or chat. The QR code is available only in the private setup panel and is not saved in channel settings.
 
 After a restart or network loss, Nod uses the saved link to connect again. The link stays saved however long WhatsApp can't be reached; only a sign-out from your phone, **Disconnect** or **Start again** removes it. Replies that have not started sending wait while WhatsApp is disconnected. A send with an unclear result is not repeated automatically. This prevents duplicate messages; check Nod if a reply does not arrive. When a phone can't read a message from Nod, or Nod can't read one from you, WhatsApp asks for the same message again; this never creates a second message.

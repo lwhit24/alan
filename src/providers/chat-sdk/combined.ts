@@ -18,6 +18,12 @@ export function combineMessagingTransports(
     onInput(listener) {
       for (const transport of transports) transport.onInput?.(listener);
     },
+    restore(channelId, receipt) {
+      return forChannel(channelId)?.restore?.(channelId, receipt);
+    },
+    async acknowledge(message, kind) {
+      await forChannel(message.channelId)?.acknowledge?.(message, kind);
+    },
     link(request) {
       forChannel(request.channelId)?.link?.(request);
     },
