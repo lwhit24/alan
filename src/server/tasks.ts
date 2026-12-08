@@ -781,7 +781,8 @@ export function createTasks(options: {
         if (!authority || current.proactive)
           throw failure('Monitoring needs checked owner authority.');
         await monitoring.configure(client, id, request.monitoring, authority);
-        if (request.nextCheck === null) await monitoring.checkpoint(client, id, null);
+        if (request.nextCheck !== undefined)
+          await monitoring.checkpoint(client, id, request.nextCheck);
         await ensureMonitoringCheckpoint(client, id);
       }
       if (independent) {
@@ -1055,11 +1056,16 @@ export function createTasks(options: {
         if (row.generation !== null) {
           try {
             if (row.wake_check && options.evaluateWakeCheck) {
-              const admitted = await monitoring.source(client, row.id, row.generation);
+              const admitted = await monitoring.source(
+                client,
+                row.id,
+                row.generation,
+                row.wake_check.target,
+              );
               if (admitted) {
                 const next = new Date(
                   admitted.at.getTime() +
-                    Math.max(admitted.intervalMs, (row.wake_check.intervalMinutes ?? 15) * 60_000),
+                    Math.max(admitted.intervalMs, (row.wake_check.intervalMinutes ?? 0) * 60_000),
                 );
                 await client.query('UPDATE tasks SET next_check=$3 WHERE id=$1 AND owner_id=$2', [
                   row.id,
@@ -1132,9 +1138,19 @@ export function createTasks(options: {
           if (failed) {
             const count = Math.min(10, (row.wake_check?.failures ?? 0) + 1);
             const at = await monitoring.clock(client);
+            const providerRetry =
+              failed instanceof MonitoringLimitError ? failed.retryAt : undefined;
+            if (providerRetry)
+              await monitoring.sourceBackoff(client, row.id, row.generation! - 1, providerRetry);
             const next = new Date(
-              at.getTime() +
-                Math.max(current.limits.sourceIntervalMs, Math.min(360, 5 * 2 ** count) * 60_000),
+              Math.max(
+                at.getTime() +
+                  Math.max(
+                    current.limits.sourceIntervalMs,
+                    Math.min(360, 5 * 2 ** (count - 1)) * 60_000,
+                  ),
+                providerRetry?.getTime() ?? 0,
+              ),
             );
             await client.query(
               `UPDATE tasks SET next_check=$3,wake_check=$4 WHERE owner_id=$1 AND id=$2`,

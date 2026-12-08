@@ -1,3 +1,4 @@
+import { MonitoringLimitError, monitoringRetryAt } from './task-monitoring.ts';
 import { monitoringInput } from '../shared/task-monitoring.ts';
 import { transaction } from './transaction.ts';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
@@ -1231,7 +1232,11 @@ async function initializeApplication(
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) {
-        if (monitored) throw new Error(`The monitored source returned HTTP ${response.status}.`);
+        if (monitored)
+          throw new MonitoringLimitError(
+            `The monitored source returned HTTP ${response.status}.`,
+            monitoringRetryAt(response.headers.get('retry-after')),
+          );
         const fingerprint = `http:${response.status}`;
         if (!check.baseline || check.baseline === fingerprint)
           return { changed: false, baseline: fingerprint };

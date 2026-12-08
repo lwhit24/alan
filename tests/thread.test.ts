@@ -1,3 +1,4 @@
+import { MonitoringLimitError } from '../src/server/task-monitoring.ts';
 import type { Presentation } from '../src/shared/presentation.ts';
 import {
   choiceAnswerText,
@@ -2757,7 +2758,11 @@ test(
               reads++;
               checkingStarted?.();
               if (blocked) await blocked;
-              if (failSource) throw new Error('Synthetic source unavailable');
+              if (failSource)
+                throw new MonitoringLimitError(
+                  'Synthetic source unavailable',
+                  new Date(clock.getTime() + 8 * 3_600_000),
+                );
               return { changed: check.baseline !== value, baseline: value };
             },
           });
@@ -2789,6 +2794,22 @@ test(
           dependencies.saveTaskResult = service.saveMonitoringResult;
           inspectObserver = async (context) => {
             if (context.prompt === prompt && !context.background) {
+              await assert.rejects(
+                context.task!({
+                  action: 'start',
+                  title: 'Rejected past checkpoint',
+                  message: 'Synthetic rejected checkpoint',
+                  doneWhen: 'Synthetic end',
+                  monitoring: { renewal: 'ongoing', sources: ['fixture:source'] },
+                  nextCheck: clock.toISOString(),
+                }),
+                /minute ahead/,
+              );
+              assert.equal(
+                (await db.pool.query("SELECT 1 FROM tasks WHERE title='Rejected past checkpoint'"))
+                  .rowCount,
+                0,
+              );
               task = (await context.task!({
                 action: 'start',
                 title: 'Synthetic bounded source',
@@ -2975,6 +2996,10 @@ test(
             ).rows[0].next_check as Date;
             clock = new Date(Math.max(next.getTime(), clock.getTime() + 900_000));
             await service.resumeDue(threadId);
+            const saved = (
+              await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])
+            ).rows[0].next_check as Date;
+            assert.ok(saved.getTime() >= clock.getTime() + 8 * 3_600_000);
           }
           assert.equal(cycles, 4);
           assert.equal(
@@ -2989,6 +3014,18 @@ test(
               )
             ).rowCount,
             1,
+          );
+          const stopped = await transaction(async (client) => {
+            await thread.lockThread(client);
+            return thread.cancelTurns(client, threadId, { background: true });
+          }, db.pool);
+          assert.ok(stopped.tasks.some((item) => item.sessionId === task!.id));
+          clock = new Date(clock.getTime() + 86_400_000);
+          await service.resumeDue(threadId);
+          assert.equal(cycles, 4);
+          assert.equal(
+            (await db.pool.query('SELECT state FROM tasks WHERE id=$1', [task!.id])).rows[0].state,
+            'cancelled',
           );
         },
       );

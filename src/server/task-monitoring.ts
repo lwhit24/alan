@@ -37,6 +37,14 @@ export class MonitoringLimitError extends Error {
     super(message);
   }
 }
+export function monitoringRetryAt(value: string | null, now = Date.now()) {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  const timestamp = /^\d+$/.test(trimmed) ? now + Number(trimmed) * 1000 : Date.parse(trimmed);
+  return Number.isFinite(timestamp) && timestamp > now && timestamp <= 8_640_000_000_000_000
+    ? new Date(timestamp)
+    : undefined;
+}
 export type MonitoringAuthority = {
   basis: TrustBasis;
   instructionRevision: InstructionRevision;
@@ -589,11 +597,26 @@ export function createTaskMonitoring(options: {
       [ownerId, id, key, tokens],
     );
   }
-  async function source(client: PoolClient, id: string, generation: number) {
+  async function source(
+    client: PoolClient,
+    id: string,
+    generation: number,
+    resource = `task:${id}`,
+  ) {
     const current = await eligible(client, id);
     if (!current) return undefined;
     const { policy, at } = current;
     if (policy.generation !== generation) return false;
+    const key = resource.startsWith('https://') ? new URL(resource).origin : resource;
+    const blocked = (
+      await client.query<{ retry_at: Date | null }>(
+        `SELECT max((detail->>'retryAt')::timestamptz) AS retry_at
+      FROM task_monitoring_results WHERE owner_id=$1 AND kind='source' AND detail->>'resource'=$2`,
+        [ownerId, key],
+      )
+    ).rows[0]?.retry_at;
+    if (blocked && blocked > at)
+      throw new MonitoringLimitError('The monitored source requested a delay.', blocked);
     const rows = (await capacity(client, at)).filter((row) => row.kind === 'source');
     const urgent = Boolean(policy.urgent_until && policy.urgent_until > at);
     for (const [limits, selected] of [
@@ -618,8 +641,16 @@ export function createTaskMonitoring(options: {
         'Monitoring source checks are too close together.',
         new Date(last.created_at.getTime() + intervalMs),
       );
-    await record(client, id, 'source', String(generation));
+    await record(client, id, 'source', String(generation), undefined, { resource: key });
     return { policy, at, intervalMs };
+  }
+  async function sourceBackoff(client: PoolClient, id: string, generation: number, retryAt: Date) {
+    await lockOwner(client);
+    await client.query(
+      `UPDATE task_monitoring_results SET detail=detail || jsonb_build_object('retryAt',$4::text)
+      WHERE owner_id=$1 AND task_id=$2 AND kind='source' AND key=$3`,
+      [ownerId, id, String(generation), retryAt.toISOString()],
+    );
   }
   async function saveResult(
     client: PoolClient,
@@ -676,6 +707,7 @@ export function createTaskMonitoring(options: {
     request,
     settleRequest,
     source,
+    sourceBackoff,
     saveResult,
   };
 }

@@ -4,9 +4,20 @@ import test from 'node:test';
 import pg from 'pg';
 import type { ProviderUsageEvent } from '../src/ports/provider-usage.ts';
 import { createLedger } from '../src/server/ledger.ts';
-import { createTaskMonitoring } from '../src/server/task-monitoring.ts';
+import { createTaskMonitoring, monitoringRetryAt } from '../src/server/task-monitoring.ts';
 import { transaction } from '../src/server/transaction.ts';
 import { fakeExecution, fakeWorkspace } from './runtime-fixtures.ts';
+
+test('monitoring source delays accept HTTP dates and seconds while rejecting invalid delays', () => {
+  const at = Date.parse('2038-01-01T00:00:00Z');
+  assert.equal(monitoringRetryAt('28800', at)?.getTime(), at + 8 * 3_600_000);
+  assert.equal(
+    monitoringRetryAt('Fri, 01 Jan 2038 08:00:00 GMT', at)?.getTime(),
+    at + 8 * 3_600_000,
+  );
+  for (const value of [null, 'bad', '-1', '99999999999999999999999', '0'])
+    assert.equal(monitoringRetryAt(value, at), undefined);
+});
 
 test('monitoring authority checks refuse metered helpers before a policy exists and preserve the refusal', async (t) => {
   const pool = new pg.Pool();
@@ -490,6 +501,25 @@ test(
         /minute ahead/,
       );
       assert.equal((await service.get(pool, id))!.generation, policy.generation);
+      at = new Date(at.getTime() + 86_400_000);
+      const sharedSource = 'https://fixture.example.test/a';
+      const before = (await service.get(pool, id))!.generation;
+      await transaction((client) => service.source(client, id, before, sharedSource), pool);
+      const cooldown = new Date(at.getTime() + 8 * 3_600_000);
+      await transaction((client) => service.sourceBackoff(client, id, before, cooldown), pool);
+      await assert.rejects(
+        transaction(
+          async (client) =>
+            service.source(
+              client,
+              other,
+              (await service.get(client, other))!.generation,
+              'https://fixture.example.test/b',
+            ),
+          pool,
+        ),
+        /source requested a delay/,
+      );
       await pool.query('UPDATE messages SET hidden_at=now() WHERE id=$1', [source]);
       await assert.rejects(
         transaction((client) => service.eligible(client, id), pool),
