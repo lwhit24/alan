@@ -412,7 +412,7 @@ export interface Preferences {
   proactivePaused: boolean;
   localFilesEnabled: boolean;
 }
-export type ChannelProvider = 'telegram' | 'whatsapp';
+export type ChannelProvider = 'telegram' | 'whatsapp' | 'imessage';
 export interface ChannelLinkStatus {
   pairingId?: string;
   state:
@@ -444,6 +444,7 @@ export interface ChannelSetupSummary {
   pairedUser?: string;
   pairedUsername?: string;
   allowedUserId?: string;
+  allowedHandles?: string[];
   pairingExpiresAt?: string;
 }
 export interface PaymentRequest {

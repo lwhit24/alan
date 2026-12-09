@@ -134,7 +134,7 @@ Leave every variable for a channel blank or unset to manage it in **Channels**. 
 
 Setting any nonempty variable for a channel makes that entire channel server-managed. Its environment configuration takes precedence over saved settings. The app shows this state and prevents configuration edits or removal.
 
-Set `TELEGRAM_ENABLED=false` or `WHATSAPP_ENABLED=false` to disable a channel explicitly. Otherwise, supplying channel settings enables it. Remove or clear every variable for that channel to return to its previous saved setup. Credentials from the environment are never copied into the database.
+Set `TELEGRAM_ENABLED=false`, `WHATSAPP_ENABLED=false` or `IMESSAGE_ENABLED=false` to disable a channel explicitly. Otherwise, supplying channel settings enables it. Remove or clear every variable for that channel to return to its previous saved setup. Credentials from the environment are never copied into the database.
 
 | Variable                        | What it does                                                                                                                                                       | Default                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- |
@@ -155,6 +155,29 @@ Set `TELEGRAM_ENABLED=false` or `WHATSAPP_ENABLED=false` to disable a channel ex
 For QR setup, use **Channels** to scan the code. The `linked` mode does not use the Meta access token, app secret, business phone number ID or webhook token. The saved device keys stay encrypted in the database. See [WhatsApp setup](/use/channels/#set-up-a-channel).
 
 The smallest Telegram configuration needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_ID`; it uses polling.
+
+### Spectrum Stable iMessage
+
+Use an existing Spectrum Stable project on a shared iMessage line. The integration uses project ID and secret authentication, not Photon 2.0 Beta API keys. It does not provision a line, register a webhook or purchase resources.
+
+Prefer **Channels → iMessage** for encrypted settings. To manage the channel through the server environment instead, set all of these values:
+
+| Variable                  | Value                                                            |
+| ------------------------- | ---------------------------------------------------------------- |
+| `IMESSAGE_ENABLED`        | `true` enables the configured channel; `false` disables it.      |
+| `IMESSAGE_PROJECT_ID`     | Your Spectrum Stable project ID.                                 |
+| `IMESSAGE_PROJECT_SECRET` | Your Spectrum project secret. Keep it private.                   |
+| `IMESSAGE_WEBHOOK_SECRET` | The same signing secret configured for this webhook in Spectrum. |
+| `IMESSAGE_PHONE`          | Your assigned shared iMessage line, with `+` and country code.   |
+| `IMESSAGE_OWNER_HANDLES`  | A JSON array of your permitted phone numbers or iMessage emails. |
+
+For example, a synthetic owner list is `["+447700900002","owner@example.invalid"]`. Never commit real credentials or owner details. Setting any of these variables makes the whole channel server-managed. Clear them all to return to encrypted app settings.
+
+[Apply configuration changes](#apply-configuration-changes), then configure Spectrum's `messages` webhook with your public HTTPS origin and `/api/webhooks/imessage`. Expose only that callback, keeping every other Nod API route behind owner authentication. The callback requires a valid raw-body `x-spectrum-signature` and a timestamp within five minutes. It accepts at most 256 KiB per request and 120 requests per minute per source IP. Keep the server clock synchronised.
+
+The transport uses only the fixed Spectrum Cloud token endpoint and shared iMessage gRPC service over TLS. A token for another line mode is refused. No custom provider endpoint or unsigned forwarding mode is accepted. The sender, direct-message peer, project/line configuration and native message ownership must match before a model turn starts.
+
+Send an initial iMessage from an allowed owner handle to your assigned number. Confirm real inbound and outbound messages, acknowledgements and delayed proactive sends during deployment. Read acknowledgement means durable receipt, not successful completion. Use local transcription for voice notes; no paid speech fallback is enabled for iMessage. See [iMessage usage](/use/channels/#imessage-with-spectrum-stable).
 
 ### Telegram webhooks
 

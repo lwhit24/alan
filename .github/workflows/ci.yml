@@ -173,7 +173,7 @@ jobs:
               if [[ "$NOD_CHECK_INTEGRATION" == true ]]; then node scripts/test-integration.mjs --run; fi) &
             pids+=("$!")
           fi
-          if [[ "$NOD_CHECK_DESKTOP" == true ]]; then
+          if [[ "$NOD_CHECK_DESKTOP" == true && "$GITHUB_REPOSITORY" == n8n-io/nod ]]; then
             node .github/scripts/ci-scope.mjs --desktop-tests &
             pids+=("$!")
           fi
@@ -193,6 +193,9 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid" || status=1
           done
+          if [[ "$NOD_CHECK_DESKTOP" == true && "$GITHUB_REPOSITORY" != n8n-io/nod ]]; then
+            node .github/scripts/ci-scope.mjs --desktop-tests || status=1
+          fi
           exit "$status"
       - name: Check the release version and source
         if: >-

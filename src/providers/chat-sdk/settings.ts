@@ -140,6 +140,7 @@ export function createChatSdkSetupVerifier(
   return {
     async verify(provider, input): ReturnType<ChannelSetupVerifier['verify']> {
       try {
+        if (provider === 'imessage') throw new ChannelSetupFailure('invalid_input');
         if (provider === 'telegram') {
           const parsed = telegramInput.safeParse(input);
           if (!parsed.success) throw new ChannelSetupFailure('invalid_input');

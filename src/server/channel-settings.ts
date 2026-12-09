@@ -19,7 +19,7 @@ import type {
 import type { CredentialKeyStore } from '../ports/key-store.ts';
 import type { ChannelPairingRequest } from '../ports/messaging.ts';
 
-const providerSchema = z.enum(['telegram', 'whatsapp']);
+const providerSchema = z.enum(['telegram', 'whatsapp', 'imessage']);
 const linkedModes = new Set(['linked', 'bot', 'self-chat']);
 export type ChannelConnectionObservation = {
   channel: ChannelProvider;
@@ -32,6 +32,14 @@ function managedConfigurationReady(provider: ChannelProvider, values: Record<str
       /^\d+:[A-Za-z0-9_-]+$/.test(values.TELEGRAM_BOT_TOKEN ?? '') &&
       telegramSecret.test(values.TELEGRAM_WEBHOOK_SECRET_TOKEN ?? '')
     );
+  if (provider === 'imessage')
+    return [
+      'IMESSAGE_PROJECT_ID',
+      'IMESSAGE_PROJECT_SECRET',
+      'IMESSAGE_WEBHOOK_SECRET',
+      'IMESSAGE_PHONE',
+      'IMESSAGE_OWNER_HANDLES',
+    ].every((name) => Boolean(values[name]));
   if (values.WHATSAPP_POLICY_CONFIRMED !== 'true') return false;
   if (linkedModes.has(values.WHATSAPP_MODE ?? '')) return true;
   return (
@@ -78,6 +86,16 @@ export function channelConnectionObservations(
   return [
     { channel: 'telegram', state: telegramState },
     { channel: 'whatsapp', state: whatsappState },
+    ...channels
+      .filter((item) => item.provider === 'imessage')
+      .map((item) => ({
+        channel: 'imessage' as const,
+        state: !item.enabled
+          ? ('disabled' as const)
+          : managed.imessage && !managedConfigurationReady('imessage', managed.imessage)
+            ? ('setup_pending' as const)
+            : ('configured_unverified' as const),
+      })),
   ];
 }
 
@@ -107,6 +125,7 @@ const summarySchema = z.object({
     .regex(/^[A-Za-z0-9_]{1,64}$/)
     .optional(),
   allowedUserId: z.string().regex(telegramUserId).optional(),
+  allowedHandles: z.array(z.string().min(1).max(254)).max(8).optional(),
   pairingExpiresAt: z.iso.datetime().optional(),
 });
 const pairingSender = {
@@ -128,6 +147,14 @@ const pairingRequestSchema = z.object({
 });
 const pairingLifetimeMs = 15 * 60 * 1000;
 const fields: Record<ChannelProvider, Set<string>> = {
+  imessage: new Set([
+    'IMESSAGE_ENABLED',
+    'IMESSAGE_PROJECT_ID',
+    'IMESSAGE_PROJECT_SECRET',
+    'IMESSAGE_WEBHOOK_SECRET',
+    'IMESSAGE_PHONE',
+    'IMESSAGE_OWNER_HANDLES',
+  ]),
   telegram: new Set([
     'TELEGRAM_ENABLED',
     'TELEGRAM_BOT_TOKEN',
@@ -154,7 +181,7 @@ const fields: Record<ChannelProvider, Set<string>> = {
 };
 export function managedChannelEnvironment(environment: Record<string, string | undefined>) {
   const managed: Partial<Record<ChannelProvider, Record<string, string>>> = {};
-  for (const provider of ['telegram', 'whatsapp'] as const) {
+  for (const provider of ['telegram', 'whatsapp', 'imessage'] as const) {
     const values = Object.fromEntries(
       [...fields[provider]]
         .filter((name) => !name.includes('_PAIRING_') && name !== 'WHATSAPP_ALLOWED_LID')
@@ -167,6 +194,10 @@ export function managedChannelEnvironment(environment: Record<string, string | u
       if (values[name] !== undefined && !['true', 'false'].includes(values[name]))
         throw new Error(`${name} must be true, false or empty.`);
     values[enabled] ??= 'true';
+    if (provider === 'imessage') {
+      managed[provider] = values;
+      continue;
+    }
     const mode = `${provider.toUpperCase()}_MODE`;
     values[mode] ??= provider === 'telegram' ? 'polling' : 'cloud';
     if (
@@ -376,7 +407,7 @@ export async function createChannelSettings(
       observed = options.observed?.();
     } catch {}
     const rows = (await store.read()).filter((row) => !managed[row.provider]);
-    for (const provider of ['telegram', 'whatsapp'] as const) {
+    for (const provider of ['telegram', 'whatsapp', 'imessage'] as const) {
       const values = managed[provider];
       if (!values) continue;
       const mode = values[`${provider.toUpperCase()}_MODE`];
@@ -579,6 +610,7 @@ export async function createChannelSettings(
     const provider = providerSchema.safeParse(request.channelId);
     if (
       !provider.success ||
+      provider.data === 'imessage' ||
       !pairingRequestSchema.safeParse(request).success ||
       !pairingSender[provider.data].safeParse(request).success
     )

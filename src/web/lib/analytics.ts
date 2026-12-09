@@ -83,7 +83,10 @@ type AnalyticsEvents = {
   answer_choices_viewed: { multiple: boolean; option_count: number };
   answer_choices_selected: { multiple: boolean; option_count: number; selected_count: number };
   phone_offer_viewed: { path: 'chat' | 'form' };
-  phone_offer_answered: { choice: 'telegram' | 'whatsapp' | 'not_now'; path: 'chat' | 'form' };
+  phone_offer_answered: {
+    choice: 'telegram' | 'whatsapp' | 'imessage' | 'not_now';
+    path: 'chat' | 'form';
+  };
   sleep_notice_viewed: { settings: SleepNoticeSettings };
   sleep_notice_answered: { settings: SleepNoticeSettings; choice: 'turn_on' | 'not_now' | 'ok' };
   team_bots_card_viewed: { location: 'sidebar' | 'sidebar_popover' | 'mobile_menu' };
@@ -273,7 +276,10 @@ const eventProperties: Record<keyof AnalyticsEvents, Record<string, readonly unk
     selected_count: [1, 2, 3, 4, 5, 6],
   },
   phone_offer_viewed: { path: ['chat', 'form'] },
-  phone_offer_answered: { choice: ['telegram', 'whatsapp', 'not_now'], path: ['chat', 'form'] },
+  phone_offer_answered: {
+    choice: ['telegram', 'whatsapp', 'imessage', 'not_now'],
+    path: ['chat', 'form'],
+  },
   sleep_notice_viewed: { settings: sleepNoticeSettings },
   sleep_notice_answered: { settings: sleepNoticeSettings, choice: ['turn_on', 'not_now', 'ok'] },
   team_bots_card_viewed: { location: ['sidebar', 'sidebar_popover', 'mobile_menu'] },

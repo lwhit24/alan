@@ -1,0 +1,530 @@
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { iMessageAdapter, iMessageFormatConverter } from '@photon-ai/chat-adapter-imessage';
+import {
+  NotFoundError,
+  type Message,
+  type SettableMessageReaction,
+} from '@photon-ai/advanced-imessage';
+import { splitChannelText } from '../../shared/text.ts';
+import { z } from 'zod';
+import {
+  MessagingAttachmentError,
+  MessagingIdentityError,
+  type InboundMessage,
+  type MessagingTransport,
+} from '../../ports/messaging.ts';
+import { createPhotonClient, photonCall, type PhotonClientOptions } from './client.ts';
+import { photonAccount, photonHandle, readPhotonConfiguration } from './config.ts';
+
+const nativeId = z
+  .string()
+  .min(1)
+  .max(512)
+  .regex(/^[A-Za-z0-9_.:;@/+%=-]+$/);
+const envelope = z.object({
+  event: z.literal('messages'),
+  space: z.object({
+    id: z.string().max(512),
+    type: z.literal('dm').optional(),
+    phone: z.string().max(254).optional(),
+  }),
+  message: z.object({
+    id: nativeId,
+    direction: z.literal('inbound').optional(),
+    sender: z.object({ id: photonHandle }),
+    timestamp: z.string().max(100).optional(),
+    content: z.unknown(),
+    space: z.object({ phone: z.string().max(254).optional() }).optional(),
+  }),
+});
+const file = z.object({
+  type: z.enum(['attachment', 'voice']),
+  id: nativeId.optional(),
+  name: z.string().min(1).max(255).optional(),
+  mimeType: z
+    .string()
+    .min(1)
+    .max(200)
+    .regex(/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/),
+  size: z.number().int().nonnegative().optional(),
+});
+const reactions: Record<string, SettableMessageReaction['kind']> = {
+  '❤️': 'love',
+  '❤': 'love',
+  '👍': 'like',
+  '👎': 'dislike',
+  '😂': 'laugh',
+  '‼️': 'emphasize',
+  '‼': 'emphasize',
+  '❓': 'question',
+};
+const limit = 50 * 1024 * 1024;
+const logger = {
+  debug() {},
+  info() {},
+  warn() {},
+  error() {},
+  child() {
+    return logger;
+  },
+};
+
+export function createPhotonTransport(
+  environment: Record<string, string | undefined>,
+  options: PhotonClientOptions = {},
+): MessagingTransport {
+  const parsed = readPhotonConfiguration(environment);
+  const enabled = environment.IMESSAGE_ENABLED === 'true';
+  if (!enabled || !parsed.success)
+    return {
+      channels: [
+        {
+          id: 'imessage',
+          status: enabled ? 'setup_required' : 'disabled',
+          missing: enabled
+            ? ['Spectrum project credentials, webhook secret, shared line and owner handles']
+            : [],
+          allowedSenderIds: [],
+        },
+      ],
+      receive: async () => ({ status: 404, body: {} }),
+      post: async () => {
+        throw new Error('iMessage is not configured.');
+      },
+      close: async () => {},
+    };
+  const config = parsed.data;
+  const accountId = photonAccount(config);
+  const connection = createPhotonClient(config, options);
+  const adapter = new iMessageAdapter({
+    projectId: config.projectId,
+    projectSecret: config.projectSecret,
+    webhookSecret: config.webhookSecret,
+    logger,
+  });
+  const formatter = new iMessageFormatConverter();
+  const verified = new WeakMap<InboundMessage, Promise<Message>>();
+  let closed = false;
+  function chat(threadId: string) {
+    const value = adapter.decodeThreadId(threadId);
+    if (value.phone !== config.phone || !value.chatGuid.startsWith('iMessage;-;'))
+      throw new Error('The iMessage conversation is outside this channel.');
+    const peer = photonHandle.safeParse(value.chatGuid.slice('iMessage;-;'.length));
+    if (!peer.success || !config.ownerHandles.includes(peer.data))
+      throw new Error('The iMessage peer is not an authorised owner.');
+    return { guid: value.chatGuid, peer: peer.data };
+  }
+  function active(input: { channelId: string; accountId: string; threadId: string }) {
+    if (closed || input.channelId !== 'imessage' || input.accountId !== accountId)
+      throw new Error('The iMessage channel configuration changed.');
+    return chat(input.threadId);
+  }
+  function assertOwned(message: Message, guid: string, peer: string, id: string, inbound = false) {
+    if (
+      message.guid !== id ||
+      message.isAutoReply ||
+      message.isSystemMessage ||
+      message.isServiceMessage ||
+      Boolean(message.dateRetracted) ||
+      !message.chatGuids.some(
+        (value) =>
+          (value === guid || value.startsWith('iMessage;-;')) &&
+          photonHandle.safeParse(value.slice('iMessage;-;'.length)).data === peer,
+      ) ||
+      (inbound &&
+        (message.isFromMe ||
+          message.sender?.service !== 'iMessage' ||
+          photonHandle.safeParse(message.sender?.address).data !== peer)) ||
+      (message.destinationCallerId &&
+        ![config.phone, 'shared'].includes(message.destinationCallerId))
+    )
+      throw new MessagingIdentityError('Spectrum message ownership could not be verified.');
+    return message;
+  }
+  async function owned(message: InboundMessage) {
+    const target = active(message);
+    let pending = verified.get(message);
+    if (!pending) {
+      pending = photonCall('message lookup', async () =>
+        (async () => {
+          try {
+            return assertOwned(
+              await (await connection.get()).messages.get(message.messageId),
+              target.guid,
+              target.peer,
+              message.messageId,
+              true,
+            );
+          } catch (cause) {
+            if (cause instanceof NotFoundError)
+              throw new MessagingIdentityError('Spectrum message is no longer available.');
+            throw cause;
+          }
+        })(),
+      );
+      verified.set(message, pending);
+    }
+    return pending;
+  }
+  function restore(
+    channelId: string,
+    receipt: Record<string, unknown>,
+  ): InboundMessage | undefined {
+    if (closed || channelId !== 'imessage') return;
+    const result = envelope.safeParse(receipt);
+    if (!result.success) return;
+    const value = result.data;
+    const line = value.space.phone ?? value.message.space?.phone;
+    if (
+      !line ||
+      ![config.phone, 'shared'].includes(line) ||
+      !config.ownerHandles.includes(value.message.sender.id)
+    )
+      return;
+    const originalThreadId = adapter.encodeThreadId({
+      chatGuid: value.space.id,
+      phone: config.phone,
+    });
+    const threadId = adapter.encodeThreadId({
+      chatGuid: `iMessage;-;${value.message.sender.id}`,
+      phone: config.phone,
+    });
+    try {
+      if (chat(originalThreadId).peer !== value.message.sender.id) return;
+    } catch {
+      return;
+    }
+    const sentAt = value.message.timestamp
+      ? new Date(value.message.timestamp)
+      : new Date((options.now ?? Date.now)());
+    if (
+      !Number.isFinite(sentAt.getTime()) ||
+      sentAt.getTime() > (options.now ?? Date.now)() + 300_000
+    )
+      return;
+    const attachments: z.infer<typeof file>[] = [];
+    let replyToMessageId: string | undefined;
+    let nodes = 0;
+    function content(input: unknown, depth = 0): Record<string, unknown> {
+      if (depth > 4 || ++nodes > 32) throw new Error('Spectrum content nesting exceeds the limit.');
+      const c = z.record(z.string(), z.unknown()).parse(input);
+      if (c.type === 'text') return { type: 'text', text: z.string().max(100_000).parse(c.text) };
+      if (c.type === 'richlink')
+        return { type: 'richlink', url: z.string().max(2048).parse(c.url) };
+      if (c.type === 'reply') {
+        const target = z.object({ id: nativeId }).parse(c.target);
+        if (replyToMessageId && replyToMessageId !== target.id)
+          throw new Error('Spectrum reply targets conflict.');
+        replyToMessageId = target.id;
+        return { type: 'reply', target, content: content(c.content, depth + 1) };
+      }
+      if (c.type === 'group')
+        return {
+          type: 'group',
+          items: z
+            .array(z.object({ content: z.unknown() }))
+            .max(10)
+            .parse(c.items)
+            .map((item) => ({ content: content(item.content, depth + 1) })),
+        };
+      if (c.type === 'attachment' || c.type === 'voice') {
+        const attachment = file.parse(c);
+        if (attachments.length >= 10)
+          throw new Error('Spectrum attachment count exceeds the limit.');
+        if (attachment.type === 'voice' && !attachment.mimeType.startsWith('audio/'))
+          throw new Error('Spectrum voice content is not audio.');
+        attachments.push(attachment);
+        return attachment;
+      }
+      return { type: 'text', text: '' };
+    }
+    try {
+      const normal = content(value.message.content);
+      const raw = {
+        ...value.message,
+        timestamp: sentAt.toISOString(),
+        content: normal,
+        space: { ...value.space, phone: config.phone },
+      };
+      const text = adapter.parseMessage(raw).text;
+      if (text.length > 100_000 || (!text.trim() && !attachments.length)) return;
+      const message: InboundMessage = {
+        channelId: 'imessage',
+        accountId,
+        senderId: value.message.sender.id,
+        messageId: value.message.id,
+        threadId,
+        text,
+        sentAt,
+        replyToMessageId,
+        receipt: {
+          event: 'messages',
+          space: { ...value.space, phone: line },
+          message: { ...value.message, content: normal, timestamp: sentAt.toISOString() },
+        },
+      };
+      message.attachments = attachments.map((attachment, index) => ({
+        name: (
+          attachment.name ?? (attachment.type === 'voice' ? 'voice-note' : 'attachment')
+        ).replace(/[\\/]/g, '_'),
+        mimeType: attachment.mimeType,
+        size: attachment.size ?? 0,
+        voice: attachment.type === 'voice',
+        read: async (signal) => {
+          const deadline = AbortSignal.any([
+            ...(signal ? [signal] : []),
+            AbortSignal.timeout(30_000),
+          ]);
+          deadline.throwIfAborted();
+          const source = await owned(message);
+          deadline.throwIfAborted();
+          const files = source.content.attachments.filter((item) => !item.isHidden);
+          const actual = attachment.id
+            ? files.find((item) => item.guid === attachment.id)
+            : files[index];
+          if (
+            !actual ||
+            actual.isOutgoing ||
+            actual.mimeType !== attachment.mimeType ||
+            (attachment.size && actual.totalBytes !== attachment.size) ||
+            (attachment.name && actual.fileName !== attachment.name)
+          )
+            throw new Error('Spectrum attachment ownership or metadata changed.');
+          if (actual.totalBytes > limit) throw new MessagingAttachmentError(limit);
+          const downloadClient = await connection.get();
+          deadline.throwIfAborted();
+          const stream = downloadClient.attachments.downloadStream(actual.guid);
+          const abort = () => {
+            void stream.close();
+          };
+          deadline.addEventListener('abort', abort, { once: true });
+          const bytes: Uint8Array[] = [];
+          let size = 0;
+          let header = false;
+          try {
+            for await (const frame of stream) {
+              deadline.throwIfAborted();
+              if (frame.type === 'header') {
+                if (
+                  header ||
+                  frame.info.guid !== actual.guid ||
+                  frame.info.totalBytes !== actual.totalBytes
+                )
+                  throw new Error('Spectrum attachment stream metadata changed.');
+                header = true;
+              } else if (frame.type === 'primaryChunk') {
+                if (!header) throw new Error('Spectrum attachment stream has no header.');
+                size += frame.data.length;
+                if (size > limit) throw new MessagingAttachmentError(limit);
+                bytes.push(frame.data);
+              }
+            }
+            deadline.throwIfAborted();
+            if (!header || !size || size !== actual.totalBytes)
+              throw new Error('Spectrum attachment stream was truncated.');
+            return Buffer.concat(bytes);
+          } finally {
+            deadline.removeEventListener('abort', abort);
+            await stream.close();
+          }
+        },
+      }));
+      return message;
+    } catch {
+      return;
+    }
+  }
+  return {
+    channels: [
+      {
+        id: 'imessage',
+        status: 'configured',
+        missing: [],
+        accountId,
+        allowedSenderIds: config.ownerHandles,
+        supportsAttachments: true,
+        persistentAcknowledgements: true,
+      },
+    ],
+    restore,
+    async receive(request) {
+      if (closed || request.channelId !== 'imessage' || request.method !== 'POST')
+        return { status: 405, body: {} };
+      if (request.body.length > 256 * 1024) return { status: 413, body: {} };
+      const timestamp = request.headers['x-spectrum-timestamp'];
+      const signature = request.headers['x-spectrum-signature'];
+      if (
+        typeof timestamp !== 'string' ||
+        !/^\d{1,12}$/.test(timestamp) ||
+        typeof signature !== 'string' ||
+        !/^v0=[a-f0-9]{64}$/.test(signature) ||
+        Math.abs((options.now ?? Date.now)() / 1000 - Number(timestamp)) > 300
+      )
+        return { status: 401, body: {} };
+      const expected = `v0=${createHmac('sha256', config.webhookSecret).update(`v0:${timestamp}:`).update(request.body).digest('hex')}`;
+      if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected)))
+        return { status: 401, body: {} };
+      const event = request.headers['x-spectrum-event'];
+      if (event && event !== 'messages') return { status: 204, body: '' };
+      let value: unknown;
+      try {
+        value = JSON.parse(Buffer.from(request.body).toString('utf8'));
+      } catch {
+        return { status: 400, body: {} };
+      }
+      const message = restore('imessage', value as Record<string, unknown>);
+      return { status: 200, body: {}, messages: message ? [message] : [] };
+    },
+    async validateInbound(message) {
+      await owned(message);
+    },
+    async acknowledge(message, kind) {
+      const target = active(message);
+      await owned(message);
+      await photonCall('acknowledgement', async () => {
+        const client = await connection.get();
+        if (kind === 'read') await client.chats.markRead(target.guid);
+        else
+          await client.messages.setReaction(
+            target.guid,
+            message.messageId,
+            { kind: 'like' },
+            true,
+            {
+              clientMessageId: createHash('sha256')
+                .update(`${accountId}:${message.messageId}:received`)
+                .digest('hex'),
+            },
+          );
+      });
+    },
+    canDeliverLiteral({ text, literal }) {
+      return formatter.fromMarkdown(text).includes(literal);
+    },
+    async post(input) {
+      const target = active(input);
+      const client = await connection.get();
+      if (input.replyToMessageId)
+        await photonCall('reply lookup', async () =>
+          assertOwned(
+            await client.messages.get(nativeId.parse(input.replyToMessageId)),
+            target.guid,
+            target.peer,
+            input.replyToMessageId!,
+          ),
+        );
+      const parts = splitChannelText(formatter.fromMarkdown(input.text)).filter((part) =>
+        part.trim(),
+      );
+      const ids: string[] = [];
+      const deliveryKey = input.idempotencyKey ?? randomUUID();
+      const send = async (
+        kind: string,
+        operation: (key: string, replyTo?: string) => Promise<Message>,
+      ) => {
+        await input.beforePart?.();
+        active(input);
+        const key = createHash('sha256')
+          .update(JSON.stringify([accountId, deliveryKey, ids.length, kind]))
+          .digest('hex');
+        const sent = await photonCall('send', () =>
+          operation(key, ids.length ? undefined : input.replyToMessageId),
+        );
+        if (!sent.guid) throw new Error('Spectrum did not confirm message acceptance.');
+        ids.push(nativeId.parse(sent.guid));
+        await input.onPart?.(sent.guid);
+        if (sent.sendErrorCode)
+          throw new Error(
+            `Spectrum returned send error ${Number.isSafeInteger(sent.sendErrorCode) ? sent.sendErrorCode : 'unknown'}.`,
+          );
+      };
+      for (const part of parts)
+        await send('text', (clientMessageId, replyTo) =>
+          client.messages.sendText(target.guid, part, { clientMessageId, replyTo }),
+        );
+      for (const attachment of input.attachments ?? []) {
+        active(input);
+        if (attachment.size > limit) throw new MessagingAttachmentError(limit);
+        const bytes = await attachment.read(AbortSignal.timeout(60_000));
+        if (bytes.length > limit) throw new MessagingAttachmentError(limit);
+        if (!bytes.length || (attachment.size && bytes.length !== attachment.size))
+          throw new Error('The outgoing iMessage file is incomplete.');
+        await input.beforePart?.();
+        active(input);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            void connection.interrupt(client).catch(() => {});
+            reject(
+              new Error(
+                'Spectrum attachment upload timed out after 60 seconds; acceptance is uncertain.',
+              ),
+            );
+          }, 60_000);
+        });
+        let uploaded: Awaited<ReturnType<typeof client.attachments.upload>>;
+        try {
+          uploaded = await Promise.race([
+            photonCall('attachment upload', () =>
+              client.attachments.upload({ data: bytes, fileName: attachment.name }),
+            ),
+            timeout,
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        await send('attachment', (clientMessageId, replyTo) =>
+          client.messages.sendAttachment(target.guid, uploaded.attachment.guid, {
+            clientMessageId,
+            replyTo,
+            isAudioMessage: attachment.voice,
+          }),
+        );
+      }
+      if (!ids.length) throw new Error('iMessage needs text or a file.');
+      return { id: ids[0], ids };
+    },
+    async react(input) {
+      const target = active(input);
+      input.signal?.throwIfAborted();
+      const kind = input.reaction ? reactions[input.reaction] : undefined;
+      if (input.reaction && !kind) return 'unsupported';
+      const client = await connection.get();
+      const message = await photonCall('reaction lookup', async () =>
+        assertOwned(
+          await client.messages.get(input.messageId),
+          target.guid,
+          target.peer,
+          input.messageId,
+        ),
+      );
+      const kinds = kind
+        ? [kind]
+        : message.appliedReactions
+            .filter((item) => item.isFromMe)
+            .map((item) => item.reaction.kind)
+            .filter((value): value is SettableMessageReaction['kind'] =>
+              ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji'].includes(
+                value,
+              ),
+            );
+      if (kinds.length > 8) throw new Error('Spectrum returned too many own reactions.');
+      for (const value of kinds) {
+        input.signal?.throwIfAborted();
+        await photonCall('reaction', () =>
+          client.messages.setReaction(
+            target.guid,
+            input.messageId,
+            { kind: value },
+            Boolean(input.reaction),
+          ),
+        );
+      }
+      return 'sent';
+    },
+    async close() {
+      closed = true;
+      await connection.close();
+    },
+  };
+}

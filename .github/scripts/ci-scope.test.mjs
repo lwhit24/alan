@@ -174,7 +174,7 @@ test('the shared runner and qualification jobs use the selected scope', async ()
   assert.ok(titles.on.merge_group);
 });
 
-test('shared checks start in parallel and preserve a failure from any command', async (t) => {
+test('shared checks retain parallel work and defer fork desktop checks without losing failures', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'nod-ci-parallel-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = join(root, 'commands.log');
@@ -196,6 +196,10 @@ const timer = setInterval(() => {
     process.stderr.write('Synthetic lint failure.' + newline);
     process.exit(7);
   }
+  if (process.env.CI_FAIL_DESKTOP === 'true' && process.argv.includes('--desktop-tests')) {
+    process.stderr.write('Synthetic desktop failure.' + newline);
+    process.exit(9);
+  }
 }, 10);
 `;
   for (const name of ['node', 'pnpm', 'sudo'])
@@ -203,7 +207,7 @@ const timer = setInterval(() => {
   const step = ciWorkflow.jobs.checks.steps.find(
     (step) => step.name === 'Run checks in parallel with shared setup',
   );
-  const execute = (fail) =>
+  const execute = (fail, repository) =>
     execFileSync('bash', ['-e', '-o', 'pipefail', '-c', step.run], {
       encoding: 'utf8',
       timeout: 10_000,
@@ -212,7 +216,9 @@ const timer = setInterval(() => {
         ...process.env,
         PATH: `${root}:${process.env.PATH}`,
         CI_COMMAND_LOG: log,
-        CI_FAIL_LINT: String(fail),
+        CI_FAIL_LINT: String(fail === 'lint'),
+        CI_FAIL_DESKTOP: String(fail === 'desktop'),
+        GITHUB_REPOSITORY: repository,
         ...Object.fromEntries(
           ['LINT', 'TYPES', 'BUILD', 'INTEGRATION', 'DESKTOP', 'EVALS', 'N8N', 'NETWORK'].map(
             (name) => [`NOD_CHECK_${name}`, 'true'],
@@ -220,15 +226,25 @@ const timer = setInterval(() => {
         ),
       },
     });
-  await writeFile(log, '');
-  execute(false);
-  const lines = (await readFile(log, 'utf8')).trim().split(String.fromCharCode(10));
-  assert.ok(lines.findIndex((line) => line.startsWith('end ')) >= 8);
-  await writeFile(log, '');
-  assert.throws(
-    () => execute(true),
-    (error) => error.status === 1 && error.stderr.includes('Synthetic lint failure.'),
-  );
+  for (const repository of ['n8n-io/nod', 'personal/nod']) {
+    await writeFile(log, '');
+    execute(undefined, repository);
+    const lines = (await readFile(log, 'utf8')).trim().split(String.fromCharCode(10));
+    assert.ok(lines.findIndex((line) => line.startsWith('end ')) >= 8);
+    const desktop = lines.indexOf('start node .github/scripts/ci-scope.mjs --desktop-tests');
+    assert.ok(desktop >= 0);
+    if (repository === 'personal/nod')
+      assert.deepEqual(lines.slice(desktop + 1), [
+        'end node .github/scripts/ci-scope.mjs --desktop-tests',
+      ]);
+    for (const stage of ['lint', 'desktop']) {
+      await writeFile(log, '');
+      assert.throws(
+        () => execute(stage, repository),
+        (error) => error.status === 1 && error.stderr.includes(`Synthetic ${stage} failure.`),
+      );
+    }
+  }
 });
 
 test('release publication acceptance stays enabled outside PR checks', async (t) => {

@@ -1,3 +1,4 @@
+import { splitChannelText as chunks } from '../../shared/text.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Chat, ConsoleLogger, convertEmojiPlaceholders, type Root } from 'chat';
 import { TelegramAdapter, TelegramFormatConverter } from '@chat-adapter/telegram';
@@ -37,7 +38,6 @@ type Environment = Record<string, string | undefined>;
 const logger = new ConsoleLogger('silent');
 const telegramFileBytes = 50 * 1024 * 1024;
 const whatsappImageBytes = 5 * 1024 * 1024;
-const telegramTextLimit = 3500;
 const approveData = 'nod:approval:yes';
 const declineData = 'nod:approval:no';
 const interactionPrefix = 'nod:pick:';
@@ -379,29 +379,6 @@ const whatsappEnvelope = z.object({
     }),
   ),
 });
-
-function chunks(text: string, limit = telegramTextLimit) {
-  const parts: string[] = [];
-  let rest = text;
-  const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-  while (rest.length > limit) {
-    const slice = rest.slice(0, limit);
-    let cut = slice.lastIndexOf('\n\n');
-    if (cut < limit / 2) cut = slice.lastIndexOf('\n');
-    if (cut < limit / 2) cut = limit;
-    let boundary = 0;
-    for (const { index, segment } of graphemes.segment(rest)) {
-      if (index + segment.length > cut) break;
-      boundary = index + segment.length;
-    }
-    cut = boundary || cut;
-    const last = rest.charCodeAt(cut - 1);
-    if (last >= 0xd800 && last <= 0xdbff) cut--;
-    parts.push(rest.slice(0, cut).trimEnd());
-    rest = rest.slice(cut).trimStart();
-  }
-  return rest ? [...parts, rest] : parts;
-}
 
 function sameSecret(actual: string | undefined, expected: string) {
   if (!actual) return false;

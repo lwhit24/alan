@@ -1,3 +1,4 @@
+import { SpeechSetupError } from './speech.ts';
 import type { LocalSpeechControls, SpeechProvider } from '../ports/speech.ts';
 import type { ProviderUsageEvent } from '../ports/provider-usage.ts';
 
@@ -81,7 +82,9 @@ export function createSpeechRouter({
     },
     transcribe: async (audio, signal, report) => {
       const voice = await selectedVoice();
-      const local = voice?.startsWith('local:');
+      const local = audio.localOnly || voice?.startsWith('local:');
+      if (audio.localOnly && localSpeech.transcriptionConfigured !== true)
+        throw new SpeechSetupError();
       signal?.throwIfAborted();
       return local
         ? localSpeech.transcribe!(audio, signal, report)

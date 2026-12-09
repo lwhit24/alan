@@ -122,6 +122,18 @@ export function channelSetupBody(
   policyConfirmed: boolean,
 ) {
   const webhookUrl = fields.webhookUrl?.trim() || undefined;
+  if (provider === 'imessage')
+    return {
+      projectId: fields.projectId?.trim(),
+      projectSecret: fields.projectSecret,
+      webhookSecret: fields.webhookSecret,
+      phone: fields.phone?.trim(),
+      ownerHandles: (fields.ownerHandles ?? '')
+        .split(/[,\n]/)
+        .map((value) => value.trim())
+        .filter(Boolean),
+      webhookUrl,
+    };
   if (provider === 'telegram')
     return {
       botToken: fields.botToken?.trim(),

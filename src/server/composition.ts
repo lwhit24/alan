@@ -1,3 +1,5 @@
+import { createPhotonTransport } from '../providers/photon/index.ts';
+import { createPhotonSetupVerifier } from '../providers/photon/settings.ts';
 import { MonitoringLimitError, monitoringRetryAt } from './task-monitoring.ts';
 import { monitoringInput } from '../shared/task-monitoring.ts';
 import { transaction } from './transaction.ts';
@@ -616,7 +618,7 @@ export function createDefaultAdapters(
     trustModel,
     trustDecisions,
     messagingSetup: {
-      verifier: createChatSdkSetupVerifier(),
+      verifier: createPhotonSetupVerifier(createChatSdkSetupVerifier()),
       managed: managedChannelEnvironment(env),
       create: (environment) => {
         const configured = { ...env, ...environment };
@@ -630,8 +632,12 @@ export function createDefaultAdapters(
           configured.WHATSAPP_POLICY_CONFIRMED !== 'true' ||
           !['linked', 'bot', 'self-chat'].includes(mode ?? '')
         )
-          return createChatSdkTransport(pool, configured);
+          return combineMessagingTransports(
+            createChatSdkTransport(pool, configured),
+            createPhotonTransport(configured),
+          );
         return combineMessagingTransports(
+          createPhotonTransport(configured),
           createChatSdkTransport(pool, { ...configured, WHATSAPP_ENABLED: 'false' }),
           createWhatsAppLinkedTransport({
             allowedNumber: configured.WHATSAPP_ALLOWED_NUMBER || undefined,
@@ -2175,7 +2181,12 @@ async function initializeApplication(
         event: 'owner_message_accepted',
         properties: {
           channel:
-            source === 'web' || source === 'telegram' || source === 'whatsapp' ? source : 'other',
+            source === 'web' ||
+            source === 'telegram' ||
+            source === 'whatsapp' ||
+            source === 'imessage'
+              ? source
+              : 'other',
         },
       });
     };
@@ -3039,6 +3050,7 @@ async function initializeApplication(
       present: communication.present,
       resolveAttachments: artifacts.readThreadArtifacts,
       media: createChannelMedia({ artifacts, speech }),
+      localTranscriptionOnly: (channelId) => channelId === 'imessage',
       modelConfigured: () => adapters.model.configured,
       verificationPending: async (channel) => (await chatVerification.pending(channel)).length > 0,
       attributeMediaUsage: ledger.attributeMediaUsage,

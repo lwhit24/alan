@@ -91,7 +91,12 @@ export function registerLocalAccess(
     if (
       !desktop &&
       request.method === 'POST' &&
-      ['/api/webhooks/composio', '/api/webhooks/telegram', '/api/webhooks/whatsapp'].includes(path)
+      [
+        '/api/webhooks/composio',
+        '/api/webhooks/telegram',
+        '/api/webhooks/whatsapp',
+        '/api/webhooks/imessage',
+      ].includes(path)
     )
       return;
     if (!desktop && request.method === 'GET' && path === '/api/webhooks/whatsapp') return;

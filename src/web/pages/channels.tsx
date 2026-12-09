@@ -47,6 +47,11 @@ const providers = [
     name: 'WhatsApp',
     description: 'Chat with Nod in WhatsApp.',
   },
+  {
+    id: 'imessage' as const,
+    name: 'iMessage',
+    description: 'Chat privately through your Spectrum Stable shared line.',
+  },
 ];
 const channelStatus = {
   'needs-setup': 'Needs setup',
@@ -264,7 +269,9 @@ function ChannelCard({
   const needsDelivery = Boolean(
     setup?.enabled &&
     (setup.webhookStatus === 'registration_pending' ||
-      (setup.mode === 'webhook' && setup.webhookStatus !== 'registered')),
+      (setup.mode === 'webhook' &&
+        setup.webhookStatus !== 'registered' &&
+        !(provider.id === 'imessage' && lastMessageAt))),
   );
   const needsPairing = Boolean(
     setup?.enabled &&
@@ -349,7 +356,9 @@ function ChannelCard({
                   <DialogDescription>
                     {setup?.webhookStatus === 'registration_pending'
                       ? 'Restart Nod to retry the saved setup.'
-                      : 'Finish the callback in Meta and subscribe to messages.'}
+                      : provider.id === 'imessage'
+                        ? 'Configure the callback in Spectrum Stable for messages using the signing secret saved here, then send an iMessage from an allowed owner handle.'
+                        : 'Finish the callback in Meta and subscribe to messages.'}
                   </DialogDescription>
                   {setup?.webhookUrl && (
                     <div className="channel-delivery-address">
@@ -358,7 +367,11 @@ function ChannelCard({
                     </div>
                   )}
                   {setup?.webhookStatus !== 'registration_pending' && (
-                    <p>Use the verification token you saved when connecting this channel.</p>
+                    <p>
+                      {provider.id === 'imessage'
+                        ? 'Use the same signing secret in Spectrum and this private form. Read acknowledgements follow durable receipt; they do not mean the request is complete.'
+                        : 'Use the verification token you saved when connecting this channel.'}
+                    </p>
                   )}
                 </DialogContent>
               </Dialog>
@@ -560,6 +573,7 @@ export function Channels() {
   const selected = channels.find((channel) => channel.provider.id === editing);
   const managing = Boolean(
     selected?.setup?.enabled &&
+    editing !== 'imessage' &&
     !whatsappCloud &&
     (editing === 'telegram' ? telegramStatus.paired : selected.setup.mode !== 'linked'),
   );
@@ -654,7 +668,9 @@ export function Channels() {
               )?.focus({ preventScroll: true });
           }}
         >
-          <DialogTitle>Disconnect {removing === 'whatsapp' ? 'WhatsApp' : 'Telegram'}?</DialogTitle>
+          <DialogTitle>
+            Disconnect {providers.find((provider) => provider.id === removing)?.name}?
+          </DialogTitle>
           <DialogDescription>
             Nod will stop receiving messages here. You can connect again later.
           </DialogDescription>
@@ -796,6 +812,80 @@ export function Channels() {
                   </Button>
                 </div>
               ) : null}
+            </>
+          ) : editing === 'imessage' ? (
+            <>
+              <DialogTitle>Connect iMessage</DialogTitle>
+              <DialogDescription>
+                Use your existing Spectrum Stable shared line. Only your listed phone numbers or
+                iMessage email addresses can talk to Alan.
+              </DialogDescription>
+              {selected?.setup?.allowedHandles && (
+                <p data-analytics-private>
+                  Allowed handles: {selected.setup.allowedHandles.join(', ')}
+                </p>
+              )}
+              {selected?.setup?.accountHandle && (
+                <p data-analytics-private>Shared line: {selected.setup.accountHandle}</p>
+              )}
+              {error && <Notice>{error}</Notice>}
+              <form onSubmit={(event) => void submit(event)} data-analytics-private>
+                <div className="channel-wizard-step">
+                  {[
+                    ['projectId', 'Spectrum project ID', 'text'],
+                    ['projectSecret', 'Spectrum project secret', 'password'],
+                    ['webhookSecret', 'Webhook signing secret', 'password'],
+                    ['phone', 'Shared iMessage line (+ and country code)', 'tel'],
+                    [
+                      'ownerHandles',
+                      'Your allowed phone numbers or iMessage emails (comma separated)',
+                      'text',
+                    ],
+                    ['webhookUrl', 'Public HTTPS callback (optional)', 'url'],
+                  ].map(([name, label, type]) => (
+                    <Field key={name} label={label}>
+                      <Input
+                        type={type}
+                        autoComplete="off"
+                        required={name !== 'webhookUrl'}
+                        disabled={busy}
+                        value={fields[name] ?? ''}
+                        onChange={(event) =>
+                          setFields((current) => ({ ...current, [name]: event.target.value }))
+                        }
+                      />
+                    </Field>
+                  ))}
+                  <p>
+                    Configure the callback in Spectrum for messages with the same signing secret,
+                    then text the shared line first. Replies and monitoring results use this
+                    conversation.
+                  </p>
+                  <p>
+                    Received messages get a read acknowledgement and a 👍 Tapback. Voice notes use
+                    local transcription; prepare a free local voice model in Settings → Voice &amp;
+                    audio.
+                  </p>
+                </div>
+                <div className="channel-wizard-actions">
+                  {selected?.setup?.enabled && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => confirmDisconnect('imessage')}
+                    >
+                      Disconnect
+                    </Button>
+                  )}
+                  <Button type="button" variant="ghost" disabled={busy} onClick={close}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={busy || !settings?.ready}>
+                    {busy ? 'Verifying…' : 'Verify and save'}
+                  </Button>
+                </div>
+              </form>
             </>
           ) : editing === 'telegram' ? (
             <>

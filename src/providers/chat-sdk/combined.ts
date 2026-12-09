@@ -18,6 +18,15 @@ export function combineMessagingTransports(
     onInput(listener) {
       for (const transport of transports) transport.onInput?.(listener);
     },
+    restore(channelId, receipt) {
+      return forChannel(channelId)?.restore?.(channelId, receipt);
+    },
+    async validateInbound(message) {
+      await forChannel(message.channelId)?.validateInbound?.(message);
+    },
+    async acknowledge(message, kind) {
+      await forChannel(message.channelId)?.acknowledge?.(message, kind);
+    },
     link(request) {
       forChannel(request.channelId)?.link?.(request);
     },
@@ -55,18 +64,29 @@ export function combineMessagingTransports(
       if (!transport?.progress) throw new Error('Channel progress is unavailable.');
       await transport.progress(input);
     },
-    async pairing() {
-      const transport = transports.findLast((transport) => transport.pairing);
-      if (!transport?.pairing) throw new Error('QR pairing is unavailable.');
-      return transport.pairing();
-    },
-    async unlink() {
-      for (const transport of transports) await transport.unlink?.();
-    },
-    async cancelPairing(pairingId, restart) {
-      const transport = transports.findLast((transport) => transport.cancelPairing);
-      return (await transport?.cancelPairing?.(pairingId, restart)) ?? false;
-    },
+    ...(transports.some((transport) => transport.pairing)
+      ? {
+          async pairing() {
+            const transport = transports.findLast((transport) => transport.pairing)!;
+            return transport.pairing!();
+          },
+        }
+      : {}),
+    ...(transports.some((transport) => transport.unlink)
+      ? {
+          async unlink() {
+            for (const transport of transports) await transport.unlink?.();
+          },
+        }
+      : {}),
+    ...(transports.some((transport) => transport.cancelPairing)
+      ? {
+          async cancelPairing(pairingId: string, restart?: boolean) {
+            const transport = transports.findLast((transport) => transport.cancelPairing)!;
+            return transport.cancelPairing!(pairingId, restart);
+          },
+        }
+      : {}),
     async close() {
       const results = await Promise.allSettled(transports.map((transport) => transport.close()));
       if (results.some((result) => result.status === 'rejected'))
