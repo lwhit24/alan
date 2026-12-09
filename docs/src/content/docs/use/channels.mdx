@@ -1,13 +1,13 @@
 ---
-title: Telegram and WhatsApp
-description: Chat with Nod from Telegram or WhatsApp, set up each channel, and finish private steps such as sign-in and payments in the Nod app.
+title: Messaging channels
+description: Chat with Nod from Telegram, WhatsApp or Spectrum Stable iMessage, and finish private steps in the Nod app.
 sidebar:
   order: 7
 ---
 
 import { Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 
-You can chat with Nod from Telegram or WhatsApp. It's the same conversation, memory and tasks as in the Nod app.
+You can chat with Nod from Telegram, WhatsApp or Spectrum Stable iMessage. It's the same conversation, memory and tasks as in the Nod app.
 
 With the desktop app's local assistant, channels reply only while Nod is on, on an awake computer with an internet connection and the channel connected. Closing the window keeps Nod on. While a channel is connected and the computer is plugged in, [Keep this computer awake when plugged in](/get-started/install-desktop/#keep-your-computer-awake) stops it from sleeping when it's left idle. Turning off Nod or sleeping the computer stops live replies. Messages sent while Nod is stopped may arrive after it restarts and reconnects, but Nod does not read old WhatsApp history. If no reply appears, send the message again.
 
@@ -15,7 +15,7 @@ With a [self-hosted server](/deploy/self-host/), channels stay connected while t
 
 If the desktop app runs Nod, quitting it stops Telegram and WhatsApp replies. The computer must stay awake. Reconnect cannot receive messages while Nod is stopped.
 
-Nod replies in the app you wrote from. Schedule results, nudges and other messages Nod starts on its own also go to the chat app you used last, Telegram or WhatsApp, if you've written from one. Pressing **Start** in Telegram, or sending the message that links another phone to WhatsApp, counts as writing from it. Everything also shows in the chat in the Nod app.
+Nod replies in the app you wrote from. Schedule results, nudges and other messages Nod starts on its own also go to the chat app you used last, Telegram, WhatsApp or iMessage, if you've written from one. Pressing **Start** in Telegram, or sending the message that links another phone to WhatsApp, counts as writing from it. Everything also shows in the chat in the Nod app.
 
 Until you connect a channel, Nod offers one when you save a new schedule: **Telegram** or **WhatsApp** opens its setup here, and **Not now** stops the offer for good. See [Get results on your phone](/use/schedules/#get-results-on-your-phone).
 
@@ -231,6 +231,28 @@ Telegram and the WhatsApp QR connection receive the PDF and export as documents.
 
 Both channels have task controls. `/tasks` lists open tasks, with one message per task. Reply to a task message with `/status` to see its goal, steps and state, or `/stop` to stop only that task. `/stop` without a reply stops all active work and closes open tasks. Progress, questions and results stay linked to the same task. See [Track tasks](/use/tasks/#telegram-and-whatsapp-without-a-task-page).
 
+## iMessage with Spectrum Stable
+
+On a self-hosted server, open **Channels → iMessage → Connect**. Use your existing Spectrum Stable shared line and project credentials. This integration does not use Photon 2.0 Beta, buy a number or change your plan.
+
+Enter the Spectrum project ID and secret, the webhook signing secret, and the shared line in international format with `+`. List each of your allowed phone numbers and iMessage email addresses, separated by commas. A phone number and an Apple email are separate identities; include each one you use. Groups, other senders and outgoing echoes are refused.
+
+The project secret and signing secret stay encrypted in Nod's existing credential store. They are never sent to the model. Saving checks that the project provides a shared-line token. It does not register a callback or confirm that messages can reach the server.
+
+Configure Spectrum's `messages` webhook to send to your public HTTPS origin followed by `/api/webhooks/imessage`. Use the same signing secret in Spectrum and Nod. Keep the rest of Nod private. Then send an iMessage from an allowed handle to the shared line. A shared line needs this first message from you before it can reply. See [server configuration](/deploy/configuration/#spectrum-stable-imessage) if you manage credentials outside the app.
+
+After Nod durably receives and verifies your message, it marks the conversation read and adds a 👍 Tapback. Spectrum's read operation marks the whole conversation read. These acknowledgements mean received, not completed. Nod does not send a persistent typing indicator. A slow file does not hold up acknowledgement of later messages.
+
+Text, native reply targets, photographs, screenshots and documents use Nod's existing conversation and file handling. Long replies use the same grapheme-safe splitting as Telegram. Requested files are sent as separate tracked parts. Unknown or foreign reply targets cannot confirm an action. Use written replies for approvals: iMessage Tapbacks never grant permission.
+
+Voice notes use prepared local transcription. Prepare the free local models in **Settings → Voice & audio**; a missing model asks you to set up audio or send text. This channel does not fall back to a paid speech service. Other channels retain their existing speech settings.
+
+Monitoring results and other proactive messages use the last active messaging channel, including iMessage. WhatsApp and the Nod web interface remain available. Keep the server running. Saved receipts and your Nod conversation recover after restart; messages never delivered to Nod cannot be reconstructed from its database.
+
+If provider validation fails temporarily, the receipt waits with increasing backoff, up to 15 minutes between attempts. An identity mismatch is discarded without starting the model. Read receipts or Tapbacks with an uncertain outcome are not repeated. If a text or file send becomes uncertain, Nod retains the accepted part IDs and does not resend the whole reply. Check the web interface for the complete result.
+
+Before relying on this channel for important notifications, test your real shared line's cold sends, read receipts, Tapbacks, reply context, file formats, voice codec and outage recovery. Synthetic tests do not establish Apple or Photon delivery guarantees.
+
 ## Related resources
 
 - [Host your own server](/deploy/self-host/)
@@ -239,13 +261,3 @@ Both channels have task controls. `/tasks` lists open tasks, with one message pe
 - [Memory](/use/memory/)
 - [Vault and saved logins](/trust/vault/)
 - [Your data and privacy](/trust/privacy/)
-
-## iMessage compatibility
-
-Alan's Photon iMessage channel is not available yet. Telegram, WhatsApp and the web interface remain available.
-
-Photon has two incompatible product generations. Its current Photon 2.0 documentation supports iMessage text, files, voice messages, replies and read receipts, but says Tapbacks are not yet supported. The legacy Spectrum 1.0 API supports Tapbacks. A generic adapter's reaction method does not establish iMessage support. See Photon's [product comparison](https://github.com/photon-hq/skills/blob/main/skills/photon/references/migrate-from-1.md).
-
-Confirm the product available to your account before choosing a line or entering credentials. Shared lines can restrict messages that start a conversation, so they must be checked before relying on proactive monitoring results. A channel must be validated with a real test line before it is used for important notifications.
-
-Keep credentials in Nod's private channel settings when setup becomes available. Do not paste them into chat. Connecting Photon will not grant permission to buy a line, change a plan or use a paid model or speech service.

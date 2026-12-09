@@ -28,6 +28,7 @@ export interface SpeechProvider {
   ): Promise<GeneratedAudio>;
   transcribe?(
     audio: {
+      localOnly?: boolean;
       bytes: Uint8Array;
       mimeType: string;
       name: string;

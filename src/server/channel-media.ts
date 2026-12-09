@@ -29,6 +29,7 @@ export function createChannelMedia(options: {
       attachments: MessagingAttachment[],
       signal: AbortSignal,
       beforeTranscribe?: () => Promise<void>,
+      localOnly = false,
     ) {
       if (!attachments.length) throw new ChannelMediaFailure('unavailable');
       if (attachments.length > 10) throw new ChannelMediaFailure('too_large');
@@ -67,9 +68,13 @@ export function createChannelMedia(options: {
           try {
             await beforeTranscribe?.();
             transcripts.push(
-              await options.speech.transcribe({ ...attachment, bytes }, signal, (usage) => {
-                usageIds.add(usage.id);
-              }),
+              await options.speech.transcribe(
+                { ...attachment, bytes, localOnly },
+                signal,
+                (usage) => {
+                  usageIds.add(usage.id);
+                },
+              ),
             );
           } catch (error) {
             signal.throwIfAborted();

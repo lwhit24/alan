@@ -1,3 +1,4 @@
+import { photonFixture } from './fixtures/photon.ts';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -6430,3 +6431,369 @@ test(
     assert.deepEqual(seenSignals, [true, true]);
   },
 );
+
+test('Spectrum Stable verifies original bytes and rejects other products, unknown owners, groups and echoes before any RPC', async () => {
+  const f = await photonFixture();
+  try {
+    for (const request of [
+      f.request(f.body(), '1'),
+      f.request(f.body(), undefined, 'wrong-synthetic-secret'),
+      { ...f.request(), body: Buffer.from('tampered') },
+      {
+        ...f.request(),
+        headers: { 'x-spectrum-timestamp': ['1'], 'x-spectrum-signature': 'v0=bad' },
+      },
+      {
+        ...f.request(),
+        headers: {
+          'webhook-id': 'synthetic-id',
+          'webhook-signature': 'v1,bad',
+          'webhook-timestamp': String(f.now() / 1000),
+        },
+      },
+    ])
+      assert.equal((await f.transport.receive(request)).status, 401);
+    for (const change of [
+      { space: { ...f.body().space, type: 'group' } },
+      { space: { ...f.body().space, id: 'iMessage;+;group-id' } },
+      { space: { ...f.body().space, phone: '+447700900099' } },
+      { message: { ...f.body().message, sender: { id: '+447700900099' } } },
+      { message: { ...f.body().message, direction: 'outbound' } },
+      { message: { ...f.body().message, sender: { id: f.config.phone } } },
+      { type: 'message.received', event: 'different-product' },
+    ])
+      assert.deepEqual(
+        (await f.transport.receive(f.request({ ...f.body(), ...change }))).messages,
+        [],
+      );
+    const text = '你好 👩🏽‍💻 https://example.invalid/route?q=1&b=2';
+    const message = await f.incoming({
+      type: 'reply',
+      target: { id: 'parent-guid' },
+      content: { type: 'text', text },
+    });
+    assert.equal(message.text, text);
+    assert.equal(message.replyToMessageId, 'parent-guid');
+    assert.equal(message.accountId, f.transport.channels[0].accountId);
+    assert.equal(f.transport.restore!('imessage', message.receipt!)?.messageId, message.messageId);
+    assert.equal(f.tokenRequests(), 0);
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(
+      (
+        await f.transport.receive(
+          f.request(f.body({ type: 'reaction', emoji: '👍', target: { id: 'pending-approval' } })),
+        )
+      ).messages,
+      [],
+    );
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum reads owner-bound media lazily and refuses foreign, truncated, oversized and aborted downloads', async () => {
+  const f = await photonFixture();
+  try {
+    const message = await f.incoming({
+      type: 'attachment',
+      id: 'synthetic-file',
+      name: 'image.png',
+      mimeType: 'image/png',
+      size: 4,
+    });
+    assert.equal(f.calls.length, 0);
+    assert.deepEqual(Buffer.from(await message.attachments![0].read()), Buffer.from([1, 2, 3, 4]));
+    assert.equal(f.calls.filter((call) => call.kind === 'download').length, 1);
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(message.attachments![0].read(cancelled.signal));
+    const before = f.calls.filter((call) => call.kind === 'download').length;
+    f.setForeign(true);
+    const other = await f.incoming({
+      type: 'attachment',
+      id: 'synthetic-file',
+      name: 'image.png',
+      mimeType: 'image/png',
+    });
+    await assert.rejects(other.attachments![0].read(), /ownership could not be verified/);
+    assert.equal(f.calls.filter((call) => call.kind === 'download').length, before);
+    f.setForeign(false);
+    f.setBytes(new Uint8Array([1, 2]), 4);
+    const truncated = await f.incoming({ type: 'attachment', mimeType: 'image/png' });
+    await assert.rejects(truncated.attachments![0].read(), /truncated/);
+    f.setBytes(new Uint8Array(50 * 1024 * 1024 + 1), 1);
+    const oversized = await f.incoming({ type: 'attachment', mimeType: 'image/png' });
+    await assert.rejects(oversized.attachments![0].read(), MessagingAttachmentError);
+    f.setBytes(new Uint8Array([1]), 60 * 1024 * 1024);
+    const declared = await f.incoming({ type: 'attachment', mimeType: 'image/png' });
+    await assert.rejects(declared.attachments![0].read(), MessagingAttachmentError);
+    const voice = await f.incoming({ type: 'voice', mimeType: 'audio/mp4' });
+    assert.equal(voice.attachments![0].voice, true);
+    assert.deepEqual(
+      (await f.transport.receive(f.request(f.body({ type: 'voice', mimeType: 'image/png' }))))
+        .messages,
+      [],
+    );
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum acknowledgements use read and persistent Tapbacks, with cold reaction removal and no typing', async () => {
+  const f = await photonFixture();
+  try {
+    const message = await f.incoming();
+    await f.transport.acknowledge!(message, 'read');
+    await f.transport.acknowledge!(message, 'received');
+    assert.deepEqual(
+      f.calls.filter((call) => call.kind === 'read').map((call) => call.args),
+      [[f.body().space.id]],
+    );
+    assert.deepEqual(f.calls.find((call) => call.kind === 'reaction')!.args.slice(0, 4), [
+      f.body().space.id,
+      message.messageId,
+      { kind: 'like' },
+      true,
+    ]);
+    assert.equal(f.calls.filter((call) => call.kind === 'get').length, 1);
+    const input = {
+      channelId: 'imessage',
+      accountId: message.accountId,
+      threadId: message.threadId,
+      messageId: message.messageId,
+      reaction: null,
+    };
+    await f.transport.react!(input);
+    assert.deepEqual(
+      f.calls
+        .filter((call) => call.kind === 'reaction')
+        .at(-1)!
+        .args.slice(2, 4),
+      [{ kind: 'like' }, false],
+    );
+    assert.equal(await f.transport.react!({ ...input, reaction: '👀' }), 'unsupported');
+    assert.equal(f.transport.presence, undefined);
+    assert.equal(f.tokenRequests(), 1);
+    assert.equal(f.options()!.retry, false);
+    assert.equal(f.options()!.tls, true);
+    assert.equal(f.options()!.address, 'imessage.spectrum.photon.codes:443');
+    await f.transport.close();
+    await assert.rejects(f.transport.acknowledge!(message, 'read'), /configuration changed/);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum splits with existing formatting, tracks every accepted part, preserves replies and never retries uncertain sends', async () => {
+  const f = await photonFixture();
+  try {
+    const message = await f.incoming();
+    const parts: string[] = [];
+    const request = {
+      channelId: 'imessage',
+      accountId: message.accountId,
+      threadId: message.threadId,
+      text: 'A substantial reply 👩🏽‍💻. '.repeat(250),
+      replyToMessageId: message.messageId,
+      idempotencyKey: 'logical-output-1',
+      onPart: async (id: string) => {
+        parts.push(id);
+      },
+      attachments: [
+        {
+          name: 'requested.pdf',
+          mimeType: 'application/pdf',
+          size: 4,
+          read: async () => new Uint8Array([1, 2, 3, 4]),
+        },
+      ],
+    };
+    const sent = await f.transport.post(request);
+    assert.deepEqual(sent.ids, parts);
+    assert.equal(parts.at(-1), 'sent-file');
+    assert.ok(parts.length > 2);
+    const texts = f.calls.filter((call) => call.kind === 'text');
+    assert.equal(
+      texts
+        .map((call) => String(call.args[1]))
+        .join('')
+        .replace(/\s/g, ''),
+      request.text.replace(/\s/g, ''),
+    );
+    assert.ok(texts.every((call) => !/\p{Surrogate}/u.test(String(call.args[1]))));
+    assert.equal(
+      texts.reduce((sum, call) => sum + [...String(call.args[1]).matchAll(/👩🏽‍💻/gu)].length, 0),
+      250,
+    );
+    const keys = texts.map((call) => (call.args[2] as { clientMessageId: string }).clientMessageId);
+    assert.equal(new Set(keys).size, keys.length);
+    assert.equal((texts[0].args[2] as { replyTo: string }).replyTo, message.messageId);
+    const before = f.calls.length;
+    f.setForeign(true);
+    await assert.rejects(
+      f.transport.post({ ...request, idempotencyKey: 'foreign-target' }),
+      /ownership could not be verified/,
+    );
+    assert.equal(
+      f.calls.slice(before).some((call) => ['text', 'file', 'upload'].includes(call.kind)),
+      false,
+    );
+    f.setForeign(false);
+    let checks = 0;
+    await assert.rejects(
+      f.transport.post({
+        ...request,
+        attachments: [],
+        beforePart: async () => {
+          if (++checks > 1) throw new Error('Synthetic Stop fence');
+        },
+      }),
+      /Stop fence/,
+    );
+    assert.equal(checks, 2);
+    f.failSend();
+    const attempts = f.calls.filter((call) => call.kind === 'text').length;
+    await assert.rejects(
+      f.transport.post({ ...request, attachments: [], text: 'one attempt' }),
+      /UNAVAILABLE/,
+    );
+    assert.equal(f.calls.filter((call) => call.kind === 'text').length, attempts + 1);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum token refresh coalesces, rejects other line modes and never exposes credentials in errors', async () => {
+  const { createPhotonClient } = await import('../src/providers/photon/client.ts');
+  const f = await photonFixture();
+  const connection = createPhotonClient(f.config, f.dependencies);
+  try {
+    await Promise.all([connection.get(), connection.get(), connection.get()]);
+    assert.equal(f.tokenRequests(), 1);
+    f.setNow(f.now() + 2900_000);
+    await connection.get();
+    assert.equal(f.tokenRequests(), 2);
+    const other = createPhotonClient(f.config, {
+      fetch: async () =>
+        Response.json({
+          succeed: true,
+          data: { type: 'dedicated', auth: {}, numbers: {}, expiresIn: 1000 },
+        }),
+    });
+    await assert.rejects(other.verify(), /valid shared-line token/);
+    await other.close();
+    const refused = createPhotonClient(f.config, {
+      fetch: async () => new Response(f.config.projectSecret, { status: 401 }),
+    });
+    await assert.rejects(
+      refused.verify(),
+      (error) =>
+        error instanceof Error &&
+        error.message === 'Spectrum token exchange failed with HTTP 401.' &&
+        !error.message.includes(f.config.projectSecret),
+    );
+    await refused.close();
+  } finally {
+    await connection.close();
+    await f.transport.close();
+  }
+});
+
+test('local-only transcription cannot fall back to a paid speech connection', async () => {
+  const { createSpeechRouter } = await import('../src/server/speech-router.ts');
+  const { SpeechSetupError } = await import('../src/server/speech.ts');
+  const calls: string[] = [];
+  const base: import('../src/ports/speech.ts').SpeechProvider = {
+    id: 'synthetic',
+    configured: true,
+    synthesize: async () => {
+      throw new Error('No synthesis requested');
+    },
+    transcribe: async () => {
+      calls.push('metered');
+      return 'synthetic cloud transcript';
+    },
+  };
+  let localReady = false;
+  const local = {
+    ...base,
+    id: 'local',
+    get transcriptionConfigured() {
+      return localReady;
+    },
+    transcribe: async () => {
+      calls.push('local');
+      return 'synthetic local transcript';
+    },
+    prepare: async () => {},
+    prepareTranscription: async () => {},
+    status: () => ({ state: 'ready' as const }),
+    transcriptionStatus: () => ({
+      state: localReady ? ('ready' as const) : ('not_downloaded' as const),
+    }),
+    close: async () => {},
+  };
+  const router = createSpeechRouter({
+    openAISpeech: base,
+    openRouterSpeech: base,
+    openRouterTranscription: { configured: true, transcribe: base.transcribe! },
+    elevenLabsSpeech: base,
+    localSpeech: local,
+    selectedVoice: async () => 'openai:synthetic',
+  });
+  const speech = createSpeech(router);
+  const audio = {
+    bytes: new Uint8Array([1]),
+    mimeType: 'audio/mp4',
+    name: 'synthetic.m4a',
+    localOnly: true,
+  };
+  await assert.rejects(speech.transcribe(audio), SpeechSetupError);
+  assert.deepEqual(calls, []);
+  localReady = true;
+  assert.equal(await speech.transcribe(audio), 'synthetic local transcript');
+  assert.deepEqual(calls, ['local']);
+  assert.equal(
+    await speech.transcribe({ ...audio, localOnly: false }),
+    'synthetic cloud transcript',
+  );
+  assert.deepEqual(calls, ['local', 'metered']);
+});
+
+test('Spectrum canonicalises owner email aliases and keeps provider IDs even when acceptance reports an error', async () => {
+  const f = await photonFixture();
+  try {
+    const event = f.body();
+    event.space.id = 'iMessage;-;Owner@Example.Invalid';
+    event.message.sender.id = 'OWNER@example.invalid';
+    const message = (await f.transport.receive(f.request(event))).messages![0];
+    assert.equal(message.senderId, 'owner@example.invalid');
+    f.client.messages.get = async (id) => ({
+      ...f.native(id),
+      chatGuids: ['iMessage;-;Owner@Example.Invalid'],
+      sender: { address: 'Owner@Example.Invalid', service: 'iMessage' },
+    });
+    await f.transport.validateInbound!(message);
+    const ids: string[] = [];
+    f.client.messages.sendText = async () => ({
+      ...f.native('provider-failed-id'),
+      sendErrorCode: 42,
+    });
+    await assert.rejects(
+      f.transport.post({
+        channelId: message.channelId,
+        accountId: message.accountId,
+        threadId: message.threadId,
+        text: 'synthetic text',
+        idempotencyKey: 'logical-failed',
+        onPart: async (id) => {
+          ids.push(id);
+        },
+      }),
+      /send error 42/,
+    );
+    assert.deepEqual(ids, ['provider-failed-id']);
+  } finally {
+    await f.transport.close();
+  }
+});

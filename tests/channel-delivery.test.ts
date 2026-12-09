@@ -2,7 +2,9 @@ import type { Presentation } from '../src/shared/presentation.ts';
 import { choiceAnswerText, type AnswerChoices } from '../src/shared/answer-choices.ts';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { fork } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -5021,16 +5023,17 @@ test(
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 0);
     await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
     assert.equal(downloads, 1);
-    const closing = app.close();
+    const closing = channels.close();
     release();
     await closing;
+    await app.close();
     assert.equal(
       (
         await pool.query(
           "SELECT state FROM channel_inbox WHERE source_id='channel:imessage:bot:receipt-0'",
         )
       ).rows[0].state,
-      'received',
+      'ready',
     );
     await pool.query(
       "UPDATE channel_inbox SET acknowledgements='{" +
@@ -5114,6 +5117,503 @@ test(
       assert.equal(sends, 1);
     } finally {
       await channels.close();
+    }
+  },
+);
+
+test(
+  'Spectrum persists verified owner messages, rejects native identity mismatches and delivers replies and proactive findings once',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { photonFixture } = await import('./fixtures/photon.ts');
+    const { registerLocalAccess } = await import('../src/server/access.ts');
+    const { default: rateLimit } = await import('@fastify/rate-limit');
+    const f = await photonFixture();
+    const { pool, create, transport, threadId, reply } = await outboxFixture(
+      t,
+      undefined,
+      'imessage',
+    );
+    Object.assign(transport, f.transport);
+    let quote: string | undefined;
+    const channels = await create({
+      activeThread: async () => ({ id: threadId }),
+      answer: async (_text, _channel, target) => {
+        quote = target;
+        return undefined;
+      },
+    });
+    const app = Fastify();
+    await app.register(rateLimit, { global: false });
+    registerLocalAccess(app, 3000, {
+      key: 'synthetic-owner-access-key',
+      origin: 'https://alan.example.invalid',
+    });
+    channels.registerRoutes(app);
+    const inject = async (body = f.body()) => {
+      const request = f.request(body);
+      return app.inject({
+        method: 'POST',
+        url: '/api/webhooks/imessage',
+        headers: {
+          ...request.headers,
+          host: 'alan.example.invalid',
+          'content-type': 'application/json',
+        },
+        payload: request.body,
+      });
+    };
+    try {
+      assert.equal(
+        (
+          await app.inject({
+            method: 'GET',
+            url: '/api/webhooks/imessage',
+            headers: { host: 'alan.example.invalid' },
+          })
+        ).statusCode,
+        401,
+      );
+      assert.equal(
+        (
+          await app.inject({
+            method: 'GET',
+            url: '/api/channels',
+            headers: { host: 'alan.example.invalid' },
+          })
+        ).statusCode,
+        401,
+      );
+      assert.equal((await inject()).statusCode, 200);
+      await until(
+        async () => (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n === 1,
+      );
+      const receipt = (await pool.query('SELECT * FROM channel_inbox')).rows[0];
+      assert.deepEqual(receipt.acknowledgements, { read: 'sent', received: 'sent' });
+      assert.equal(receipt.receipt, null);
+      assert.equal(receipt.state, 'submitted');
+      await inject();
+      await channels.drain();
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
+      const output = randomUUID();
+      await reply(receipt.turn_id, 'Synthetic monitoring finding', output, 0);
+      await channels.drain();
+      assert.equal(f.calls.filter((call) => call.kind === 'text').length, 1);
+      assert.deepEqual(
+        (
+          await pool.query(
+            'SELECT state,provider_message_ids FROM channel_outbox WHERE message_id=$1',
+            [output],
+          )
+        ).rows[0],
+        { state: 'sent', provider_message_ids: ['sent-1'] },
+      );
+      const second = f.body({
+        type: 'reply',
+        target: { id: 'sent-1' },
+        content: { type: 'text', text: 'yes' },
+      });
+      second.message.id = 'incoming-2';
+      await inject(second);
+      await until(
+        async () => (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n === 2,
+      );
+      assert.equal(quote, output);
+      f.setForeign(true);
+      const foreign = f.body();
+      foreign.message.id = 'incoming-foreign';
+      await inject(foreign);
+      await until(
+        async () =>
+          (
+            await pool.query(
+              "SELECT state FROM channel_inbox WHERE source_id LIKE '%:incoming-foreign'",
+            )
+          ).rows[0]?.state === 'discarded',
+      );
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 2);
+      assert.equal(f.calls.filter((call) => call.kind === 'read').length, 2);
+      const bad = {
+        ...f.request(),
+        headers: { host: 'alan.example.invalid', 'content-type': 'application/json' },
+      };
+      let limited = false;
+      for (let i = 0; i < 121; i++)
+        if (
+          (
+            await app.inject({
+              method: 'POST',
+              url: '/api/webhooks/imessage',
+              headers: bad.headers,
+              payload: bad.body,
+            })
+          ).statusCode === 429
+        ) {
+          limited = true;
+          break;
+        }
+      assert.equal(limited, true);
+      assert.equal(f.calls.filter((call) => call.kind === 'text').length, 1);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+test(
+  'receipt validation failures back off without acknowledgements or model turns, and reset discards waiting receipts',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+    let thread = threadId;
+    let attempts = 0;
+    let recovered = false;
+    let acknowledgements = 0;
+    const message: InboundMessage = {
+      channelId: 'imessage',
+      accountId: 'bot',
+      senderId: '111',
+      threadId: 'owner',
+      messageId: 'retry',
+      text: 'synthetic owner message',
+      sentAt: new Date(),
+      receipt: { id: 'retry' },
+    };
+    transport.receive = async () => ({ status: 200, body: {}, messages: [message] });
+    transport.restore = () => message;
+    transport.validateInbound = async () => {
+      attempts++;
+      if (!recovered) throw new Error('Synthetic provider outage');
+    };
+    transport.acknowledge = async () => {
+      acknowledgements++;
+    };
+    const channels = await create({ activeThread: async () => ({ id: thread }) });
+    const app = Fastify();
+    channels.registerRoutes(app);
+    try {
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      await until(
+        async () =>
+          (await pool.query('SELECT receipt_retry_at FROM channel_inbox')).rows[0]
+            ?.receipt_retry_at,
+      );
+      for (let i = 0; i < 3; i++) await channels.drain();
+      assert.equal(attempts, 1);
+      assert.equal(acknowledgements, 0);
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 0);
+      recovered = true;
+      thread = randomUUID();
+      await pool.query("UPDATE channel_inbox SET receipt_retry_at=now()-interval '1 second'");
+      await channels.drain();
+      await until(
+        async () =>
+          (await pool.query('SELECT state FROM channel_inbox')).rows[0].state === 'discarded',
+      );
+      assert.equal(attempts, 1);
+      assert.equal(acknowledgements, 0);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+test(
+  'Spectrum settings retain owner isolation and encrypted secrets without registering or purchasing resources',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { photonFixture } = await import('./fixtures/photon.ts');
+    const { createPhotonSetupVerifier } = await import('../src/providers/photon/settings.ts');
+    const f = await photonFixture();
+    const { pool } = await outboxFixture(t);
+    let applied: Record<string, string> = {};
+    const verifier = createPhotonSetupVerifier(
+      {
+        verify: async () => {
+          throw new Error('Unexpected other channel verification');
+        },
+      },
+      f.dependencies,
+    );
+    const keyStore = { id: 'synthetic', configured: true, getKey: async () => Buffer.alloc(32, 7) };
+    const settings = await createChannelSettings(pool, {
+      ownerId: 'local-development',
+      keyStore,
+      verifier,
+      apply: async (values) => {
+        applied = values;
+      },
+    });
+    const app = Fastify();
+    settings.registerRoutes(app);
+    try {
+      const result = await app.inject({
+        method: 'PUT',
+        url: '/api/channel-settings/imessage',
+        payload: { ...f.config, webhookUrl: 'https://alan.example.com/api/webhooks/imessage' },
+      });
+      assert.equal(result.statusCode, 200, result.body);
+      assert.deepEqual(result.json().channel.allowedHandles, f.config.ownerHandles);
+      const text = JSON.stringify(await settings.status());
+      assert.equal(text.includes(f.config.projectSecret), false);
+      assert.equal(text.includes(f.config.webhookSecret), false);
+      assert.equal(applied.IMESSAGE_PROJECT_SECRET, f.config.projectSecret);
+      const row = (
+        await pool.query(
+          "SELECT ciphertext,summary FROM channel_settings WHERE owner_id='local-development' AND provider='imessage'",
+        )
+      ).rows[0];
+      assert.ok(row.ciphertext);
+      assert.equal(JSON.stringify(row).includes(f.config.projectSecret), false);
+      const other = await createChannelSettings(pool, {
+        ownerId: 'another-owner',
+        keyStore,
+        verifier,
+        apply: async () => {},
+      });
+      assert.equal((await other.environment()).IMESSAGE_PROJECT_SECRET, undefined);
+      assert.equal(
+        await settings.pair({
+          channelId: 'imessage',
+          accountId: 'untrusted',
+          senderId: f.config.ownerHandles[0],
+          senderName: 'synthetic',
+          messageId: 'injected-pair',
+          threadId: 'untrusted',
+          code: 'never-authority',
+          sentAt: new Date(),
+        }),
+        false,
+      );
+      assert.equal(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: '/api/channel-settings/imessage',
+            payload: { ...f.config, ownerHandles: [f.config.phone] },
+          })
+        ).statusCode,
+        400,
+      );
+      assert.equal(
+        (
+          await app.inject({
+            method: 'PUT',
+            url: '/api/channel-settings/imessage',
+            payload: { ...f.config, webhookUrl: 'http://127.0.0.1/api/webhooks/imessage' },
+          })
+        ).statusCode,
+        400,
+      );
+      await settings.disable('imessage');
+      assert.equal((await settings.environment()).IMESSAGE_ENABLED, 'false');
+      assert.equal(f.calls.length, 0);
+    } finally {
+      await app.close();
+      await f.transport.close();
+    }
+  },
+);
+
+test(
+  'deferred media preserves message order and Stop fences intake before a model turn',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    for (const stopped of [false, true])
+      await t.test(stopped ? 'Stop' : 'ordered messages', async (t) => {
+        const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+        const controller = new AbortController();
+        let id = 'first';
+        let release: () => void = () => {};
+        let downloading = false;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const make = (value: string): InboundMessage => ({
+          channelId: 'imessage',
+          accountId: 'bot',
+          senderId: '111',
+          threadId: 'owner',
+          messageId: value,
+          text: value === 'first' ? '' : 'second request',
+          sentAt: new Date(),
+          receipt: { id: value },
+          ...(value === 'first'
+            ? {
+                attachments: [
+                  {
+                    name: 'synthetic.png',
+                    mimeType: 'image/png',
+                    size: 1,
+                    read: async () => new Uint8Array([1]),
+                  },
+                ],
+              }
+            : {}),
+        });
+        transport.receive = async () => ({ status: 200, body: {}, messages: [make(id)] });
+        transport.restore = (_provider, receipt) => make(String(receipt.id));
+        const accepted: string[] = [];
+        const channels = await create({
+          activeThread: async () => ({ id: threadId }),
+          stopSignal: () => controller.signal,
+          media: {
+            prepare: async () => {
+              downloading = true;
+              await gate;
+              return {
+                text: 'first image',
+                usageIds: [],
+                save: async () => [],
+                dispose: async () => {},
+              };
+            },
+          },
+          submit: async (text, _source, client, channel) => {
+            accepted.push(text);
+            const turn = randomUUID();
+            await client.query(
+              "INSERT INTO turns(id,owner_id,thread_id,channel) VALUES($1,'local-development',$2,$3)",
+              [turn, threadId, channel],
+            );
+            return turn;
+          },
+        });
+        const app = Fastify();
+        channels.registerRoutes(app);
+        try {
+          await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+          await until(() => downloading);
+          if (stopped) controller.abort();
+          else {
+            id = 'second';
+            await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+            await until(
+              async () =>
+                (
+                  await pool.query(
+                    "SELECT count(*)::int AS n FROM channel_inbox WHERE state='pending'",
+                  )
+                ).rows[0].n === 1,
+            );
+            await channels.drain();
+          }
+          assert.deepEqual(accepted, []);
+          release();
+          await until(
+            async () =>
+              (
+                await pool.query(
+                  "SELECT state FROM channel_inbox WHERE source_id='channel:imessage:bot:first'",
+                )
+              ).rows[0].state === (stopped ? 'discarded' : 'submitted'),
+          );
+          if (!stopped) {
+            await channels.drain();
+            await until(() => accepted.length === 2);
+            assert.deepEqual(accepted, ['first image', 'second request']);
+          } else assert.deepEqual(accepted, []);
+        } finally {
+          release();
+          await app.close();
+        }
+      });
+  },
+);
+
+test(
+  'a killed Spectrum intake process recovers its saved receipt without repeating an uncertain read acknowledgement',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { photonFixture } = await import('./fixtures/photon.ts');
+    const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+    const directory = await mkdtemp(join(tmpdir(), 'nod-photon-intake-'));
+    const script = join(directory, 'worker.mts');
+    await writeFile(
+      script,
+      `
+import {createRequire} from 'node:module';
+import {createChannels} from ${JSON.stringify(new URL('../src/server/channels.ts', import.meta.url).href)};
+import {photonFixture} from ${JSON.stringify(new URL('./fixtures/photon.ts', import.meta.url).href)};
+const require=createRequire(${JSON.stringify(new URL('../package.json', import.meta.url).href)});
+const pg=require('pg');const Fastify=require('fastify');
+const pool=new pg.Pool({connectionString:process.env.TEST_DATABASE_URL,options:${JSON.stringify(pool.options.options)}});
+const fixture=await photonFixture();
+fixture.client.chats.markRead=async()=>{process.send?.('read-started');await new Promise(()=>{});};
+const channels=await createChannels(pool,{ownerId:'local-development',transport:fixture.transport,subscribe:()=>()=>{},intervalMs:600000,activeThread:async()=>({id:${JSON.stringify(threadId)}}),submit:async()=>{throw new Error('The killed worker must not start a model');}});
+const app=Fastify();channels.registerRoutes(app);
+const request=fixture.request();
+await app.inject({method:'POST',url:'/api/webhooks/imessage',headers:{...request.headers,'content-type':'application/json'},payload:request.body});
+setInterval(()=>{},1000);
+`,
+    );
+    const child = fork(script, {
+      cwd: process.cwd(),
+      execArgv: ['--import', 'tsx'],
+      env: { PATH: process.env.PATH, TEST_DATABASE_URL: process.env.TEST_DATABASE_URL },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('The synthetic child did not reach read acknowledgement')),
+          15_000,
+        );
+        child.on('message', (message) => {
+          if (message === 'read-started') {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.once('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Synthetic intake exited before the crash point: ${code}`));
+        });
+      });
+      const receipt = (
+        await pool.query('SELECT source_id,state,acknowledgements FROM channel_inbox')
+      ).rows[0];
+      assert.equal(receipt.state, 'received');
+      assert.equal(receipt.acknowledgements.read, 'sending');
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGKILL');
+      await exited;
+      const f = await photonFixture();
+      Object.assign(transport, f.transport);
+      const channels = await create({ activeThread: async () => ({ id: threadId }) });
+      try {
+        await channels.drain();
+        await until(
+          async () =>
+            (
+              await pool.query('SELECT state FROM channel_inbox WHERE source_id=$1', [
+                receipt.source_id,
+              ])
+            ).rows[0].state === 'submitted',
+        );
+        assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
+        assert.equal(
+          f.calls.some((call) => call.kind === 'read'),
+          false,
+        );
+        assert.equal(f.calls.filter((call) => call.kind === 'reaction').length, 1);
+        assert.equal(
+          (await pool.query("SELECT acknowledgements->>'read' AS state FROM channel_inbox")).rows[0]
+            .state,
+          'uncertain',
+        );
+        await channels.drain();
+        assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
+      } finally {
+        await channels.close();
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await rm(directory, { recursive: true, force: true });
     }
   },
 );

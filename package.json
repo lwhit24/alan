@@ -52,6 +52,8 @@
     "@huggingface/transformers": "4.3.2",
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@pedrobef/vozz": "0.3.0",
+    "@photon-ai/advanced-imessage": "1.0.0",
+    "@photon-ai/chat-adapter-imessage": "3.2.1",
     "@sinclair/typebox": "^0.34.41",
     "@spelling-creator/spellophone": "0.2.1",
     "@whiskeysockets/baileys": "7.0.0",
