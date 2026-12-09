@@ -1,6 +1,10 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { iMessageAdapter, iMessageFormatConverter } from '@photon-ai/chat-adapter-imessage';
-import type { Message, SettableMessageReaction } from '@photon-ai/advanced-imessage';
+import {
+  NotFoundError,
+  type Message,
+  type SettableMessageReaction,
+} from '@photon-ai/advanced-imessage';
 import { splitChannelText } from '../../shared/text.ts';
 import { z } from 'zod';
 import {
@@ -118,9 +122,13 @@ export function createPhotonTransport(
   function assertOwned(message: Message, guid: string, peer: string, id: string, inbound = false) {
     if (
       message.guid !== id ||
+      message.isAutoReply ||
+      message.isSystemMessage ||
+      message.isServiceMessage ||
+      Boolean(message.dateRetracted) ||
       !message.chatGuids.some(
         (value) =>
-          value.startsWith('iMessage;-;') &&
+          (value === guid || value.startsWith('iMessage;-;')) &&
           photonHandle.safeParse(value.slice('iMessage;-;'.length)).data === peer,
       ) ||
       (inbound &&
@@ -138,13 +146,21 @@ export function createPhotonTransport(
     let pending = verified.get(message);
     if (!pending) {
       pending = photonCall('message lookup', async () =>
-        assertOwned(
-          await (await connection.get()).messages.get(message.messageId),
-          target.guid,
-          target.peer,
-          message.messageId,
-          true,
-        ),
+        (async () => {
+          try {
+            return assertOwned(
+              await (await connection.get()).messages.get(message.messageId),
+              target.guid,
+              target.peer,
+              message.messageId,
+              true,
+            );
+          } catch (cause) {
+            if (cause instanceof NotFoundError)
+              throw new MessagingIdentityError('Spectrum message is no longer available.');
+            throw cause;
+          }
+        })(),
       );
       verified.set(message, pending);
     }
@@ -275,7 +291,9 @@ export function createPhotonTransport(
           )
             throw new Error('Spectrum attachment ownership or metadata changed.');
           if (actual.totalBytes > limit) throw new MessagingAttachmentError(limit);
-          const stream = (await connection.get()).attachments.downloadStream(actual.guid);
+          const downloadClient = await connection.get();
+          deadline.throwIfAborted();
+          const stream = downloadClient.attachments.downloadStream(actual.guid);
           const abort = () => {
             void stream.close();
           };
@@ -433,9 +451,28 @@ export function createPhotonTransport(
           throw new Error('The outgoing iMessage file is incomplete.');
         await input.beforePart?.();
         active(input);
-        const uploaded = await photonCall('attachment upload', () =>
-          client.attachments.upload({ data: bytes, fileName: attachment.name }),
-        );
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            void connection.interrupt(client).catch(() => {});
+            reject(
+              new Error(
+                'Spectrum attachment upload timed out after 60 seconds; acceptance is uncertain.',
+              ),
+            );
+          }, 60_000);
+        });
+        let uploaded: Awaited<ReturnType<typeof client.attachments.upload>>;
+        try {
+          uploaded = await Promise.race([
+            photonCall('attachment upload', () =>
+              client.attachments.upload({ data: bytes, fileName: attachment.name }),
+            ),
+            timeout,
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
         await send('attachment', (clientMessageId, replyTo) =>
           client.messages.sendAttachment(target.guid, uploaded.attachment.guid, {
             clientMessageId,

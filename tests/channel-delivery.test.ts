@@ -5617,3 +5617,93 @@ setInterval(()=>{},1000);
     }
   },
 );
+
+test(
+  'an authenticated Stop command is not blocked by earlier media preparation',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+    const controller = new AbortController();
+    let id = 'media';
+    let stops = 0;
+    let preparing = false;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const make = (value: string): InboundMessage => ({
+      channelId: 'imessage',
+      accountId: 'bot',
+      senderId: '111',
+      threadId: 'owner',
+      messageId: value,
+      text: value === 'media' ? '' : '/stop',
+      sentAt: new Date(),
+      receipt: { id: value },
+      ...(value === 'media'
+        ? {
+            attachments: [
+              {
+                name: 'synthetic.png',
+                mimeType: 'image/png',
+                size: 1,
+                read: async () => new Uint8Array([1]),
+              },
+            ],
+          }
+        : {}),
+    });
+    transport.restore = (_channel, receipt) => make(String(receipt.id));
+    transport.receive = async () => ({ status: 200, body: {}, messages: [make(id)] });
+    const channels = await create({
+      activeThread: async () => ({ id: threadId }),
+      stopSignal: () => controller.signal,
+      taskCommand: async (_client, command) => {
+        assert.equal(command, 'stop');
+        stops++;
+        return {
+          threadId,
+          replies: [],
+          afterCommit: async () => {
+            controller.abort();
+          },
+        };
+      },
+      media: {
+        prepare: async () => {
+          preparing = true;
+          await gate;
+          return {
+            text: 'synthetic media',
+            usageIds: [],
+            save: async () => [],
+            dispose: async () => {},
+          };
+        },
+      },
+    });
+    const app = Fastify();
+    channels.registerRoutes(app);
+    try {
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      await until(() => preparing);
+      id = 'stop';
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      await until(() => stops === 1);
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 0);
+      release();
+      await until(
+        async () =>
+          (
+            await pool.query(
+              "SELECT state FROM channel_inbox WHERE source_id='channel:imessage:bot:media'",
+            )
+          ).rows[0].state === 'discarded',
+      );
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 0);
+    } finally {
+      release();
+      await app.close();
+    }
+  },
+);

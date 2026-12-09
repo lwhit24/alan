@@ -1,10 +1,11 @@
 import {
+  ErrorCode,
   createClient,
   type AdvancedIMessage,
   type ClientOptions,
 } from '@photon-ai/advanced-imessage';
 import { z } from 'zod';
-import { MessagingIdentityError } from '../../ports/messaging.ts';
+import { MessagingConnectionError, MessagingIdentityError } from '../../ports/messaging.ts';
 import type { PhotonConfiguration } from './config.ts';
 
 export type PhotonNativeClient = {
@@ -36,14 +37,24 @@ export async function photonCall<T>(operation: string, call: () => Promise<T>): 
   try {
     return await call();
   } catch (cause) {
-    if (cause instanceof MessagingIdentityError) throw cause;
+    if (cause instanceof MessagingIdentityError || cause instanceof MessagingConnectionError)
+      throw cause;
     const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
     const detail =
-      (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)) ||
+      (typeof code === 'string' &&
+        [
+          ...Object.values(ErrorCode),
+          'UNAVAILABLE',
+          'UNAUTHENTICATED',
+          'PERMISSION_DENIED',
+          'RESOURCE_EXHAUSTED',
+          'DEADLINE_EXCEEDED',
+          'NOT_FOUND',
+        ].includes(code)) ||
       (typeof code === 'number' && Number.isSafeInteger(code))
         ? ` (${code})`
         : '';
-    throw new Error(`Spectrum ${operation} failed${detail}.`);
+    throw new MessagingConnectionError(`Spectrum ${operation} failed${detail}.`);
   }
 }
 export function createPhotonClient(config: PhotonConfiguration, options: PhotonClientOptions = {}) {
@@ -54,7 +65,7 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
   let client: PhotonNativeClient | undefined;
   let closed = false;
   async function token() {
-    if (closed) throw new Error('Spectrum connection is closed.');
+    if (closed) throw new MessagingConnectionError('Spectrum connection is closed.');
     if (saved && now() < saved.refreshAt && saved.expires - now() > 1000) return saved.token;
     refreshing ??= (async () => {
       let response: Response;
@@ -71,14 +82,18 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
           },
         );
       } catch {
-        throw new Error('Spectrum token exchange could not reach the service within 15 seconds.');
+        throw new MessagingConnectionError(
+          'Spectrum token exchange could not reach the service within 15 seconds.',
+        );
       }
       if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(`Spectrum token exchange failed with HTTP ${response.status}.`);
+        throw new MessagingConnectionError(
+          `Spectrum token exchange failed with HTTP ${response.status}.`,
+        );
       }
       const reader = response.body?.getReader();
-      if (!reader) throw new Error('Spectrum token exchange returned no body.');
+      if (!reader) throw new MessagingConnectionError('Spectrum token exchange returned no body.');
       const chunks: Uint8Array[] = [];
       let size = 0;
       try {
@@ -86,7 +101,8 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
           const next = await reader.read();
           if (next.done) break;
           size += next.value.length;
-          if (size > 64 * 1024) throw new Error('Spectrum token response is too large.');
+          if (size > 64 * 1024)
+            throw new MessagingConnectionError('Spectrum token response is too large.');
           chunks.push(next.value);
         }
       } finally {
@@ -96,9 +112,11 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
       try {
         parsed = tokens.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
-        throw new Error('Spectrum token exchange did not return a valid shared-line token.');
+        throw new MessagingConnectionError(
+          'Spectrum token exchange did not return a valid shared-line token.',
+        );
       }
-      if (closed) throw new Error('Spectrum connection is closed.');
+      if (closed) throw new MessagingConnectionError('Spectrum connection is closed.');
       saved = {
         token: parsed.data.token,
         expires: now() + parsed.data.expiresIn * 1000,
@@ -114,7 +132,7 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
     verify: token,
     async get() {
       await token();
-      if (closed) throw new Error('Spectrum connection is closed.');
+      if (closed) throw new MessagingConnectionError('Spectrum connection is closed.');
       client ??= (options.createClient ?? createClient)({
         address: 'imessage.spectrum.photon.codes:443',
         tls: true,
@@ -124,6 +142,10 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
         autoIdempotency: false,
       });
       return client;
+    },
+    async interrupt(target: PhotonNativeClient) {
+      if (client === target) client = undefined;
+      await target.close();
     },
     async close() {
       closed = true;

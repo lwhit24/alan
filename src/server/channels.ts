@@ -1378,10 +1378,10 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     const pending = (
       await pool.query<InboxRow>(
         `SELECT i.* FROM channel_inbox i WHERE i.state='pending' AND i.owner_id=$1
-         AND NOT EXISTS (SELECT 1 FROM channel_inbox older WHERE older.owner_id=i.owner_id AND older.provider=i.provider
-         AND older.account_id=i.account_id AND older.sender_id=i.sender_id AND older.state IN ('received','ready') AND older.created_at<i.created_at)
+         AND ((i.attachments='[]'::jsonb AND i.text ~* $2) OR NOT EXISTS (SELECT 1 FROM channel_inbox older WHERE older.owner_id=i.owner_id AND older.provider=i.provider
+         AND older.account_id=i.account_id AND older.sender_id=i.sender_id AND older.state IN ('received','ready') AND older.created_at<i.created_at))
          ORDER BY i.created_at LIMIT 1`,
-        [ownerId],
+        [ownerId, '^\\s*/(stop|clear)(@[A-Za-z0-9_]+)?\\s*$'],
       )
     ).rows[0];
     if (!pending) return false;

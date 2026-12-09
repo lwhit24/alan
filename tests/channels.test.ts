@@ -6797,3 +6797,78 @@ test('Spectrum canonicalises owner email aliases and keeps provider IDs even whe
     await f.transport.close();
   }
 });
+
+test('Spectrum rejects missing, withdrawn and automatic messages before acknowledging or starting work', async () => {
+  const { NotFoundError, ErrorCode } = await import('@photon-ai/advanced-imessage');
+  const f = await photonFixture();
+  try {
+    f.client.messages.get = async () => {
+      throw new NotFoundError('synthetic missing', {
+        code: ErrorCode.messageNotFound,
+        grpcCode: 5,
+        retryable: false,
+      });
+    };
+    await assert.rejects(f.transport.validateInbound!(await f.incoming()), /no longer available/);
+    for (const flag of [
+      { isAutoReply: true },
+      { isSystemMessage: true },
+      { isServiceMessage: true },
+      { dateRetracted: new Date() },
+    ]) {
+      f.client.messages.get = async (id) => ({ ...f.native(id), ...flag });
+      await assert.rejects(
+        f.transport.validateInbound!(await f.incoming()),
+        /ownership could not be verified/,
+      );
+    }
+    assert.equal(
+      f.calls.some((call) => ['reaction', 'read'].includes(call.kind)),
+      false,
+    );
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('a stalled Spectrum upload is interrupted without retrying its uncertain write', async (t) => {
+  const f = await photonFixture();
+  let uploads = 0;
+  try {
+    f.client.attachments.upload = async () => {
+      uploads++;
+      return new Promise(() => {});
+    };
+    const message = await f.incoming();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const post = f.transport.post({
+      channelId: message.channelId,
+      accountId: message.accountId,
+      threadId: message.threadId,
+      text: '',
+      idempotencyKey: 'uncertain-upload',
+      attachments: [
+        {
+          name: 'requested.pdf',
+          mimeType: 'application/pdf',
+          size: 1,
+          read: async () => new Uint8Array([1]),
+        },
+      ],
+    });
+    const result = assert.rejects(post, /timed out after 60 seconds/);
+    for (let i = 0; i < 50 && !uploads; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(uploads, 1);
+    t.mock.timers.tick(60_000);
+    await result;
+    assert.equal(uploads, 1);
+    assert.equal(f.calls.filter((call) => call.kind === 'close').length, 1);
+    assert.equal(
+      f.calls.some((call) => call.kind === 'file'),
+      false,
+    );
+  } finally {
+    t.mock.timers.reset();
+    await f.transport.close();
+  }
+});

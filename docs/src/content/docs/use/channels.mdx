@@ -241,7 +241,7 @@ The project secret and signing secret stay encrypted in Nod's existing credentia
 
 Configure Spectrum's `messages` webhook to send to your public HTTPS origin followed by `/api/webhooks/imessage`. Use the same signing secret in Spectrum and Nod. Keep the rest of Nod private. Then send an iMessage from an allowed handle to the shared line. A shared line needs this first message from you before it can reply. See [server configuration](/deploy/configuration/#spectrum-stable-imessage) if you manage credentials outside the app.
 
-After Nod durably receives and verifies your message, it marks the conversation read and adds a 👍 Tapback. Spectrum's read operation marks the whole conversation read. These acknowledgements mean received, not completed. Nod does not send a persistent typing indicator. A slow file does not hold up acknowledgement of later messages.
+After Nod durably receives and verifies your message, it marks the conversation read and adds a 👍 Tapback. Spectrum's read operation marks the whole conversation read. These acknowledgements mean received, not completed. Nod does not send a persistent typing indicator. A slow file does not hold up acknowledgement of later messages. The verified `/stop` command also runs ahead of waiting files.
 
 Text, native reply targets, photographs, screenshots and documents use Nod's existing conversation and file handling. Long replies use the same grapheme-safe splitting as Telegram. Requested files are sent as separate tracked parts. Unknown or foreign reply targets cannot confirm an action. Use written replies for approvals: iMessage Tapbacks never grant permission.
 
@@ -249,7 +249,7 @@ Voice notes use prepared local transcription. Prepare the free local models in *
 
 Monitoring results and other proactive messages use the last active messaging channel, including iMessage. WhatsApp and the Nod web interface remain available. Keep the server running. Saved receipts and your Nod conversation recover after restart; messages never delivered to Nod cannot be reconstructed from its database.
 
-If provider validation fails temporarily, the receipt waits with increasing backoff, up to 15 minutes between attempts. An identity mismatch is discarded without starting the model. Read receipts or Tapbacks with an uncertain outcome are not repeated. If a text or file send becomes uncertain, Nod retains the accepted part IDs and does not resend the whole reply. Check the web interface for the complete result.
+If provider validation fails temporarily, the receipt waits with increasing backoff, up to 15 minutes between attempts. An identity mismatch is discarded without starting the model. Read receipts or Tapbacks with an uncertain outcome are not repeated. File uploads time out after 60 seconds. If a text or file send becomes uncertain, Nod retains the provider part IDs and does not resend the whole reply. Check the web interface for the complete result.
 
 Before relying on this channel for important notifications, test your real shared line's cold sends, read receipts, Tapbacks, reply context, file formats, voice codec and outage recovery. Synthetic tests do not establish Apple or Photon delivery guarantees.
 
