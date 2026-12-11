@@ -6527,6 +6527,7 @@ test('Spectrum v10 nested-space shared-line envelopes retain legacy identities a
       { ...body, space: { ...f.body().space, id: 'any;-;+447700900099' } },
       { ...body, space: { ...f.body().space, phone: '+447700900099' } },
       { ...body, space: { ...f.body().space, type: 'group' } },
+      { ...body, space: { phone: 'shared' } },
       {
         ...body,
         message: {

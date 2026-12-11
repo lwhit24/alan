@@ -23,7 +23,7 @@ const nativeId = z
   .max(512)
   .regex(/^[A-Za-z0-9_.:;@/+%=-]+$/);
 const space = z.object({
-  id: z.string().min(1).max(512).optional(),
+  id: z.string().min(1).max(512),
   platform: z.literal('iMessage').optional(),
   type: z.literal('dm').optional(),
   phone: z.string().max(254).optional(),
@@ -38,7 +38,7 @@ const envelope = z.object({
     sender: z.object({ id: photonHandle, platform: z.literal('iMessage').optional() }),
     timestamp: z.string().max(100).optional(),
     content: z.unknown(),
-    space: space.optional(),
+    space: space.partial({ id: true }).optional(),
   }),
 });
 type Rejection =
