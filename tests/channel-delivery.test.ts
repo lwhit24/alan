@@ -5129,6 +5129,10 @@ test(
     const { registerLocalAccess } = await import('../src/server/access.ts');
     const { default: rateLimit } = await import('@fastify/rate-limit');
     const f = await photonFixture();
+    f.setNative({
+      chatGuids: [`any;-;${f.config.ownerHandles[0]}`],
+      destinationCallerId: 'shared',
+    });
     const { pool, create, transport, threadId, reply } = await outboxFixture(
       t,
       undefined,
@@ -5150,7 +5154,7 @@ test(
       origin: 'https://alan.example.invalid',
     });
     channels.registerRoutes(app);
-    const inject = async (body = f.body()) => {
+    const inject = async (body: unknown = f.spectrumBody()) => {
       const request = f.request(body);
       return app.inject({
         method: 'POST',
@@ -5192,7 +5196,7 @@ test(
       assert.deepEqual(receipt.acknowledgements, { read: 'sent', received: 'sent' });
       assert.equal(receipt.receipt, null);
       assert.equal(receipt.state, 'submitted');
-      await inject();
+      await inject(f.body());
       await channels.drain();
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
       const output = randomUUID();
@@ -5208,7 +5212,7 @@ test(
         ).rows[0],
         { state: 'sent', provider_message_ids: ['sent-1'] },
       );
-      const second = f.body({
+      const second = f.spectrumBody({
         type: 'reply',
         target: { id: 'sent-1' },
         content: { type: 'text', text: 'yes' },
@@ -5542,7 +5546,7 @@ const fixture=await photonFixture();
 fixture.client.chats.markRead=async()=>{process.send?.('read-started');await new Promise(()=>{});};
 const channels=await createChannels(pool,{ownerId:'local-development',transport:fixture.transport,subscribe:()=>()=>{},intervalMs:600000,activeThread:async()=>({id:${JSON.stringify(threadId)}}),submit:async()=>{throw new Error('The killed worker must not start a model');}});
 const app=Fastify();channels.registerRoutes(app);
-const request=fixture.request();
+const request=fixture.request(fixture.spectrumBody());
 await app.inject({method:'POST',url:'/api/webhooks/imessage',headers:{...request.headers,'content-type':'application/json'},payload:request.body});
 setInterval(()=>{},1000);
 `,

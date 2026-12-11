@@ -251,6 +251,38 @@ Monitoring results and other proactive messages use the last active messaging ch
 
 If provider validation fails temporarily, the receipt waits with increasing backoff, up to 15 minutes between attempts. An identity mismatch is discarded without starting the model. Read receipts or Tapbacks with an uncertain outcome are not repeated. File uploads time out after 60 seconds. If a text or file send becomes uncertain, Nod retains the provider part IDs and does not resend the whole reply. Check the web interface for the complete result.
 
+### When a signed webhook returns 200 but no message appears
+
+A `200` response acknowledges the HTTP delivery. It does not mean the message passed owner checks or started work. **Needs setup** remains until an admitted message reaches Nod.
+
+Spectrum's pinned core SDK permits `space` inside `message` without an outer `space`. Nod also accepts the earlier outer-space form. Shared routing uses the `shared` phone sentinel or the configured line. Direct-message chat GUIDs can use `iMessage;-;` or `any;-;` followed by the owner's exact phone number or email address. Nod checks every supplied space and line for conflicts and keeps its existing conversation identity. It does not decode arbitrary identifiers or infer phone numbers. An `any` GUID still requires native iMessage service verification. Native message lookup must confirm the message ID, conversation, owner, direction and available line information before read receipts, Tapbacks, files or model work.
+
+These formats follow the pinned [Spectrum core 10.0.0 webhook schema](https://github.com/photon-hq/spectrum-ts/blob/67ec0390c8455c2bf00bf9361b6a1e552ca508eb/packages/core/src/webhook/types.ts), its [deserialization tests](https://github.com/photon-hq/spectrum-ts/blob/67ec0390c8455c2bf00bf9361b6a1e552ca508eb/packages/core/test/webhook/deserialize.test.ts), and the [iMessage DM GUID helper](https://github.com/photon-hq/spectrum-ts/blob/67ec0390c8455c2bf00bf9361b6a1e552ca508eb/packages/imessage/src/remote/ids.ts). Nod continues to use Chat SDK adapter 3.2.1 for parsing, formatting and thread encoding; its webhook handler requires an outer space, so Nod handles signature verification and envelope admission itself.
+
+Server logs report `photon_inbound_rejected` with a fixed `code`. They contain no message content, sender or chat identifiers, credentials, signatures, bodies or provider error text. Each code is logged at most once every ten minutes per process.
+
+| Code                                                                               | Rejected stage                                                                                                         |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `signature`, `json`, `event`                                                       | Signature or replay window, JSON parsing, or event selection                                                           |
+| `envelope`, `message_id`, `direction`, `platform`, `sender`, `space`               | Envelope or field schema                                                                                               |
+| `owner`, `line`, `direct_message`                                                  | Owner allowlist, line routing, or DM peer consistency                                                                  |
+| `timestamp`, `content`, `empty_content`                                            | Message time, bounded content parsing, or no supported text or files                                                   |
+| `native_lookup`, `native_not_found`                                                | Native lookup failed temporarily, or the message no longer exists                                                      |
+| `native_message_id`, `native_flags`, `native_chat`, `native_sender`, `native_line` | Native message identity, automatic/system/retracted flags, DM membership, inbound iMessage sender, or destination line |
+
+`channel_inbound_dropped` also records fixed downstream admission codes: `invalid_message`, `channel_inactive`, `not_linked` or `receipt_identity`. Existing receipt failures retain their retry or discard behaviour. Fixing diagnostics does not automatically replay discarded messages.
+
+If the contract still needs checking, use Spectrum's delivery inspector for one newly sent test message. Inspect the JSON privately; do not copy the complete delivery, headers or identifiers into chat, tickets or logs. Report only:
+
+1. Whether outer `space` and `message.space` are present, and whether each has an `id`.
+2. Whether each phone field is absent, `shared`, the configured line, or another value. Report the category only.
+3. Whether each space ID has the `iMessage;-;` DM prefix, the `any;-;` DM prefix, a `;+;` group separator, or another form. Do not include its suffix.
+4. Whether the sender ID is an international phone number, email address, or another form, and whether it matches a configured owner. Do not include the value.
+5. The content type, choosing `text`, `reply`, `group`, `attachment`, `voice`, or `other`; whether direction is inbound, outbound or absent; and whether platform is `iMessage`, absent or other.
+6. The fixed rejection code, if available. Review the summary for private values before sharing it.
+
+Do not enable request-body logging, disable signature verification, add a wildcard owner, or bypass native lookup to diagnose delivery. A new shape requires provider-contract evidence and a regression fixture before it is accepted.
+
 Before relying on this channel for important notifications, test your real shared line's cold sends, read receipts, Tapbacks, reply context, file formats, voice codec and outage recovery. Synthetic tests do not establish Apple or Photon delivery guarantees.
 
 ## Related resources

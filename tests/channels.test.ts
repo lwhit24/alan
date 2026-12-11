@@ -6432,6 +6432,180 @@ test(
   },
 );
 
+test('Spectrum rejection diagnostics expose fixed validation stages without private payloads or provider errors', async (t) => {
+  const { withFailureLog } = await import('../src/ports/failure-log.ts');
+  const f = await photonFixture();
+  const output: string[] = [];
+  const captured: unknown[] = [];
+  t.mock.method(console, 'error', (value: string) => output.push(value));
+  const privateValue = 'synthetic-private-content-signature-identifier';
+  try {
+    await withFailureLog(
+      (event, error, context) => captured.push({ event, error, context }),
+      async () => {
+        const body = f.spectrumBody({ type: 'text', text: privateValue });
+        for (const value of [
+          { event: 'messages', message: privateValue, [privateValue]: privateValue },
+          { ...body, message: { ...body.message, sender: { id: '+447700900099' } } },
+          {
+            ...body,
+            message: { ...body.message, space: { ...body.message.space, phone: privateValue } },
+          },
+          { ...body, message: { ...body.message, timestamp: privateValue } },
+          {
+            ...body,
+            message: {
+              ...body.message,
+              content: { type: 'text', text: { [privateValue]: privateValue } },
+            },
+          },
+        ])
+          assert.deepEqual((await f.transport.receive(f.request(value))).messages, []);
+        assert.equal(
+          (await f.transport.receive(f.request(body, undefined, privateValue))).status,
+          401,
+        );
+        const message = (await f.transport.receive(f.request(body))).messages![0]!;
+        f.client.messages.get = async () => {
+          throw new Error(privateValue);
+        };
+        await assert.rejects(f.transport.validateInbound!(message));
+      },
+    );
+    const codes = output.map((line) => JSON.parse(line).code);
+    for (const code of [
+      'envelope',
+      'owner',
+      'line',
+      'timestamp',
+      'content',
+      'signature',
+      'native_lookup',
+    ])
+      assert.ok(codes.includes(code), code);
+    const serialized = JSON.stringify([output, captured]);
+    for (const privateField of [
+      privateValue,
+      ...f.config.ownerHandles,
+      f.config.phone,
+      f.config.projectId,
+      f.config.projectSecret,
+      f.config.webhookSecret,
+      'incoming-1',
+      'any;-;',
+    ])
+      assert.equal(serialized.includes(privateField), false, privateField);
+    for (const line of output)
+      assert.deepEqual(Object.keys(JSON.parse(line)).sort(), ['code', 'event']);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum v10 nested-space shared-line envelopes retain legacy identities and reject conflicting routing evidence', async () => {
+  const f = await photonFixture();
+  try {
+    const body = f.spectrumBody();
+    const legacy = await f.incoming();
+    for (const value of [
+      body,
+      { ...body, space: f.body().space },
+      { ...f.body(), message: { ...body.message, space: { phone: 'shared' } } },
+    ]) {
+      const message = (await f.transport.receive(f.request(value))).messages![0]!;
+      assert.ok(message);
+      assert.equal(message.senderId, legacy.senderId);
+      assert.equal(message.threadId, legacy.threadId);
+      assert.equal(message.accountId, legacy.accountId);
+      assert.equal(message.messageId, legacy.messageId);
+      assert.equal(message.text, legacy.text);
+      const restored = f.transport.restore!('imessage', message.receipt!)!;
+      assert.equal(restored.threadId, legacy.threadId);
+      await f.transport.validateInbound!(restored);
+    }
+    for (const value of [
+      { ...body, space: { ...f.body().space, id: 'any;-;+447700900099' } },
+      { ...body, space: { ...f.body().space, phone: '+447700900099' } },
+      { ...body, space: { ...f.body().space, type: 'group' } },
+      {
+        ...body,
+        message: {
+          ...body.message,
+          space: { ...body.message.space, id: 'iMessage;+;synthetic-group' },
+        },
+      },
+      {
+        ...body,
+        message: { ...body.message, space: { ...body.message.space, id: 'SMS;-;+447700900002' } },
+      },
+      {
+        ...body,
+        message: { ...body.message, space: { ...body.message.space, id: 'any;-;%2B447700900002' } },
+      },
+      { ...body, message: { ...body.message, space: { ...body.message.space, phone: undefined } } },
+      { ...body, message: { ...body.message, platform: 'SMS' } },
+      {
+        ...body,
+        message: { ...body.message, sender: { ...body.message.sender, platform: 'SMS' } },
+      },
+    ])
+      assert.deepEqual((await f.transport.receive(f.request(value))).messages, []);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum native any-service GUIDs require the same owner and verified iMessage service before acknowledgements or media', async () => {
+  const f = await photonFixture();
+  const incoming = async () =>
+    (
+      await f.transport.receive(
+        f.request(
+          f.spectrumBody({ type: 'attachment', id: 'synthetic-file', mimeType: 'image/png' }),
+        ),
+      )
+    ).messages![0]!;
+  try {
+    f.setNative({
+      chatGuids: [`any;-;${f.config.ownerHandles[0]}`],
+      destinationCallerId: 'shared',
+    });
+    const message = await incoming();
+    await f.transport.validateInbound!(message);
+    await f.transport.acknowledge!(message, 'read');
+    await f.transport.acknowledge!(message, 'received');
+    assert.deepEqual(Buffer.from(await message.attachments![0]!.read()), Buffer.from([1, 2, 3, 4]));
+    const before = f.calls.filter((call) =>
+      ['read', 'reaction', 'download'].includes(call.kind),
+    ).length;
+    for (const change of [
+      { chatGuids: ['any;-;+447700900099'] },
+      { chatGuids: ['SMS;-;+447700900002'] },
+      { chatGuids: ['any;+;synthetic-group'] },
+      { sender: { address: f.config.ownerHandles[0], service: 'SMS' as const } },
+      { sender: { address: f.config.ownerHandles[0], service: 'RCS' as const } },
+      { sender: undefined },
+      { isFromMe: true },
+      { destinationCallerId: '+447700900099' },
+      { guid: 'foreign-native-id' },
+    ]) {
+      f.setNative({ chatGuids: [`any;-;${f.config.ownerHandles[0]}`], ...change });
+      const invalid = await incoming();
+      await assert.rejects(
+        f.transport.acknowledge!(invalid, 'read'),
+        /ownership could not be verified/,
+      );
+      await assert.rejects(invalid.attachments![0]!.read(), /ownership could not be verified/);
+    }
+    assert.equal(
+      f.calls.filter((call) => ['read', 'reaction', 'download'].includes(call.kind)).length,
+      before,
+    );
+  } finally {
+    await f.transport.close();
+  }
+});
+
 test('Spectrum Stable verifies original bytes and rejects other products, unknown owners, groups and echoes before any RPC', async () => {
   const f = await photonFixture();
   try {

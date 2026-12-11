@@ -17,6 +17,7 @@ export async function photonFixture() {
   let declared = 4;
   let data: Uint8Array = new Uint8Array([1, 2, 3, 4]);
   let foreign = false;
+  let nativeOverrides: Partial<import('@photon-ai/advanced-imessage').Message> = {};
   let breakSend = false;
   let options: import('@photon-ai/advanced-imessage').ClientOptions | undefined;
   const chat = `iMessage;-;${config.ownerHandles[0]}`;
@@ -38,6 +39,8 @@ export async function photonFixture() {
       destinationCallerId: config.phone,
       content: { attachments: [attachment()] },
       appliedReactions: [{ isFromMe: true, reaction: { kind: 'like' } }],
+      ...nativeOverrides,
+      ...(foreign ? { chatGuids: ['iMessage;-;+447700900099'] } : {}),
     }) as unknown as import('@photon-ai/advanced-imessage').Message;
   const record = (kind: string, args: unknown[]) => {
     calls.push({ kind, args });
@@ -129,6 +132,20 @@ export async function photonFixture() {
       content,
     },
   });
+  const spectrumBody = (content?: unknown) => ({
+    event: 'messages',
+    message: {
+      ...body(content).message,
+      platform: 'iMessage',
+      sender: { id: config.ownerHandles[0], platform: 'iMessage' },
+      space: {
+        id: `any;-;${config.ownerHandles[0]}`,
+        platform: 'iMessage',
+        type: 'dm',
+        phone: 'shared',
+      },
+    },
+  });
   const request = (
     value: unknown = body(),
     timestamp = String(now / 1000),
@@ -153,6 +170,7 @@ export async function photonFixture() {
     config,
     calls,
     body,
+    spectrumBody,
     request,
     incoming,
     client,
@@ -165,6 +183,9 @@ export async function photonFixture() {
       now = value;
     },
     now: () => now,
+    setNative: (value: Partial<import('@photon-ai/advanced-imessage').Message>) => {
+      nativeOverrides = value;
+    },
     setForeign: (value: boolean) => {
       foreign = value;
     },
