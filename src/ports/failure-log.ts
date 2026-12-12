@@ -59,3 +59,19 @@ export function logRepeatedFailure(
   if (repeats.size > 200) repeats.delete(repeats.keys().next().value!);
   logFailure(event, error, { ...context, count: (seen?.count ?? 0) + 1 });
 }
+
+export function channelTiming(
+  channel: string,
+  stage: 'webhook' | 'signature' | 'durable_intake' | 'model_execution' | 'outbound',
+  elapsedMs: number,
+) {
+  if (channel !== 'imessage' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+  console.info(
+    JSON.stringify({
+      event: 'channel_processing_timing',
+      channel: 'imessage',
+      stage,
+      durationMs: Math.min(86_400_000, Math.round(elapsedMs)),
+    }),
+  );
+}
