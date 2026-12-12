@@ -594,8 +594,17 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
         closed ||
         replacing ||
         !permitted(identity)
-      )
+      ) {
+        logRepeatedFailure('channel_inbound_dropped', 'receipt_admission', {
+          code:
+            !parsed.success || parsed.data.channelId !== channelId
+              ? 'invalid_message'
+              : closed || replacing
+                ? 'channel_inactive'
+                : 'not_linked',
+        });
         return;
+      }
       const receipt = JSON.stringify(message.receipt);
       if (Buffer.byteLength(receipt) > 256 * 1024) throw new Error('Channel receipt is too large.');
       await transaction(async (client) => {
@@ -680,6 +689,9 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
             message.senderId !== row.sender_id ||
             message.threadId !== row.thread_id
           ) {
+            logRepeatedFailure('channel_inbound_dropped', 'receipt_identity', {
+              code: 'receipt_identity',
+            });
             await pool.query(
               "UPDATE channel_inbox SET state='discarded',receipt=NULL,channel=NULL WHERE owner_id=$1 AND source_id=$2 AND state IN ('received','ready')",
               [ownerId, row.source_id],
@@ -1049,11 +1061,16 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
       ? AbortSignal.any([receiving.signal, stopSignal])
       : receiving.signal;
     const parsed = messageSchema.safeParse(message);
-    const dropped = (reason: string) =>
-      logRepeatedFailure('channel_inbound_dropped', `${channelId}:${reason}`, undefined, {
-        provider: channelId,
-        reason,
-      });
+    const dropped = (reason: 'invalid_message' | 'not_linked') =>
+      logRepeatedFailure(
+        'channel_inbound_dropped',
+        `${channelId}:${reason}`,
+        { code: reason },
+        {
+          provider: channelId,
+          reason,
+        },
+      );
     if (!parsed.success || parsed.data.channelId !== channelId) return dropped('invalid_message');
     const { accountId, senderId, messageId, threadId, sentAt, replyToMessageId } = parsed.data;
     let { text } = parsed.data;

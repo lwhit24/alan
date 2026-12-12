@@ -5,6 +5,7 @@ import {
   type Message,
   type SettableMessageReaction,
 } from '@photon-ai/advanced-imessage';
+import { logRepeatedFailure } from '../../ports/failure-log.ts';
 import { splitChannelText } from '../../shared/text.ts';
 import { z } from 'zod';
 import {
@@ -21,22 +22,56 @@ const nativeId = z
   .min(1)
   .max(512)
   .regex(/^[A-Za-z0-9_.:;@/+%=-]+$/);
+const space = z.object({
+  id: z.string().min(1).max(512),
+  platform: z.literal('iMessage').optional(),
+  type: z.literal('dm').optional(),
+  phone: z.string().max(254).optional(),
+});
 const envelope = z.object({
   event: z.literal('messages'),
-  space: z.object({
-    id: z.string().max(512),
-    type: z.literal('dm').optional(),
-    phone: z.string().max(254).optional(),
-  }),
+  space: space.optional(),
   message: z.object({
     id: nativeId,
+    platform: z.literal('iMessage').optional(),
     direction: z.literal('inbound').optional(),
-    sender: z.object({ id: photonHandle }),
+    sender: z.object({ id: photonHandle, platform: z.literal('iMessage').optional() }),
     timestamp: z.string().max(100).optional(),
     content: z.unknown(),
-    space: z.object({ phone: z.string().max(254).optional() }).optional(),
+    space: space.partial({ id: true }).optional(),
   }),
 });
+type Rejection =
+  | 'envelope'
+  | 'event'
+  | 'message_id'
+  | 'direction'
+  | 'platform'
+  | 'sender'
+  | 'owner'
+  | 'space'
+  | 'line'
+  | 'direct_message'
+  | 'timestamp'
+  | 'content'
+  | 'empty_content'
+  | 'signature'
+  | 'json'
+  | 'native_lookup'
+  | 'native_not_found'
+  | 'native_message_id'
+  | 'native_flags'
+  | 'native_chat'
+  | 'native_sender'
+  | 'native_line';
+function rejected(stage: Rejection): undefined {
+  logRepeatedFailure('photon_inbound_rejected', stage, { code: stage });
+  return undefined;
+}
+function dmPeer(guid: string) {
+  const match = /^(?:iMessage|any);-;(.+)$/.exec(guid);
+  return match ? photonHandle.safeParse(match[1]).data : undefined;
+}
 const file = z.object({
   type: z.enum(['attachment', 'voice']),
   id: nativeId.optional(),
@@ -119,26 +154,34 @@ export function createPhotonTransport(
       throw new Error('The iMessage channel configuration changed.');
     return chat(input.threadId);
   }
-  function assertOwned(message: Message, guid: string, peer: string, id: string, inbound = false) {
-    if (
-      message.guid !== id ||
-      message.isAutoReply ||
-      message.isSystemMessage ||
-      message.isServiceMessage ||
-      Boolean(message.dateRetracted) ||
-      !message.chatGuids.some(
-        (value) =>
-          (value === guid || value.startsWith('iMessage;-;')) &&
-          photonHandle.safeParse(value.slice('iMessage;-;'.length)).data === peer,
-      ) ||
-      (inbound &&
-        (message.isFromMe ||
-          message.sender?.service !== 'iMessage' ||
-          photonHandle.safeParse(message.sender?.address).data !== peer)) ||
-      (message.destinationCallerId &&
-        ![config.phone, 'shared'].includes(message.destinationCallerId))
-    )
+  function assertOwned(message: Message, peer: string, id: string, inbound = false) {
+    const stage: Rejection | undefined =
+      message.guid !== id
+        ? 'native_message_id'
+        : message.isAutoReply ||
+            message.isSystemMessage ||
+            message.isServiceMessage ||
+            Boolean(message.dateRetracted)
+          ? 'native_flags'
+          : !message.chatGuids.some(
+                (value) =>
+                  dmPeer(value) === peer &&
+                  (value.startsWith('iMessage;-;') || message.sender?.service === 'iMessage'),
+              )
+            ? 'native_chat'
+            : inbound &&
+                (message.isFromMe ||
+                  message.sender?.service !== 'iMessage' ||
+                  photonHandle.safeParse(message.sender?.address).data !== peer)
+              ? 'native_sender'
+              : message.destinationCallerId &&
+                  ![config.phone, 'shared'].includes(message.destinationCallerId)
+                ? 'native_line'
+                : undefined;
+    if (stage) {
+      rejected(stage);
       throw new MessagingIdentityError('Spectrum message ownership could not be verified.');
+    }
     return message;
   }
   async function owned(message: InboundMessage) {
@@ -150,14 +193,16 @@ export function createPhotonTransport(
           try {
             return assertOwned(
               await (await connection.get()).messages.get(message.messageId),
-              target.guid,
               target.peer,
               message.messageId,
               true,
             );
           } catch (cause) {
-            if (cause instanceof NotFoundError)
+            if (cause instanceof NotFoundError) {
+              rejected('native_not_found');
               throw new MessagingIdentityError('Spectrum message is no longer available.');
+            }
+            if (!(cause instanceof MessagingIdentityError)) rejected('native_lookup');
             throw cause;
           }
         })(),
@@ -172,28 +217,36 @@ export function createPhotonTransport(
   ): InboundMessage | undefined {
     if (closed || channelId !== 'imessage') return;
     const result = envelope.safeParse(receipt);
-    if (!result.success) return;
+    if (!result.success) {
+      const issue = result.error.issues[0]?.path;
+      const field = issue?.[0] === 'message' ? issue[1] : issue?.[0];
+      const stages: Record<string, Rejection> = {
+        event: 'event',
+        id: 'message_id',
+        direction: 'direction',
+        platform: 'platform',
+        sender: 'sender',
+        space: 'space',
+        timestamp: 'timestamp',
+        content: 'content',
+      };
+      return rejected(typeof field === 'string' ? (stages[field] ?? 'envelope') : 'envelope');
+    }
     const value = result.data;
-    const line = value.space.phone ?? value.message.space?.phone;
-    if (
-      !line ||
-      ![config.phone, 'shared'].includes(line) ||
-      !config.ownerHandles.includes(value.message.sender.id)
-    )
-      return;
-    const originalThreadId = adapter.encodeThreadId({
-      chatGuid: value.space.id,
-      phone: config.phone,
-    });
+    if (!config.ownerHandles.includes(value.message.sender.id)) return rejected('owner');
+    const spaces = [value.message.space, value.space].filter((item) => item !== undefined);
+    const sourceSpace = spaces.find((item) => item.id !== undefined);
+    if (!sourceSpace?.id) return rejected('space');
+    const lines = spaces.flatMap((item) => (item.phone === undefined ? [] : [item.phone]));
+    if (!lines.length || lines.some((line) => ![config.phone, 'shared'].includes(line)))
+      return rejected('line');
+    if (spaces.some((item) => item.id !== undefined && dmPeer(item.id) !== value.message.sender.id))
+      return rejected('direct_message');
+    const line = lines[0]!;
     const threadId = adapter.encodeThreadId({
       chatGuid: `iMessage;-;${value.message.sender.id}`,
       phone: config.phone,
     });
-    try {
-      if (chat(originalThreadId).peer !== value.message.sender.id) return;
-    } catch {
-      return;
-    }
     const sentAt = value.message.timestamp
       ? new Date(value.message.timestamp)
       : new Date((options.now ?? Date.now)());
@@ -201,7 +254,7 @@ export function createPhotonTransport(
       !Number.isFinite(sentAt.getTime()) ||
       sentAt.getTime() > (options.now ?? Date.now)() + 300_000
     )
-      return;
+      return rejected('timestamp');
     const attachments: z.infer<typeof file>[] = [];
     let replyToMessageId: string | undefined;
     let nodes = 0;
@@ -244,10 +297,11 @@ export function createPhotonTransport(
         ...value.message,
         timestamp: sentAt.toISOString(),
         content: normal,
-        space: { ...value.space, phone: config.phone },
+        space: { ...sourceSpace, phone: config.phone },
       };
       const text = adapter.parseMessage(raw).text;
-      if (text.length > 100_000 || (!text.trim() && !attachments.length)) return;
+      if (text.length > 100_000 || (!text.trim() && !attachments.length))
+        return rejected('empty_content');
       const message: InboundMessage = {
         channelId: 'imessage',
         accountId,
@@ -259,7 +313,7 @@ export function createPhotonTransport(
         replyToMessageId,
         receipt: {
           event: 'messages',
-          space: { ...value.space, phone: line },
+          space: { ...sourceSpace, phone: line },
           message: { ...value.message, content: normal, timestamp: sentAt.toISOString() },
         },
       };
@@ -331,7 +385,7 @@ export function createPhotonTransport(
       }));
       return message;
     } catch {
-      return;
+      return rejected('content');
     }
   }
   return {
@@ -359,17 +413,25 @@ export function createPhotonTransport(
         typeof signature !== 'string' ||
         !/^v0=[a-f0-9]{64}$/.test(signature) ||
         Math.abs((options.now ?? Date.now)() / 1000 - Number(timestamp)) > 300
-      )
+      ) {
+        rejected('signature');
         return { status: 401, body: {} };
+      }
       const expected = `v0=${createHmac('sha256', config.webhookSecret).update(`v0:${timestamp}:`).update(request.body).digest('hex')}`;
-      if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected)))
+      if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+        rejected('signature');
         return { status: 401, body: {} };
+      }
       const event = request.headers['x-spectrum-event'];
-      if (event && event !== 'messages') return { status: 204, body: '' };
+      if (event && event !== 'messages') {
+        rejected('event');
+        return { status: 204, body: '' };
+      }
       let value: unknown;
       try {
         value = JSON.parse(Buffer.from(request.body).toString('utf8'));
       } catch {
+        rejected('json');
         return { status: 400, body: {} };
       }
       const message = restore('imessage', value as Record<string, unknown>);
@@ -408,7 +470,6 @@ export function createPhotonTransport(
         await photonCall('reply lookup', async () =>
           assertOwned(
             await client.messages.get(nativeId.parse(input.replyToMessageId)),
-            target.guid,
             target.peer,
             input.replyToMessageId!,
           ),
@@ -491,12 +552,7 @@ export function createPhotonTransport(
       if (input.reaction && !kind) return 'unsupported';
       const client = await connection.get();
       const message = await photonCall('reaction lookup', async () =>
-        assertOwned(
-          await client.messages.get(input.messageId),
-          target.guid,
-          target.peer,
-          input.messageId,
-        ),
+        assertOwned(await client.messages.get(input.messageId), target.peer, input.messageId),
       );
       const kinds = kind
         ? [kind]
