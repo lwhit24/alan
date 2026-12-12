@@ -508,13 +508,38 @@ export function createPhotonTransport(
           () => operation(key, ids.length ? undefined : input.replyToMessageId),
           key,
         );
-        if (!sent.guid) throw new Error('Spectrum did not confirm message acceptance.');
+        if (!sent.guid) {
+          console.error(
+            JSON.stringify({
+              event: 'photon_operation_failed',
+              operation: 'send',
+              stage: 'sdk_response',
+              category: 'missing_message_id',
+            }),
+          );
+          throw new Error('Spectrum did not confirm message acceptance.');
+        }
         ids.push(nativeId.parse(sent.guid));
         await input.onPart?.(sent.guid);
-        if (sent.sendErrorCode)
+        if (sent.sendErrorCode) {
+          console.error(
+            JSON.stringify({
+              event: 'photon_operation_failed',
+              operation: 'send',
+              stage: 'delivery',
+              category: 'send_error',
+              nativeStatus:
+                Number.isSafeInteger(sent.sendErrorCode) &&
+                sent.sendErrorCode >= 0 &&
+                sent.sendErrorCode <= 65535
+                  ? sent.sendErrorCode
+                  : undefined,
+            }),
+          );
           throw new Error(
             `Spectrum returned send error ${Number.isSafeInteger(sent.sendErrorCode) ? sent.sendErrorCode : 'unknown'}.`,
           );
+        }
       };
       for (const part of parts)
         await send('text', (clientMessageId, replyTo) =>

@@ -7200,6 +7200,7 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
   let service = 1;
   let group = false;
   let denied = false;
+  let sendError = 0;
   const attachment = {
     guid: 'synthetic-file',
     fileName: 'image.png',
@@ -7208,6 +7209,7 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
   };
   const message = (id: string) => ({
     guid: id,
+    sendErrorCode: sendError,
     dateCreated: { seconds: 2114424000, nanos: 0 },
     sender: { address: '+447700900002', service },
     chatGuids: [
@@ -7340,6 +7342,42 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
     );
     await f.transport.post({ ...input, attachments: [], replyToMessageId: undefined });
     assert.equal(calls.filter((call) => call.method === 'SendTextMessage')[1]!.key, sent.key);
+    const cold = await photonFixture((options) =>
+      createClient({ ...options, address: `127.0.0.1:${port}`, tls: false }),
+    );
+    try {
+      const count = calls.length;
+      await cold.transport.post({
+        ...input,
+        replyToMessageId: undefined,
+        attachments: [],
+        idempotencyKey: 'proactive',
+      });
+      assert.deepEqual(
+        calls.slice(count).map((call) => call.method),
+        ['SendTextMessage'],
+      );
+    } finally {
+      await cold.transport.close();
+    }
+    sendError = 42;
+    const beforeError = calls.length;
+    let accepted = 0;
+    await assert.rejects(
+      f.transport.post({
+        ...input,
+        attachments: [],
+        replyToMessageId: undefined,
+        idempotencyKey: 'native-send-error',
+        onPart: async () => {
+          accepted++;
+        },
+      }),
+      /send error 42/,
+    );
+    assert.equal(accepted, 1);
+    assert.equal(calls.length, beforeError + 1);
+    sendError = 0;
     foreign = true;
     const before = calls.filter((call) => call.method === 'DownloadAttachment').length;
     await assert.rejects(
