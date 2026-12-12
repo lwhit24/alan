@@ -1649,8 +1649,8 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     if (row.provider === 'imessage') {
       try {
         const timing = await pool.query(
-          `SELECT COALESCE(sum((details->>'duration_ms')::numeric),0) AS duration FROM model_usage
-           WHERE turn_id=(SELECT turn_id FROM messages WHERE id=$1 AND owner_id=$2) AND owner_id=$2 AND details->>'duration_ms' ~ '^[0-9]{1,12}$'`,
+          `SELECT COALESCE(sum(CASE WHEN jsonb_typeof(details->'durationMs')='number' THEN GREATEST(0,LEAST(86400000,(details->>'durationMs')::numeric)) ELSE 0 END),0) AS duration FROM model_usage
+           WHERE turn_id=(SELECT turn_id FROM messages WHERE id=$1 AND owner_id=$2) AND owner_id=$2`,
           [row.message_id, ownerId],
         );
         channelTiming('imessage', 'model_execution', Number(timing.rows[0]?.duration));

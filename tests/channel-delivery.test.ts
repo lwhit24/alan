@@ -5711,3 +5711,56 @@ test(
     }
   },
 );
+
+test(
+  'iMessage latency reports owner-scoped recorded model durations without exposing usage or message identities',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const f = await outboxFixture(t, undefined, 'imessage');
+    const channels = await f.create();
+    const output: Record<string, unknown>[] = [];
+    const original = console.info;
+    try {
+      await f.pool.query('CREATE TABLE model_usage(owner_id text,turn_id uuid,details jsonb)');
+      f.receive('111', 'timing-private-message', 'timing-private-thread');
+      await channels.drain();
+      const { turn_id } = await f.turnOf('timing-private-message');
+      await f.pool.query(
+        `INSERT INTO model_usage VALUES
+      ('local-development',$1,'{"durationMs":250.25}'),
+      ('local-development',$1,'{"durationMs":750.25}'),
+      ('foreign-owner',$1,'{"durationMs":99999}'),
+      ('local-development',$1,'{"durationMs":"private-malformed-duration"}')`,
+        [turn_id],
+      );
+      await f.reply(turn_id, 'private-generated-response', randomUUID(), 1);
+      console.info = (...values: unknown[]) => {
+        for (const value of values) if (typeof value === 'string') output.push(JSON.parse(value));
+      };
+      await channels.drain();
+      const timing = output.find(
+        (value) => value.event === 'channel_processing_timing' && value.stage === 'model_execution',
+      );
+      assert.deepEqual(timing, {
+        event: 'channel_processing_timing',
+        channel: 'imessage',
+        stage: 'model_execution',
+        durationMs: 1001,
+      });
+      assert.ok(output.some((value) => value.stage === 'outbound'));
+      for (const value of [
+        '111',
+        'private-generated-response',
+        'timing-private-message',
+        'timing-private-thread',
+        turn_id,
+        'foreign-owner',
+        'private-malformed-duration',
+      ])
+        assert.equal(JSON.stringify(output).includes(value), false, value);
+    } finally {
+      console.info = original;
+      await channels.close();
+    }
+  },
+);
