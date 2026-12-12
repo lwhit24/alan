@@ -6502,6 +6502,125 @@ test('Spectrum rejection diagnostics expose fixed validation stages without priv
   }
 });
 
+test('Spectrum accepts the observed lowercase space platforms and canonicalises only its two webhook platform spellings', async () => {
+  const f = await photonFixture();
+  try {
+    const canonical = f.stableBody();
+    canonical.space.platform = canonical.message.space.platform = 'iMessage';
+    const expected = (await f.transport.receive(f.request(canonical))).messages![0]!;
+    assert.ok(expected);
+    for (const [outer, nested, message, sender] of [
+      ['imessage', 'imessage', 'iMessage', 'iMessage'],
+      ['iMessage', 'imessage', 'iMessage', 'iMessage'],
+      ['imessage', 'iMessage', 'iMessage', 'iMessage'],
+      ['imessage', 'imessage', 'imessage', 'imessage'],
+    ] as const) {
+      const value = f.stableBody();
+      value.space.platform = outer;
+      value.message.space.platform = nested;
+      value.message.platform = message;
+      value.message.sender.platform = sender;
+      const actual = (await f.transport.receive(f.request(value))).messages![0];
+      assert.ok(actual);
+      assert.deepEqual(actual.receipt, expected.receipt);
+      assert.equal(actual.threadId, expected.threadId);
+      assert.equal(actual.accountId, expected.accountId);
+      assert.equal(actual.messageId, expected.messageId);
+      const restored = f.transport.restore!('imessage', actual.receipt!)!;
+      assert.deepEqual(restored.receipt, expected.receipt);
+      await f.transport.validateInbound!(restored);
+    }
+    const before = f.calls.length;
+    const base = f.stableBody();
+    for (const platform of [
+      'SMS',
+      'RCS',
+      'whatsapp',
+      'IMESSAGE',
+      'iMESSAGE',
+      ' imessage',
+      'imessage ',
+      '',
+      null,
+      7,
+      {},
+    ]) {
+      for (const change of [
+        { space: { ...base.space, platform } },
+        { message: { ...base.message, platform } },
+        { message: { ...base.message, sender: { ...base.message.sender, platform } } },
+        { message: { ...base.message, space: { ...base.message.space, platform } } },
+      ])
+        assert.deepEqual(
+          (await f.transport.receive(f.request({ ...base, ...change }))).messages,
+          [],
+        );
+    }
+    assert.equal(f.calls.length, before);
+    const signed = f.request(base);
+    assert.equal(
+      (await f.transport.receive({ ...signed, body: Buffer.from(JSON.stringify(canonical)) }))
+        .status,
+      401,
+    );
+    for (const change of [
+      { space: { ...base.space, type: 'group' } },
+      { message: { ...base.message, sender: { ...base.message.sender, id: '+447700900099' } } },
+      { message: { ...base.message, space: { ...base.message.space, phone: '+447700900099' } } },
+    ])
+      assert.deepEqual((await f.transport.receive(f.request({ ...base, ...change }))).messages, []);
+    assert.equal(f.calls.length, before);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum lowercase webhook metadata never substitutes for native iMessage service or attachment ownership', async () => {
+  const f = await photonFixture();
+  const receive = async () =>
+    (
+      await f.transport.receive(
+        f.request(
+          f.stableBody({ type: 'attachment', id: 'synthetic-file', mimeType: 'image/png' }),
+        ),
+      )
+    ).messages![0]!;
+  try {
+    const valid = await receive();
+    assert.ok(valid);
+    await f.transport.validateInbound!(valid);
+    assert.deepEqual(Buffer.from(await valid.attachments![0]!.read()), Buffer.from([1, 2, 3, 4]));
+    const before = f.calls.filter((call) =>
+      ['read', 'reaction', 'download'].includes(call.kind),
+    ).length;
+    for (const service of ['imessage', 'SMS', 'RCS', 'unknown']) {
+      f.setNative({
+        sender: {
+          address: f.config.ownerHandles[0]!,
+          service,
+        } as unknown as import('@photon-ai/advanced-imessage').Message['sender'],
+      });
+      const invalid = await receive();
+      assert.ok(invalid);
+      await assert.rejects(
+        f.transport.validateInbound!(invalid),
+        /ownership could not be verified/,
+      );
+      await assert.rejects(
+        f.transport.acknowledge!(invalid, 'read'),
+        /ownership could not be verified/,
+      );
+      await assert.rejects(invalid.attachments![0]!.read(), /ownership could not be verified/);
+    }
+    assert.equal(
+      f.calls.filter((call) => ['read', 'reaction', 'download'].includes(call.kind)).length,
+      before,
+    );
+  } finally {
+    await f.transport.close();
+  }
+});
+
 test('Spectrum v10 nested-space shared-line envelopes retain legacy identities and reject conflicting routing evidence', async () => {
   const f = await photonFixture();
   try {

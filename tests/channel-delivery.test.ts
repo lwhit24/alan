@@ -5154,7 +5154,7 @@ test(
       origin: 'https://alan.example.invalid',
     });
     channels.registerRoutes(app);
-    const inject = async (body: unknown = f.spectrumBody()) => {
+    const inject = async (body: unknown = f.stableBody()) => {
       const request = f.request(body);
       return app.inject({
         method: 'POST',
@@ -5212,7 +5212,7 @@ test(
         ).rows[0],
         { state: 'sent', provider_message_ids: ['sent-1'] },
       );
-      const second = f.spectrumBody({
+      const second = f.stableBody({
         type: 'reply',
         target: { id: 'sent-1' },
         content: { type: 'text', text: 'yes' },
@@ -5546,7 +5546,7 @@ const fixture=await photonFixture();
 fixture.client.chats.markRead=async()=>{process.send?.('read-started');await new Promise(()=>{});};
 const channels=await createChannels(pool,{ownerId:'local-development',transport:fixture.transport,subscribe:()=>()=>{},intervalMs:600000,activeThread:async()=>({id:${JSON.stringify(threadId)}}),submit:async()=>{throw new Error('The killed worker must not start a model');}});
 const app=Fastify();channels.registerRoutes(app);
-const request=fixture.request(fixture.spectrumBody());
+const request=fixture.request(fixture.stableBody());
 await app.inject({method:'POST',url:'/api/webhooks/imessage',headers:{...request.headers,'content-type':'application/json'},payload:request.body});
 setInterval(()=>{},1000);
 `,
