@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+OLD=c8fa88b8ea31f444a6e15f02eebb3ddb69b8c304
+TARGET=6f6aa0f1635e967c9bfcfe8bd438bcd3d26553fd
+STATE=/var/lib/alan-deployment/pr6-$TARGET
+ACTIVE=$(readlink -f /opt/alan/current)
+BUILD=/opt/alan/build-$TARGET
+MODE=${1:-update}
+STAGE=preflight
+trap 'printf "Operation stopped at stage=%s. Retain the snapshot and images; use the pinned rollback mode if needed.\n" "$STAGE" >&2' ERR
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+test "$(id -u)" = 0
+test "$(uname -m)" = x86_64
+command -v alan-compose >/dev/null
+command -v alan-snapshot >/dev/null
+unset COMPOSE_PROJECT_NAME NOD_IMAGE_TAG NOD_ENV_FILE
+for name in NOD_AUTH_TOKEN NOD_VAULT_KEY NOD_POSTGRES_PASSWORD DATABASE_URL; do
+  test -z "${!name-}" || fail 'Unset shell secret/database overrides; keep the existing installation .env.'
+done
+alan-compose config --quiet
+install -d -m 700 /var/lib/alan-deployment
+exec 9>/var/lib/alan-deployment/update.lock
+flock -n 9 || fail 'Another Alan update is already running.'
+
+volumes() {
+  docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{printf "%s=%s\n" .Destination .Name}}{{end}}{{end}}' "$1" | LC_ALL=C sort
+}
+
+runtime_start() {
+  alan-compose up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 browser workspace
+}
+
+server_replace() {
+  alan-compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 180 server
+}
+
+image_tag() {
+  python3 - "$STATE" "$1" <<'PY'
+from pathlib import Path
+import os, re, sys, tempfile
+state = Path(sys.argv[1])
+mode = sys.argv[2]
+snapshot = Path(state.joinpath('snapshot').read_text().strip())
+saved = snapshot.joinpath('.env').read_bytes()
+p = Path('/opt/alan/current/deployment/self-host/.env')
+current = p.read_bytes()
+pattern = rb'(?m)^NOD_IMAGE_TAG=[^\r\n]*'
+assert len(re.findall(pattern, saved)) == len(re.findall(pattern, current)) == 1, 'Expected one existing image-tag setting.'
+if mode == 'verify':
+    assert re.sub(pattern, b'', saved) == re.sub(pattern, b'', current), 'Non-tag configuration differs from the snapshot.'
+    expected = b'NOD_IMAGE_TAG=' + state.joinpath('target-source').read_text().strip().encode()
+    assert re.findall(pattern, current) == [expected], 'The target image tag is not configured.'
+else:
+    if mode == 'apply':
+        assert current == saved, 'Configuration changed after the snapshot.'
+        tag = b'NOD_IMAGE_TAG=' + state.joinpath('target-source').read_text().strip().encode()
+    else:
+        assert mode == 'rollback'
+        tag = re.findall(pattern, saved)[0]
+    updated = re.sub(pattern, lambda _: tag, current)
+    assert re.sub(pattern, b'', current) == re.sub(pattern, b'', updated)
+    fd, name = tempfile.mkstemp(prefix='.env.pr6-', dir=p.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            output.write(updated)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, p)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print('Existing configuration retained; only its image tag was changed.')
+PY
+}
+
+verify() {
+  STAGE=verify
+  test "$(git -C "$ACTIVE" rev-parse HEAD)" = "$TARGET"
+  image_tag verify
+  server=$(alan-compose ps --quiet server)
+  test -n "$server"
+  test "$(docker inspect --format '{{.Image}}' "$server")" = "$(cat "$STATE/new-server.image")"
+  test "$(docker inspect --format '{{.State.Health.Status}}' "$server")" = healthy
+  for service in browser workspace postgres runtime workspace-network; do
+    test "$(alan-compose ps --quiet "$service")" = "$(cat "$STATE/$service.container")"
+  done
+  volumes "$server" > "$STATE/server-volumes.after"
+  cmp "$STATE/server-volumes.before" "$STATE/server-volumes.after"
+  public=$(cat "$STATE/public-url")
+  authority=$(python3 - "$public" <<'PY'
+import re, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+assert u.scheme == 'https' and re.fullmatch(r'[A-Za-z0-9.-]+(?::443)?', u.netloc)
+assert not u.username and not u.password and u.path in ('', '/') and not u.query and not u.fragment
+print(u.netloc)
+PY
+)
+  test "$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --header "Host: $authority" http://127.0.0.1:4310/api/session)" = 401
+  test "$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' "${public%/}/api/session")" = 401
+  printf 'Verified target %s; existing non-tag configuration, runtime containers and server volumes retained.\n' "$TARGET"
+}
+
+case "$MODE" in
+  diagnostics)
+    STAGE=diagnostics
+    alan-compose logs --since 10m --no-color --no-log-prefix server 2>&1 | python3 -c '
+import json, sys
+allowed = {
+ "photon_inbound_rejected": {"envelope", "event", "message_id", "direction", "platform", "sender", "owner", "space", "line", "direct_message", "timestamp", "content", "empty_content", "signature", "json", "native_lookup", "native_not_found", "native_message_id", "native_flags", "native_chat", "native_sender", "native_line"},
+ "channel_inbound_dropped": {"invalid_message", "channel_inactive", "not_linked", "receipt_identity"}
+}
+for line in sys.stdin:
+ try:
+  value = json.loads(line)
+ except (ValueError, TypeError):
+  continue
+ if not isinstance(value, dict):
+  continue
+ event, code = value.get("event"), value.get("code")
+ if isinstance(event, str) and isinstance(code, str) and code in allowed.get(event, set()):
+  print(json.dumps({"event": event, "code": code}))
+'
+    exit 0 ;;
+  verify) verify; exit 0 ;;
+  rollback)
+    STAGE=rollback
+    test "$(cat "$STATE/old-source")" = "$OLD"
+    current=$(git -C "$ACTIVE" rev-parse HEAD)
+    test "$current" = "$OLD" || test "$current" = "$TARGET"
+    test -z "$(git -C "$ACTIVE" status --porcelain --untracked-files=no)"
+    alan-compose stop server
+    git -C "$ACTIVE" checkout --detach "$OLD"
+    if test -f "$STATE/snapshot"; then image_tag rollback; fi
+    alan-compose config --quiet
+    runtime_start
+    server_replace
+    test "$(docker inspect --format '{{.Image}}' "$(alan-compose ps --quiet server)")" = "$(cat "$STATE/server.image")"
+    volumes "$(alan-compose ps --quiet server)" > "$STATE/server-volumes.rollback"
+    cmp "$STATE/server-volumes.before" "$STATE/server-volumes.rollback"
+    printf 'Old server restored on the current data volumes; no database or conversation restore was performed.\n'
+    exit 0 ;;
+  update) ;;
+  *) fail 'Use update, verify, rollback or diagnostics.' ;;
+esac
+
+if test -f "$STATE/completed"; then verify; exit 0; fi
+test "$(git -C "$ACTIVE" rev-parse HEAD)" = "$OLD"
+test -z "$(git -C "$ACTIVE" status --porcelain --untracked-files=no)"
+test "$(alan-compose port server 4310)" = 127.0.0.1:4310
+test ! -f "$STATE/snapshot" || fail 'An earlier attempt reached maintenance. Use verify or rollback before starting another update.'
+install -d -m 700 "$STATE"
+printf '%s\n' "$OLD" > "$STATE/old-source"
+printf '%s\n' "$TARGET" > "$STATE/target-source"
+for service in server browser workspace postgres runtime workspace-network; do
+  container=$(alan-compose ps --quiet "$service")
+  test -n "$container"
+  if test -f "$STATE/$service.container"; then
+    test "$(cat "$STATE/$service.container")" = "$container"
+  else
+    printf '%s\n' "$container" > "$STATE/$service.container"
+    docker inspect --format '{{.Image}}' "$container" > "$STATE/$service.image"
+  fi
+done
+for service in server browser workspace; do
+  test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$(cat "$STATE/$service.image")")" = linux/amd64
+done
+volumes "$(cat "$STATE/server.container")" > "$STATE/server-volumes.before"
+alan-compose exec -T server node -e 'process.stdout.write(process.env.NOD_PUBLIC_URL ?? "")' > "$STATE/public-url"
+test -s "$STATE/public-url"
+df -h /opt/alan /var/backups/alan
+docker system df
+
+STAGE=build
+git -C "$ACTIVE" fetch origin main:refs/remotes/origin/main
+git -C "$ACTIVE" merge-base --is-ancestor "$TARGET" origin/main
+if test -e "$BUILD"; then
+  test "$(git -C "$BUILD" rev-parse HEAD)" = "$TARGET"
+  test -z "$(git -C "$BUILD" status --porcelain --untracked-files=no)"
+else
+  git -C "$ACTIVE" worktree add --detach "$BUILD" "$TARGET"
+fi
+if test -f "$STATE/prepared"; then
+  test "$(docker image inspect --format '{{.Id}}' "nod-server:$TARGET")" = "$(cat "$STATE/new-server.image")"
+else
+  docker buildx build --load --platform linux/amd64 --progress plain --file "$BUILD/deployment/self-host/Dockerfile" --tag "nod-server:$TARGET" "$BUILD"
+  test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "nod-server:$TARGET")" = linux/amd64
+  docker image inspect --format '{{.Id}}' "nod-server:$TARGET" > "$STATE/new-server.image"
+  touch "$STATE/prepared"
+fi
+for service in browser workspace; do
+  docker image tag "$(cat "$STATE/$service.image")" "nod-$service:$TARGET"
+  test "$(docker image inspect --format '{{.Id}}' "nod-$service:$TARGET")" = "$(cat "$STATE/$service.image")"
+done
+
+test "$(readlink -f /opt/alan/current)" = "$ACTIVE"
+STAGE=snapshot
+alan-compose stop server browser workspace
+if ! alan-snapshot; then
+  alan-compose up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 browser workspace server
+  fail 'Snapshot failed; unchanged old containers were restarted. Do not continue without a complete backup.'
+fi
+snapshot=$(cat /var/lib/alan-deployment/last-snapshot)
+test -f "$snapshot/complete"
+test "$(cat "$snapshot/source-commit")" = "$OLD"
+printf '%s\n' "$snapshot" > "$STATE/snapshot"
+STAGE=replace
+git -C "$ACTIVE" checkout --detach "$TARGET"
+image_tag apply
+alan-compose config --quiet
+runtime_start
+server_replace
+verify
+touch "$STATE/completed"
+alan-compose ps
+printf 'Update complete. Check history, settings and saved connections in the web interface; send one fresh owner iMessage. Resume only the work you deliberately paused.\n'
