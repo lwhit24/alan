@@ -146,6 +146,17 @@ export async function photonFixture() {
       },
     },
   });
+  const stableBody = (content?: unknown) => {
+    const value = spectrumBody(content);
+    return {
+      ...value,
+      space: { ...value.message.space, platform: 'imessage' },
+      message: {
+        ...value.message,
+        space: { ...value.message.space, platform: 'imessage' },
+      },
+    };
+  };
   const request = (
     value: unknown = body(),
     timestamp = String(now / 1000),
@@ -171,6 +182,7 @@ export async function photonFixture() {
     calls,
     body,
     spectrumBody,
+    stableBody,
     request,
     incoming,
     client,

@@ -22,9 +22,10 @@ const nativeId = z
   .min(1)
   .max(512)
   .regex(/^[A-Za-z0-9_.:;@/+%=-]+$/);
+const webhookPlatform = z.enum(['iMessage', 'imessage']).transform(() => 'iMessage' as const);
 const space = z.object({
   id: z.string().min(1).max(512),
-  platform: z.literal('iMessage').optional(),
+  platform: webhookPlatform.optional(),
   type: z.literal('dm').optional(),
   phone: z.string().max(254).optional(),
 });
@@ -33,9 +34,9 @@ const envelope = z.object({
   space: space.optional(),
   message: z.object({
     id: nativeId,
-    platform: z.literal('iMessage').optional(),
+    platform: webhookPlatform.optional(),
     direction: z.literal('inbound').optional(),
-    sender: z.object({ id: photonHandle, platform: z.literal('iMessage').optional() }),
+    sender: z.object({ id: photonHandle, platform: webhookPlatform.optional() }),
     timestamp: z.string().max(100).optional(),
     content: z.unknown(),
     space: space.partial({ id: true }).optional(),
