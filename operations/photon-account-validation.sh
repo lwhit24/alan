@@ -7,7 +7,9 @@ STATE=/var/lib/alan-deployment/photon-account-validation-v1
 NAME=alan-photon-account-validation
 stopped=false
 scratch=
+mode=${1:-run}
 fail(){ printf '%s\n' "$1" >&2; exit 1; }
+case "$mode" in run|check) ;; *) fail 'Use run or check.' ;; esac
 test "$(id -u)" = 0
 test "$(git -C /opt/alan/current rev-parse HEAD)" = "$OLD"
 test -z "$(git -C /opt/alan/current status --porcelain --untracked-files=no)"
@@ -16,26 +18,42 @@ for key in NOD_AUTH_TOKEN NOD_VAULT_KEY NOD_POSTGRES_PASSWORD DATABASE_URL; do
   test -z "${!key-}" || fail 'Unset shell credential overrides; retain the installation configuration.'
 done
 unset NOD_IMAGE_TAG NOD_ENV_FILE COMPOSE_PROJECT_NAME
+compose_version=$(alan-compose version --short)
+test "${compose_version#v}" = 5.8.1 || fail 'This helper requires the reviewed Docker Compose 5.8.1 CLI.'
 alan-compose config --quiet
-install -d -m 700 /var/lib/alan-deployment
-exec 9>/var/lib/alan-deployment/update.lock
+if test "$mode" = check; then
+  test -f /var/lib/alan-deployment/update.lock || fail 'Existing maintenance lock is missing; check refused.'
+  exec 9</var/lib/alan-deployment/update.lock
+else
+  install -d -m 700 /var/lib/alan-deployment
+  exec 9>/var/lib/alan-deployment/update.lock
+fi
 flock -n 9 || fail 'Another maintenance operation is running.'
-test ! -e "$STATE/attempt.json" || fail 'A validation attempt already exists. Do not replay uncertain operations; review the saved results first.'
+test ! -e "$STATE/attempt.json" && test ! -L "$STATE/attempt.json" || fail 'A validation attempt already exists. Do not replay uncertain operations; review the saved results first.'
 test -z "$(docker ps -aq --filter name=^/$NAME$)" || fail 'A validation container already exists.'
 test "$(alan-compose port server 4310)" = 127.0.0.1:4310
 server=$(alan-compose ps --quiet server)
 test -n "$server"
 test "$(alan-compose exec -T server id -u)" = 1000
 image=$(docker inspect --format '{{.Image}}' "$server")
+[[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || fail 'The original server image ID is invalid.'
+test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image" || fail 'The original image is not available locally.'
 alan-compose exec -T server node --input-type=module <<'JS'
 import pg from 'pg';
-const p=new pg.Pool({connectionString:process.env.DATABASE_URL,query_timeout:5000,connectionTimeoutMillis:5000});
+const p=new pg.Pool({connectionString:process.env.DATABASE_URL,max:1,query_timeout:5000,connectionTimeoutMillis:5000});
+let client;
 try {
-  const r=await p.query("SELECT 1 FROM turns WHERE owner_id='local-development' AND status IN ('queued','running','waiting') LIMIT 1");
-  if(r.rowCount){console.error('Pause monitoring/schedules and Stop active or waiting work before validation.');process.exitCode=1;}
-} catch { console.error('Validation preflight could not check active work.');process.exitCode=1; }
-finally {await p.end();}
+  client=await p.connect();
+  await client.query('BEGIN READ ONLY');
+  const work=await client.query("SELECT EXISTS(SELECT 1 FROM turns WHERE owner_id='local-development' AND status IN ('queued','running','waiting')) AS present");
+  const claim=await client.query("SELECT EXISTS(SELECT 1 FROM channel_inbox WHERE owner_id='local-development' AND provider='imessage' AND state='discarded' AND text='' AND receipt IS NULL AND channel IS NULL AND message_id IS NULL AND turn_id IS NULL) AS present");
+  const active=work.rows[0].present,possibleClaim=claim.rows[0].present;
+  console.info(JSON.stringify({event:'photon_validation_preflight',compose:'5.8.1',journal:'absent',diagnostic_container:'absent',active_work:active,possible_prior_claim:possibleClaim,retry_permitted:!active&&!possibleClaim}));
+  if(active||possibleClaim) process.exitCode=1;
+} catch { console.error('Validation database preflight failed; another attempt is not permitted.');process.exitCode=1; }
+finally {if(client){await client.query('ROLLBACK').catch(()=>{});client.release();}await p.end();}
 JS
+if test "$mode" = check; then exit 0; fi
 scratch=$(mktemp -d)
 chmod 755 "$scratch"
 cleanup(){
@@ -52,7 +70,7 @@ cleanup(){
     fi
   fi
   test -z "$scratch" || rm -rf -- "$scratch"
-  printf 'Validation finished; no images, source checkout, configuration or volumes were replaced. Private attempt state is retained.\n'
+  printf 'Validation ended; no application images or production configuration were changed. Existing safeguards were retained.\n'
   exit "$result"
 }
 trap cleanup EXIT
@@ -187,14 +205,32 @@ p.write_text(s)
 PY
 chmod 644 "$scratch/sdk.js"
 install -d -m 700 -o 1000 -g 1000 "$STATE"
+cat > "$scratch/no-build.yaml" <<YAML
+services:
+  server:
+    build: !reset null
+    image: "$image"
+    pull_policy: never
+YAML
+alan-compose --file "$scratch/no-build.yaml" config --format json | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["services"]["server"]
+assert "build" not in s, "The probe service still has a build definition."
+assert s["pull_policy"] == "never", "The probe pull policy is not never."
+assert s["image"] == sys.argv[1], "The probe image does not match the original image ID."
+' "$image"
+run_options=(-T --rm --no-deps --pull never --name "$NAME" --service-ports
+  -v "$STATE:/validation" -v "$scratch/probe.mts:/app/photon-validation.mts:ro"
+  -v "$scratch/index.ts:/app/src/providers/photon/index.ts:ro"
+  -v "$scratch/client.ts:/app/src/providers/photon/client.ts:ro"
+  -v "$scratch/config.ts:/app/src/providers/photon/config.ts:ro"
+  -v "$scratch/failure-log.ts:/app/src/ports/failure-log.ts:ro"
+  -v "$scratch/sdk.js:/app/node_modules/@photon-ai/advanced-imessage/dist/index.js:ro"
+  --entrypoint node)
+alan-compose --file "$scratch/no-build.yaml" run "${run_options[@]}" --help >/dev/null
+alan-compose up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 --help >/dev/null
 printf 'Stopping the normal server for a bounded diagnostic maintenance window. Wait for the ready message before sending one text iMessage.\n'
 stopped=true
 alan-compose stop server
-timeout --signal=TERM --kill-after=5s 135s alan-compose run -T --rm --no-deps --no-build --pull never --name "$NAME" --service-ports \
-  -v "$STATE:/validation" -v "$scratch/probe.mts:/app/photon-validation.mts:ro" \
-  -v "$scratch/index.ts:/app/src/providers/photon/index.ts:ro" \
-  -v "$scratch/client.ts:/app/src/providers/photon/client.ts:ro" \
-  -v "$scratch/config.ts:/app/src/providers/photon/config.ts:ro" \
-  -v "$scratch/failure-log.ts:/app/src/ports/failure-log.ts:ro" \
-  -v "$scratch/sdk.js:/app/node_modules/@photon-ai/advanced-imessage/dist/index.js:ro" \
-  --entrypoint node server --import tsx /app/photon-validation.mts
+test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
+timeout --signal=TERM --kill-after=5s 135s alan-compose --file "$scratch/no-build.yaml" run "${run_options[@]}" server --import tsx /app/photon-validation.mts
