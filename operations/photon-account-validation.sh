@@ -58,6 +58,7 @@ cleanup(){
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 curl -fsS --max-time 30 "https://raw.githubusercontent.com/lwhit24/alan/$APP/src/providers/photon/index.ts" -o "$scratch/index.ts"
 printf '%s  %s\n' bf13f76043194e8f72b058cec6d13841c309bea6b9ba3f87c47ef399ac99263c "$scratch/index.ts" | sha256sum -c --status
 curl -fsS --max-time 30 "https://raw.githubusercontent.com/lwhit24/alan/$APP/src/providers/photon/client.ts" -o "$scratch/client.ts"
@@ -106,6 +107,7 @@ async function stop(code:number) {
 }
 const deadline=setTimeout(()=>{void stop(2)},120000);
 process.once('SIGTERM',()=>{void stop(2)});
+process.once('SIGINT',()=>{void stop(2)});
 try {
   await save();
   const active = await pool.query("SELECT 1 FROM turns WHERE owner_id='local-development' AND status IN ('queued','running','waiting') LIMIT 1");
@@ -154,7 +156,8 @@ try {
           results[operation]='accepted';await save();report(operation==='received'?'tapback':operation,'accepted',beginning);
         }
         await stop(0);clearTimeout(deadline);
-      } catch {
+      } catch (cause) {
+        if(cause instanceof Error && ['stale_native_message','deadline'].includes(cause.message)) console.info(JSON.stringify({event:'photon_validation_result',operation:'receipt',outcome:'refused',category:cause.message,durationMs:0}));
         if(!response.headersSent) response.writeHead(503).end();
         results.failure='stopped_without_retry';await save().catch(()=>{});
         report('validation','stopped_without_retry',performance.now());
@@ -185,8 +188,8 @@ PY
 chmod 644 "$scratch/sdk.js"
 install -d -m 700 -o 1000 -g 1000 "$STATE"
 printf 'Stopping the normal server for a bounded diagnostic maintenance window. Wait for the ready message before sending one text iMessage.\n'
-alan-compose stop server
 stopped=true
+alan-compose stop server
 timeout --signal=TERM --kill-after=5s 135s alan-compose run -T --rm --no-deps --no-build --pull never --name "$NAME" --service-ports \
   -v "$STATE:/validation" -v "$scratch/probe.mts:/app/photon-validation.mts:ro" \
   -v "$scratch/index.ts:/app/src/providers/photon/index.ts:ro" \
