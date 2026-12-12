@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-export async function photonFixture() {
+export async function photonFixture(
+  createNative?: (
+    input: import('@photon-ai/advanced-imessage').ClientOptions,
+  ) => import('../../src/providers/photon/client.ts').PhotonNativeClient,
+) {
   const { createPhotonTransport } = await import('../../src/providers/photon/index.ts');
   const { photonEnvironment } = await import('../../src/providers/photon/config.ts');
   const { TypedEventStream } = await import('@photon-ai/advanced-imessage');
@@ -117,7 +121,7 @@ export async function photonFixture() {
     },
     createClient: (input) => {
       options = input;
-      return client;
+      return createNative?.(input) ?? client;
     },
   };
   const transport = createPhotonTransport(photonEnvironment(config), dependencies);

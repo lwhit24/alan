@@ -6495,8 +6495,15 @@ test('Spectrum rejection diagnostics expose fixed validation stages without priv
       'any;-;',
     ])
       assert.equal(serialized.includes(privateField), false, privateField);
-    for (const line of output)
-      assert.deepEqual(Object.keys(JSON.parse(line)).sort(), ['code', 'event']);
+    for (const line of output) {
+      const entry = JSON.parse(line);
+      if (entry.event === 'photon_operation_failed') {
+        assert.deepEqual(Object.keys(entry).sort(), ['category', 'event', 'operation', 'stage']);
+        assert.equal(entry.operation, 'message lookup');
+        assert.equal(entry.category, 'unknown');
+        assert.equal(entry.stage, 'sdk');
+      } else assert.deepEqual(Object.keys(entry).sort(), ['code', 'event']);
+    }
   } finally {
     await f.transport.close();
   }
@@ -6841,10 +6848,10 @@ test('Spectrum acknowledgements use read and persistent Tapbacks, with cold reac
     await f.transport.acknowledge!(message, 'received');
     assert.deepEqual(
       f.calls.filter((call) => call.kind === 'read').map((call) => call.args),
-      [[f.body().space.id]],
+      [[`any;-;${f.config.ownerHandles[0]}`]],
     );
     assert.deepEqual(f.calls.find((call) => call.kind === 'reaction')!.args.slice(0, 4), [
-      f.body().space.id,
+      `any;-;${f.config.ownerHandles[0]}`,
       message.messageId,
       { kind: 'like' },
       true,
@@ -7164,5 +7171,289 @@ test('a stalled Spectrum upload is interrupted without retrying its uncertain wr
   } finally {
     t.mock.timers.reset();
     await f.transport.close();
+  }
+});
+
+test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies and attachment transfers', async () => {
+  const grpc = await import('@grpc/grpc-js');
+  const protobuf = await import('protobufjs');
+  const { createClient } = await import('@photon-ai/advanced-imessage');
+  const { dirname, join } = await import('node:path');
+  const base = join(
+    dirname(fileURLToPath(import.meta.resolve('@photon-ai/advanced-imessage'))),
+    '../proto',
+  );
+  const protobufRoot = new protobuf.default.Root();
+  const originalResolve = protobufRoot.resolvePath;
+  protobufRoot.resolvePath = (origin, target) =>
+    target.startsWith('photon/')
+      ? join(base, target)
+      : originalResolve.call(protobufRoot, origin, target);
+  const root = protobufRoot.loadSync(
+    ['chat_service', 'message_service', 'attachment_service'].map((name) =>
+      join(base, `photon/imessage/v1/${name}.proto`),
+    ),
+  );
+  const server = new grpc.Server();
+  const calls: { method: string; body: Record<string, any>; key?: string }[] = [];
+  let foreign = false;
+  let service = 1;
+  let group = false;
+  let denied = false;
+  let sendError = 0;
+  const attachment = {
+    guid: 'synthetic-file',
+    fileName: 'image.png',
+    mimeType: 'image/png',
+    totalBytes: 4,
+  };
+  const message = (id: string) => ({
+    guid: id,
+    sendErrorCode: sendError,
+    dateCreated: { seconds: 2114424000, nanos: 0 },
+    sender: { address: '+447700900002', service },
+    chatGuids: [
+      group ? 'any;+;synthetic-group' : `any;-;${foreign ? '+447700900099' : '+447700900002'}`,
+    ],
+    destinationCallerId: 'shared',
+    content: { attachments: [attachment] },
+  });
+  for (const serviceName of ['ChatService', 'MessageService', 'AttachmentService']) {
+    const service = root.lookupService(`photon.imessage.v1.${serviceName}`);
+    const definitions: Record<string, import('@grpc/grpc-js').MethodDefinition<any, any>> = {};
+    const handlers: import('@grpc/grpc-js').UntypedServiceImplementation = {};
+    for (const method of service.methodsArray) {
+      if (
+        ![
+          'MarkChatRead',
+          'GetMessage',
+          'SendTextMessage',
+          'SendAttachmentMessage',
+          'SetReaction',
+          'UploadAttachment',
+          'DownloadAttachment',
+        ].includes(method.name)
+      )
+        continue;
+      method.resolve();
+      definitions[method.name] = {
+        path: `/${service.fullName.slice(1)}/${method.name}`,
+        requestStream: Boolean(method.requestStream),
+        responseStream: Boolean(method.responseStream),
+        requestSerialize: (value) =>
+          Buffer.from(
+            method
+              .resolvedRequestType!.encode(method.resolvedRequestType!.fromObject(value))
+              .finish(),
+          ),
+        responseDeserialize: (bytes) =>
+          method.resolvedResponseType!.toObject(method.resolvedResponseType!.decode(bytes)),
+        requestDeserialize: (bytes) =>
+          method.resolvedRequestType!.toObject(method.resolvedRequestType!.decode(bytes), {
+            longs: Number,
+            bytes: Buffer,
+          }),
+        responseSerialize: (value) =>
+          Buffer.from(
+            method
+              .resolvedResponseType!.encode(method.resolvedResponseType!.fromObject(value))
+              .finish(),
+          ),
+      };
+      handlers[method.name] = (call: any, done: any) => {
+        assert.equal(call.metadata.get('authorization')[0], 'Bearer synthetic-rpc-token');
+        const key = call.metadata.get('x-idempotency-key')[0];
+        calls.push({ method: method.name, body: call.request, key });
+        if (call.request.chatGuid) assert.equal(call.request.chatGuid, 'any;-;+447700900002');
+        if (denied) {
+          const metadata = new grpc.Metadata();
+          metadata.set('error-code', 'unauthorized');
+          metadata.set('error-context-private', 'synthetic-private-provider-value');
+          return done({
+            code: grpc.status.PERMISSION_DENIED,
+            details: 'synthetic-private-provider-value',
+            metadata,
+          });
+        }
+        if (method.name === 'GetMessage')
+          return done(null, { message: message(call.request.messageGuid) });
+        if (method.name === 'DownloadAttachment') {
+          call.write({ header: { attachment } });
+          call.write({ primaryChunk: Buffer.from([1, 2, 3, 4]) });
+          call.end();
+          return;
+        }
+        assert.match(key, /^[a-f0-9]{64}$/);
+        if (method.name === 'UploadAttachment') return done(null, { attachment });
+        if (method.name === 'MarkChatRead') return done(null, {});
+        done(null, { message: message('accepted-message') });
+      };
+    }
+    server.addService(definitions, handlers);
+  }
+  const port = await new Promise<number>((resolve, reject) =>
+    server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, port) =>
+      error ? reject(error) : resolve(port),
+    ),
+  );
+  const f = await photonFixture((options) =>
+    createClient({ ...options, address: `127.0.0.1:${port}`, tls: false }),
+  );
+  try {
+    const inbound = await f.incoming({
+      type: 'attachment',
+      id: 'synthetic-file',
+      name: 'image.png',
+      mimeType: 'image/png',
+      size: 4,
+    });
+    await f.transport.validateInbound!(inbound);
+    await f.transport.acknowledge!(inbound, 'read');
+    await f.transport.acknowledge!(inbound, 'received');
+    assert.deepEqual(Buffer.from(await inbound.attachments![0].read()), Buffer.from([1, 2, 3, 4]));
+    const input = {
+      channelId: 'imessage',
+      accountId: inbound.accountId,
+      threadId: inbound.threadId,
+      text: 'Fixed synthetic reply',
+      replyToMessageId: inbound.messageId,
+      idempotencyKey: 'synthetic-output',
+      attachments: [
+        {
+          name: 'image.png',
+          mimeType: 'image/png',
+          size: 4,
+          read: async () => new Uint8Array([1, 2, 3, 4]),
+        },
+      ],
+    };
+    await f.transport.post(input);
+    const read = calls.find((call) => call.method === 'MarkChatRead')!;
+    assert.equal(read.body.chatGuid, 'any;-;+447700900002');
+    const tapback = calls.find((call) => call.method === 'SetReaction')!;
+    assert.equal(tapback.body.target.chatGuid, 'any;-;+447700900002');
+    assert.equal(tapback.body.target.messageGuid, inbound.messageId);
+    assert.equal(tapback.body.isSet, true);
+    assert.equal(typeof tapback.body.reaction.kind, 'number');
+    assert.match(tapback.body.clientMessageId, /^[a-f0-9]{64}$/);
+    assert.equal(
+      calls.find((call) => call.method === 'DownloadAttachment')!.body.attachmentGuid,
+      'synthetic-file',
+    );
+    assert.equal(
+      calls.find((call) => call.method === 'UploadAttachment')!.body.fileName,
+      'image.png',
+    );
+    assert.equal(
+      calls.find((call) => call.method === 'SendAttachmentMessage')!.body.replyTo,
+      undefined,
+    );
+    assert.equal(new Set(calls.filter((call) => call.key).map((call) => call.key)).size, 5);
+    const sent = calls.find((call) => call.method === 'SendTextMessage')!;
+    assert.equal(sent.body.text, input.text);
+    assert.equal(sent.body.replyTo.messageGuid, inbound.messageId);
+    assert.match(sent.body.clientMessageId, /^[a-f0-9]{64}$/);
+    assert.deepEqual(
+      calls.find((call) => call.method === 'UploadAttachment')!.body.data,
+      Buffer.from([1, 2, 3, 4]),
+    );
+    assert.equal(
+      calls.find((call) => call.method === 'SendAttachmentMessage')!.body.attachment.attachmentGuid,
+      'synthetic-file',
+    );
+    await f.transport.post({ ...input, attachments: [], replyToMessageId: undefined });
+    assert.equal(calls.filter((call) => call.method === 'SendTextMessage')[1]!.key, sent.key);
+    const cold = await photonFixture((options) =>
+      createClient({ ...options, address: `127.0.0.1:${port}`, tls: false }),
+    );
+    try {
+      const count = calls.length;
+      await cold.transport.post({
+        ...input,
+        replyToMessageId: undefined,
+        attachments: [],
+        idempotencyKey: 'proactive',
+      });
+      assert.deepEqual(
+        calls.slice(count).map((call) => call.method),
+        ['SendTextMessage'],
+      );
+    } finally {
+      await cold.transport.close();
+    }
+    sendError = 42;
+    const beforeError = calls.length;
+    let accepted = 0;
+    await assert.rejects(
+      f.transport.post({
+        ...input,
+        attachments: [],
+        replyToMessageId: undefined,
+        idempotencyKey: 'native-send-error',
+        onPart: async () => {
+          accepted++;
+        },
+      }),
+      /send error 42/,
+    );
+    assert.equal(accepted, 1);
+    assert.equal(calls.length, beforeError + 1);
+    sendError = 0;
+    foreign = true;
+    const before = calls.filter((call) => call.method === 'DownloadAttachment').length;
+    await assert.rejects(
+      (
+        await f.incoming({
+          type: 'attachment',
+          id: 'synthetic-file',
+          name: 'image.png',
+          mimeType: 'image/png',
+          size: 4,
+        })
+      ).attachments![0].read(),
+      /ownership/,
+    );
+    assert.equal(calls.filter((call) => call.method === 'DownloadAttachment').length, before);
+    foreign = false;
+    service = 2;
+    await assert.rejects(f.transport.validateInbound!(await f.incoming()), /ownership/);
+    service = 1;
+    group = true;
+    await assert.rejects(f.transport.validateInbound!(await f.incoming()), /ownership/);
+    group = false;
+    for (const threadId of [
+      'imessage:synthetic',
+      input.threadId.replace('447700900002', '447700900099'),
+    ]) {
+      const previous = calls.length;
+      await assert.rejects(f.transport.post({ ...input, threadId }));
+      assert.equal(calls.length, previous);
+    }
+    const output: string[] = [];
+    const originalError = console.error;
+    try {
+      console.error = (...values: unknown[]) => {
+        output.push(values.join(' '));
+      };
+      denied = true;
+      const previous = calls.length;
+      await assert.rejects(
+        f.transport.post({ ...input, attachments: [], replyToMessageId: undefined }),
+        /unauthorized/,
+      );
+      assert.equal(calls.length, previous + 1);
+      assert.equal(JSON.stringify(output).includes('synthetic-private-provider-value'), false);
+      const entry = output
+        .map((line) => JSON.parse(line))
+        .find((item) => item.event === 'photon_operation_failed');
+      assert.equal(entry.operation, 'send');
+      assert.equal(entry.category, 'unauthorized');
+      assert.equal(entry.grpcCode, 7);
+    } finally {
+      console.error = originalError;
+    }
+  } finally {
+    await f.transport.close();
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
   }
 });

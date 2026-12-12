@@ -1,0 +1,45 @@
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -15320,13 +15320,13 @@
+ function isMutatingMethod(path) {
+   return MUTATING_METHODS.has(path);
+ }
+-function idempotencyMiddleware() {
++function idempotencyMiddleware(mutationKey) {
+   return async function* idempotencyMw(call, options) {
+     if (call.method.options.idempotencyLevel === "NO_SIDE_EFFECTS" || call.method.options.idempotencyLevel === "IDEMPOTENT" || !isMutatingMethod(call.method.path)) {
+       return yield* call.next(call.request, options);
+     }
+     const metadata = Metadata(options.metadata);
+-    metadata.set("x-idempotency-key", generateIdempotencyKey());
++    metadata.set("x-idempotency-key", mutationKey ? mutationKey(call.method.path) : generateIdempotencyKey());
+     const nextOptions = {
+       ...options,
+       metadata
+@@ -15437,7 +15437,7 @@
+   );
+   let factory = createClientFactory();
+   if (options.autoIdempotency) {
+-    factory = factory.use(idempotencyMiddleware());
++    factory = factory.use(idempotencyMiddleware(options.mutationKey));
+   }
+   if (options.retry) {
+     const retryOpts = options.retry === true ? {} : options.retry;
+@@ -15478,6 +15478,7 @@
+   const clients = createGrpcClients({
+     address: options.address,
+     autoIdempotency: options.autoIdempotency,
++    mutationKey: options.mutationKey,
+     channelOptions: options.channelOptions,
+     retry: options.retry,
+     timeout: options.timeout,
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -763,6 +763,7 @@
+     readonly address: string;
+     /** When `true`, adds an `x-idempotency-key` header to mutating RPCs. */
+     readonly autoIdempotency?: boolean;
++    readonly mutationKey?: (method: string) => string;
+     /**
+      * Extra `@grpc/grpc-js` channel options merged onto (and able to override)
+      * the SDK defaults — including the built-in keepalive settings — for both

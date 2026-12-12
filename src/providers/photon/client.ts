@@ -5,7 +5,14 @@ import {
   type ClientOptions,
 } from '@photon-ai/advanced-imessage';
 import { z } from 'zod';
-import { MessagingConnectionError, MessagingIdentityError } from '../../ports/messaging.ts';
+import { performance } from 'node:perf_hooks';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import {
+  MessagingAttachmentError,
+  MessagingConnectionError,
+  MessagingIdentityError,
+} from '../../ports/messaging.ts';
 import type { PhotonConfiguration } from './config.ts';
 
 export type PhotonNativeClient = {
@@ -33,28 +40,109 @@ const tokens = z.object({
       .max(7 * 86400),
   }),
 });
-export async function photonCall<T>(operation: string, call: () => Promise<T>): Promise<T> {
+const mutation = new AsyncLocalStorage<string>();
+export function photonMutation<T>(key: string, call: () => Promise<T>): Promise<T> {
+  return mutation.run(key, call);
+}
+const operations = new Set([
+  'message lookup',
+  'reply lookup',
+  'reaction lookup',
+  'acknowledgement',
+  'read',
+  'tapback',
+  'send',
+  'reaction',
+  'attachment upload',
+  'attachment download',
+  'token exchange',
+]);
+export async function photonCall<T>(
+  operation: string,
+  call: () => Promise<T>,
+  key?: string,
+): Promise<T> {
+  const started = performance.now();
+  let outcome = 'success';
   try {
-    return await call();
+    return await (key ? photonMutation(key, call) : call());
   } catch (cause) {
-    if (cause instanceof MessagingIdentityError || cause instanceof MessagingConnectionError)
+    outcome = 'failure';
+    const error = cause && typeof cause === 'object' ? (cause as Record<string, unknown>) : {};
+    const code =
+      typeof error.code === 'string' &&
+      [
+        ...Object.values(ErrorCode),
+        'token_http',
+        'token_transport',
+        'token_response',
+        'UNAVAILABLE',
+        'UNAUTHENTICATED',
+        'PERMISSION_DENIED',
+        'RESOURCE_EXHAUSTED',
+        'DEADLINE_EXCEEDED',
+        'NOT_FOUND',
+      ].includes(error.code as ErrorCode)
+        ? error.code
+        : 'unknown';
+    const grpcCode =
+      Number.isInteger(error.grpcCode) &&
+      Number(error.grpcCode) >= 0 &&
+      Number(error.grpcCode) <= 16
+        ? error.grpcCode
+        : undefined;
+    const context =
+      error.context && typeof error.context === 'object'
+        ? (error.context as Record<string, unknown>)
+        : {};
+    console.error(
+      JSON.stringify({
+        event: 'photon_operation_failed',
+        operation: operations.has(operation) ? operation : 'unknown',
+        stage:
+          cause instanceof MessagingIdentityError
+            ? 'ownership'
+            : operation === 'token exchange'
+              ? 'token'
+              : code === 'invalidArgument' && context.field === 'chat' && !error.cause
+                ? 'sdk_validation'
+                : [4, 14].includes(Number(grpcCode))
+                  ? 'transport'
+                  : error.cause && typeof error.cause === 'object' && 'code' in error.cause
+                    ? 'rpc'
+                    : error.cause
+                      ? 'sdk_response'
+                      : 'sdk',
+        category: code,
+        grpcCode,
+        httpStatus:
+          typeof error.status === 'number' &&
+          Number.isInteger(error.status) &&
+          error.status >= 100 &&
+          error.status <= 599
+            ? error.status
+            : undefined,
+        field: context.field === 'chat' ? 'chat' : undefined,
+      }),
+    );
+    if (
+      cause instanceof MessagingAttachmentError ||
+      cause instanceof MessagingIdentityError ||
+      cause instanceof MessagingConnectionError
+    )
       throw cause;
-    const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : undefined;
-    const detail =
-      (typeof code === 'string' &&
-        [
-          ...Object.values(ErrorCode),
-          'UNAVAILABLE',
-          'UNAUTHENTICATED',
-          'PERMISSION_DENIED',
-          'RESOURCE_EXHAUSTED',
-          'DEADLINE_EXCEEDED',
-          'NOT_FOUND',
-        ].includes(code)) ||
-      (typeof code === 'number' && Number.isSafeInteger(code))
-        ? ` (${code})`
-        : '';
-    throw new MessagingConnectionError(`Spectrum ${operation} failed${detail}.`);
+    throw new MessagingConnectionError(
+      `Spectrum ${operations.has(operation) ? operation : 'operation'} failed (${code}).`,
+    );
+  } finally {
+    console.info(
+      JSON.stringify({
+        event: 'photon_operation_timing',
+        operation: operations.has(operation) ? operation : 'unknown',
+        outcome,
+        durationMs: Math.min(120_000, Math.max(0, Math.round(performance.now() - started))),
+      }),
+    );
   }
 }
 export function createPhotonClient(config: PhotonConfiguration, options: PhotonClientOptions = {}) {
@@ -67,7 +155,7 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
   async function token() {
     if (closed) throw new MessagingConnectionError('Spectrum connection is closed.');
     if (saved && now() < saved.refreshAt && saved.expires - now() > 1000) return saved.token;
-    refreshing ??= (async () => {
+    refreshing ??= photonCall('token exchange', async () => {
       let response: Response;
       try {
         response = await request(
@@ -82,14 +170,20 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
           },
         );
       } catch {
-        throw new MessagingConnectionError(
-          'Spectrum token exchange could not reach the service within 15 seconds.',
+        throw Object.assign(
+          new MessagingConnectionError(
+            'Spectrum token exchange could not reach the service within 15 seconds.',
+          ),
+          { code: 'token_transport' },
         );
       }
       if (!response.ok) {
         await response.body?.cancel();
-        throw new MessagingConnectionError(
-          `Spectrum token exchange failed with HTTP ${response.status}.`,
+        throw Object.assign(
+          new MessagingConnectionError(
+            `Spectrum token exchange failed with HTTP ${response.status}.`,
+          ),
+          { code: 'token_http', status: response.status },
         );
       }
       const reader = response.body?.getReader();
@@ -123,7 +217,7 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
         refreshAt: now() + parsed.data.expiresIn * 800,
       };
       return saved.token;
-    })().finally(() => {
+    }).finally(() => {
       refreshing = undefined;
     });
     return refreshing;
@@ -139,7 +233,14 @@ export function createPhotonClient(config: PhotonConfiguration, options: PhotonC
         token,
         timeout: 5000,
         retry: false,
-        autoIdempotency: false,
+        autoIdempotency: true,
+        mutationKey: (method: string) => {
+          const key = mutation.getStore();
+          if (!key) throw new MessagingConnectionError('Spectrum mutation identity is missing.');
+          return createHash('sha256')
+            .update(JSON.stringify([key, method]))
+            .digest('hex');
+        },
       });
       return client;
     },

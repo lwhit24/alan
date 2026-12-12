@@ -32,6 +32,9 @@ patchedDependencies:
   '@earendil-works/pi-coding-agent@1.7.0':
     hash: 5919936c043593969893cf5d65cfdb4ee43c5653ea3b3e1eaaa2bb99ebe28406
     path: patches/@earendil-works__pi-coding-agent@1.7.0.patch
+  '@photon-ai/advanced-imessage@1.0.0':
+    hash: aaef44616e9c70e90ec2f7c0f4a30fd41dde5cd279918306f8e76da664c24de5
+    path: patches/@photon-ai__advanced-imessage@1.0.0.patch
   '@whiskeysockets/baileys@7.0.0':
     hash: cb1839e7bac5c2ef2628bf4047f4cdb60196ea8c58b66eaf9b30f1adaccf0b50
     path: patches/@whiskeysockets__baileys@7.0.0.patch
@@ -102,7 +105,7 @@ importers:
         version: 0.3.0(@types/node@24.19.2)
       '@photon-ai/advanced-imessage':
         specifier: 1.0.0
-        version: 1.0.0
+        version: 1.0.0(patch_hash=aaef44616e9c70e90ec2f7c0f4a30fd41dde5cd279918306f8e76da664c24de5)
       '@photon-ai/chat-adapter-imessage':
         specifier: 3.2.1
         version: 3.2.1(chat@4.45.0(zod@4.6.7))(typescript@6.0.3)(zod@4.6.7)
@@ -6484,7 +6487,7 @@ snapshots:
     transitivePeerDependencies:
       - '@types/node'
 
-  '@photon-ai/advanced-imessage@1.0.0':
+  '@photon-ai/advanced-imessage@1.0.0(patch_hash=aaef44616e9c70e90ec2f7c0f4a30fd41dde5cd279918306f8e76da664c24de5)':
     dependencies:
       '@bufbuild/protobuf': 2.17.0
       '@grpc/grpc-js': 1.14.7
@@ -6926,7 +6929,7 @@ snapshots:
 
   '@spectrum-ts/imessage@10.0.0(@spectrum-ts/core@10.0.0(typescript@6.0.3))(typescript@6.0.3)':
     dependencies:
-      '@photon-ai/advanced-imessage': 1.0.0
+      '@photon-ai/advanced-imessage': 1.0.0(patch_hash=aaef44616e9c70e90ec2f7c0f4a30fd41dde5cd279918306f8e76da664c24de5)
       '@photon-ai/otel': 3.10.0
       '@spectrum-ts/core': 10.0.0(typescript@6.0.3)
       lru-cache: 11.5.3

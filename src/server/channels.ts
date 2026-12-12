@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { classifyVerificationReply, securityCodeIn } from '../shared/verification-code.ts';
 import { isMessageReaction } from '../shared/emoji.ts';
 import { transaction } from './transaction.ts';
-import { logFailure, logRepeatedFailure } from './failure-log.ts';
+import { channelTiming, logFailure, logRepeatedFailure } from './failure-log.ts';
 import { languageText } from './communication.ts';
 import { ChannelMediaFailure, type ChannelMedia } from './channel-media.ts';
 import type { WorkAdmission } from './work-admission.ts';
@@ -581,6 +581,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
   }
 
   async function accept(message: InboundMessage, channelId: string) {
+    const intakeStarted = performance.now();
     if (message.receipt) {
       const parsed = messageSchema.safeParse(message);
       const identity = {
@@ -632,6 +633,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           ],
         );
       }, pool);
+      channelTiming(channelId, 'durable_intake', performance.now() - intakeStarted);
       return;
     }
     if (!message.attachments?.length) return acceptMessage(message, channelId);
@@ -1644,6 +1646,16 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
     );
     const row = result.rows[0];
     if (!row) return false;
+    if (row.provider === 'imessage') {
+      try {
+        const timing = await pool.query(
+          `SELECT COALESCE(sum(CASE WHEN jsonb_typeof(details->'durationMs')='number' THEN GREATEST(0,LEAST(86400000,(details->>'durationMs')::numeric)) ELSE 0 END),0) AS duration FROM model_usage
+           WHERE turn_id=(SELECT turn_id FROM messages WHERE id=$1 AND owner_id=$2) AND owner_id=$2`,
+          [row.message_id, ownerId],
+        );
+        channelTiming('imessage', 'model_execution', Number(timing.rows[0]?.duration));
+      } catch {}
+    }
     const block = (
       reason: string,
       state: 'preparing' | 'sending' = 'preparing',
@@ -1829,7 +1841,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
         row.provider === 'telegram' && !approval
           ? await pendingTelegramInteraction(pool, row.message_id)
           : undefined;
-      const post = (database: Pool | PoolClient) => {
+      const post = async (database: Pool | PoolClient) => {
         const input = {
           ...(target
             ? {
@@ -1904,7 +1916,12 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
             : {}),
         };
         postStarted = true;
-        return transport.post(input);
+        const outboundStarted = performance.now();
+        try {
+          return await transport.post(input);
+        } finally {
+          channelTiming(row.provider, 'outbound', performance.now() - outboundStarted);
+        }
       };
       const sent = (await options.isRetirableScheduleConfirmation?.(row.message_id))
         ? await transaction(async (client) => {
@@ -2393,6 +2410,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           !channels.some((channel) => channel.id === channelId && channel.status === 'configured')
         )
           return reply.code(404).send({ error: 'Channel is not configured.' });
+        const webhookStarted = performance.now();
         const currentTransport = transport;
         const result = await currentTransport.receive({
           channelId,
@@ -2401,6 +2419,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
           query: request.query,
           body: Buffer.isBuffer(request.body) ? request.body : new Uint8Array(),
         });
+        channelTiming(channelId, 'webhook', performance.now() - webhookStarted);
         if (replacing || currentTransport !== transport)
           return reply.code(503).send({ error: 'Channel configuration changed. Try again.' });
         if (result.status >= 200 && result.status < 300) {

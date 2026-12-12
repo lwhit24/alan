@@ -295,3 +295,11 @@ Before relying on this channel for important notifications, test your real share
 - [Memory](/use/memory/)
 - [Vault and saved logins](/trust/vault/)
 - [Your data and privacy](/trust/privacy/)
+
+### Spectrum native operations and diagnostics
+
+Alan keeps its stored iMessage thread identities separate from the native SDK's `any;-;` direct-chat arguments. Conversion happens only after owner, sending-line and direct-message checks. Native message ownership and the `iMessage` service checks also apply to replies and attachment retrieval.
+
+Spectrum mutations use operation-specific idempotency metadata in addition to send payload identities. The pinned SDK has a small metadata callback patch; automatic write retries remain disabled. A timeout or interrupted send remains uncertain and must not be replayed automatically.
+
+Server logs identify failed Photon operations with bounded operation, stage, category and gRPC status fields. They omit raw error messages, message bodies, handles, credentials and provider metadata. Timing events cover webhook parsing and signature verification, durable inbox insertion, native operations, recorded model request durations and outbound delivery. Model timings sum recorded request durations; they do not include tool execution or the complete turn. A timing event does not prove delivery to a recipient's device.

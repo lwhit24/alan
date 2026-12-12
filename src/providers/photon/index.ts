@@ -1,3 +1,4 @@
+import { channelTiming } from '../../ports/failure-log.ts';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { iMessageAdapter, iMessageFormatConverter } from '@photon-ai/chat-adapter-imessage';
 import {
@@ -10,6 +11,7 @@ import { splitChannelText } from '../../shared/text.ts';
 import { z } from 'zod';
 import {
   MessagingAttachmentError,
+  MessagingConnectionError,
   MessagingIdentityError,
   type InboundMessage,
   type MessagingTransport,
@@ -148,7 +150,7 @@ export function createPhotonTransport(
     const peer = photonHandle.safeParse(value.chatGuid.slice('iMessage;-;'.length));
     if (!peer.success || !config.ownerHandles.includes(peer.data))
       throw new Error('The iMessage peer is not an authorised owner.');
-    return { guid: value.chatGuid, peer: peer.data };
+    return { guid: `any;-;${peer.data}`, peer: peer.data };
   }
   function active(input: { channelId: string; accountId: string; threadId: string }) {
     if (closed || input.channelId !== 'imessage' || input.accountId !== accountId)
@@ -284,7 +286,7 @@ export function createPhotonTransport(
       if (c.type === 'attachment' || c.type === 'voice') {
         const attachment = file.parse(c);
         if (attachments.length >= 10)
-          throw new Error('Spectrum attachment count exceeds the limit.');
+          throw new MessagingConnectionError('Spectrum attachment count exceeds the limit.');
         if (attachment.type === 'voice' && !attachment.mimeType.startsWith('audio/'))
           throw new Error('Spectrum voice content is not audio.');
         attachments.push(attachment);
@@ -325,64 +327,70 @@ export function createPhotonTransport(
         mimeType: attachment.mimeType,
         size: attachment.size ?? 0,
         voice: attachment.type === 'voice',
-        read: async (signal) => {
-          const deadline = AbortSignal.any([
-            ...(signal ? [signal] : []),
-            AbortSignal.timeout(30_000),
-          ]);
-          deadline.throwIfAborted();
-          const source = await owned(message);
-          deadline.throwIfAborted();
-          const files = source.content.attachments.filter((item) => !item.isHidden);
-          const actual = attachment.id
-            ? files.find((item) => item.guid === attachment.id)
-            : files[index];
-          if (
-            !actual ||
-            actual.isOutgoing ||
-            actual.mimeType !== attachment.mimeType ||
-            (attachment.size && actual.totalBytes !== attachment.size) ||
-            (attachment.name && actual.fileName !== attachment.name)
-          )
-            throw new Error('Spectrum attachment ownership or metadata changed.');
-          if (actual.totalBytes > limit) throw new MessagingAttachmentError(limit);
-          const downloadClient = await connection.get();
-          deadline.throwIfAborted();
-          const stream = downloadClient.attachments.downloadStream(actual.guid);
-          const abort = () => {
-            void stream.close();
-          };
-          deadline.addEventListener('abort', abort, { once: true });
-          const bytes: Uint8Array[] = [];
-          let size = 0;
-          let header = false;
-          try {
-            for await (const frame of stream) {
-              deadline.throwIfAborted();
-              if (frame.type === 'header') {
-                if (
-                  header ||
-                  frame.info.guid !== actual.guid ||
-                  frame.info.totalBytes !== actual.totalBytes
-                )
-                  throw new Error('Spectrum attachment stream metadata changed.');
-                header = true;
-              } else if (frame.type === 'primaryChunk') {
-                if (!header) throw new Error('Spectrum attachment stream has no header.');
-                size += frame.data.length;
-                if (size > limit) throw new MessagingAttachmentError(limit);
-                bytes.push(frame.data);
-              }
-            }
+        read: async (signal) =>
+          photonCall('attachment download', async () => {
+            const deadline = AbortSignal.any([
+              ...(signal ? [signal] : []),
+              AbortSignal.timeout(30_000),
+            ]);
             deadline.throwIfAborted();
-            if (!header || !size || size !== actual.totalBytes)
-              throw new Error('Spectrum attachment stream was truncated.');
-            return Buffer.concat(bytes);
-          } finally {
-            deadline.removeEventListener('abort', abort);
-            await stream.close();
-          }
-        },
+            const source = await owned(message);
+            deadline.throwIfAborted();
+            const files = source.content.attachments.filter((item) => !item.isHidden);
+            const actual = attachment.id
+              ? files.find((item) => item.guid === attachment.id)
+              : files[index];
+            if (
+              !actual ||
+              actual.isOutgoing ||
+              actual.mimeType !== attachment.mimeType ||
+              (attachment.size && actual.totalBytes !== attachment.size) ||
+              (attachment.name && actual.fileName !== attachment.name)
+            )
+              throw new MessagingConnectionError(
+                'Spectrum attachment ownership or metadata changed.',
+              );
+            if (actual.totalBytes > limit) throw new MessagingAttachmentError(limit);
+            const downloadClient = await connection.get();
+            deadline.throwIfAborted();
+            const stream = downloadClient.attachments.downloadStream(actual.guid);
+            const abort = () => {
+              void stream.close();
+            };
+            deadline.addEventListener('abort', abort, { once: true });
+            const bytes: Uint8Array[] = [];
+            let size = 0;
+            let header = false;
+            try {
+              for await (const frame of stream) {
+                deadline.throwIfAborted();
+                if (frame.type === 'header') {
+                  if (
+                    header ||
+                    frame.info.guid !== actual.guid ||
+                    frame.info.totalBytes !== actual.totalBytes
+                  )
+                    throw new MessagingConnectionError(
+                      'Spectrum attachment stream metadata changed.',
+                    );
+                  header = true;
+                } else if (frame.type === 'primaryChunk') {
+                  if (!header)
+                    throw new MessagingConnectionError('Spectrum attachment stream has no header.');
+                  size += frame.data.length;
+                  if (size > limit) throw new MessagingAttachmentError(limit);
+                  bytes.push(frame.data);
+                }
+              }
+              deadline.throwIfAborted();
+              if (!header || !size || size !== actual.totalBytes)
+                throw new MessagingConnectionError('Spectrum attachment stream was truncated.');
+              return Buffer.concat(bytes);
+            } finally {
+              deadline.removeEventListener('abort', abort);
+              await stream.close();
+            }
+          }),
       }));
       return message;
     } catch {
@@ -403,6 +411,7 @@ export function createPhotonTransport(
     ],
     restore,
     async receive(request) {
+      const signatureStarted = performance.now();
       if (closed || request.channelId !== 'imessage' || request.method !== 'POST')
         return { status: 405, body: {} };
       if (request.body.length > 256 * 1024) return { status: 413, body: {} };
@@ -423,6 +432,7 @@ export function createPhotonTransport(
         rejected('signature');
         return { status: 401, body: {} };
       }
+      channelTiming('imessage', 'signature', performance.now() - signatureStarted);
       const event = request.headers['x-spectrum-event'];
       if (event && event !== 'messages') {
         rejected('event');
@@ -444,22 +454,26 @@ export function createPhotonTransport(
     async acknowledge(message, kind) {
       const target = active(message);
       await owned(message);
-      await photonCall('acknowledgement', async () => {
-        const client = await connection.get();
-        if (kind === 'read') await client.chats.markRead(target.guid);
-        else
-          await client.messages.setReaction(
-            target.guid,
-            message.messageId,
-            { kind: 'like' },
-            true,
-            {
-              clientMessageId: createHash('sha256')
-                .update(`${accountId}:${message.messageId}:received`)
-                .digest('hex'),
-            },
-          );
-      });
+      await photonCall(
+        kind === 'read' ? 'read' : 'tapback',
+        async () => {
+          const client = await connection.get();
+          if (kind === 'read') await client.chats.markRead(target.guid);
+          else
+            await client.messages.setReaction(
+              target.guid,
+              message.messageId,
+              { kind: 'like' },
+              true,
+              {
+                clientMessageId: createHash('sha256')
+                  .update(`${accountId}:${message.messageId}:received`)
+                  .digest('hex'),
+              },
+            );
+        },
+        `${accountId}:${message.messageId}:${kind}`,
+      );
     },
     canDeliverLiteral({ text, literal }) {
       return formatter.fromMarkdown(text).includes(literal);
@@ -489,16 +503,43 @@ export function createPhotonTransport(
         const key = createHash('sha256')
           .update(JSON.stringify([accountId, deliveryKey, ids.length, kind]))
           .digest('hex');
-        const sent = await photonCall('send', () =>
-          operation(key, ids.length ? undefined : input.replyToMessageId),
+        const sent = await photonCall(
+          'send',
+          () => operation(key, ids.length ? undefined : input.replyToMessageId),
+          key,
         );
-        if (!sent.guid) throw new Error('Spectrum did not confirm message acceptance.');
+        if (!sent.guid) {
+          console.error(
+            JSON.stringify({
+              event: 'photon_operation_failed',
+              operation: 'send',
+              stage: 'sdk_response',
+              category: 'missing_message_id',
+            }),
+          );
+          throw new Error('Spectrum did not confirm message acceptance.');
+        }
         ids.push(nativeId.parse(sent.guid));
         await input.onPart?.(sent.guid);
-        if (sent.sendErrorCode)
+        if (sent.sendErrorCode) {
+          console.error(
+            JSON.stringify({
+              event: 'photon_operation_failed',
+              operation: 'send',
+              stage: 'delivery',
+              category: 'send_error',
+              nativeStatus:
+                Number.isSafeInteger(sent.sendErrorCode) &&
+                sent.sendErrorCode >= 0 &&
+                sent.sendErrorCode <= 65535
+                  ? sent.sendErrorCode
+                  : undefined,
+            }),
+          );
           throw new Error(
             `Spectrum returned send error ${Number.isSafeInteger(sent.sendErrorCode) ? sent.sendErrorCode : 'unknown'}.`,
           );
+        }
       };
       for (const part of parts)
         await send('text', (clientMessageId, replyTo) =>
@@ -527,8 +568,10 @@ export function createPhotonTransport(
         let uploaded: Awaited<ReturnType<typeof client.attachments.upload>>;
         try {
           uploaded = await Promise.race([
-            photonCall('attachment upload', () =>
-              client.attachments.upload({ data: bytes, fileName: attachment.name }),
+            photonCall(
+              'attachment upload',
+              () => client.attachments.upload({ data: bytes, fileName: attachment.name }),
+              `${accountId}:${deliveryKey}:${ids.length}:upload`,
             ),
             timeout,
           ]);
@@ -568,13 +611,16 @@ export function createPhotonTransport(
       if (kinds.length > 8) throw new Error('Spectrum returned too many own reactions.');
       for (const value of kinds) {
         input.signal?.throwIfAborted();
-        await photonCall('reaction', () =>
-          client.messages.setReaction(
-            target.guid,
-            input.messageId,
-            { kind: value },
-            Boolean(input.reaction),
-          ),
+        await photonCall(
+          'reaction',
+          () =>
+            client.messages.setReaction(
+              target.guid,
+              input.messageId,
+              { kind: value },
+              Boolean(input.reaction),
+            ),
+          `${accountId}:${input.messageId}:${value}:${Boolean(input.reaction)}:${randomUUID()}`,
         );
       }
       return 'sent';
