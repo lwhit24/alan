@@ -7328,6 +7328,27 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
       ],
     };
     await f.transport.post(input);
+    const read = calls.find((call) => call.method === 'MarkChatRead')!;
+    assert.equal(read.body.chatGuid, 'any;-;+447700900002');
+    const tapback = calls.find((call) => call.method === 'SetReaction')!;
+    assert.equal(tapback.body.target.chatGuid, 'any;-;+447700900002');
+    assert.equal(tapback.body.target.messageGuid, inbound.messageId);
+    assert.equal(tapback.body.isSet, true);
+    assert.equal(typeof tapback.body.reaction.kind, 'number');
+    assert.match(tapback.body.clientMessageId, /^[a-f0-9]{64}$/);
+    assert.equal(
+      calls.find((call) => call.method === 'DownloadAttachment')!.body.attachmentGuid,
+      'synthetic-file',
+    );
+    assert.equal(
+      calls.find((call) => call.method === 'UploadAttachment')!.body.fileName,
+      'image.png',
+    );
+    assert.equal(
+      calls.find((call) => call.method === 'SendAttachmentMessage')!.body.replyTo,
+      undefined,
+    );
+    assert.equal(new Set(calls.filter((call) => call.key).map((call) => call.key)).size, 5);
     const sent = calls.find((call) => call.method === 'SendTextMessage')!;
     assert.equal(sent.body.text, input.text);
     assert.equal(sent.body.replyTo.messageGuid, inbound.messageId);
