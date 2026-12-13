@@ -88,6 +88,7 @@ export interface Run {
   usage: {
     tokens: number;
     modelCalls: number;
+    modelDispatches?: number;
     costUsd: number | null;
     budgetCostUsd?: number;
     requests?: (UsageDetails & { budgetEstimateUsd?: number | null })[];
@@ -251,13 +252,18 @@ async function snapshot(root: string) {
 }
 
 export async function collectUsage(pool: Stack['pool']): Promise<Run['usage']> {
-  const usage = (
+  const records = (
     await pool.query(`SELECT m.cost_usd,m.details,
     CASE WHEN (to_jsonb(t)->>'proactive')::boolean THEN 'observer' WHEN t.background THEN 'background'
       WHEN t.id IS NOT NULL THEN 'foreground' ELSE 'housekeeping' END AS role
     FROM model_usage m LEFT JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id
     WHERE NOT COALESCE((m.details->>'evalSeed')::boolean, false)`)
   ).rows;
+  const usage = records.filter((row) => !row.details.dispatchedRequests);
+  const modelDispatches = records.reduce(
+    (count, row) => count + (row.details.dispatchedRequests ?? 0),
+    0,
+  );
   const tokens = usage.reduce(
     (total, row) =>
       total +
@@ -289,9 +295,10 @@ export async function collectUsage(pool: Stack['pool']): Promise<Run['usage']> {
   return {
     tokens,
     modelCalls: usage.length,
+    ...(modelDispatches || !usage.length ? { modelDispatches } : {}),
     costUsd,
     ...(budgetCostUsd !== null ? { budgetCostUsd } : {}),
-    requests: usage.map((row) => ({
+    requests: records.map((row) => ({
       ...row.details,
       costUsd: row.cost_usd,
       ...(row.role ? { role: row.role } : {}),

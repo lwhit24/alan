@@ -1047,9 +1047,10 @@ export function createTasks(options: {
         next_check: Date;
         wake_check: z.infer<typeof wakeCheck> | null;
         generation: number | null;
+        expires_at: Date | null;
       }>(
         `WITH due AS (
-           SELECT t.id,t.next_check,t.wake_check,m.generation::integer,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
+           SELECT t.id,t.next_check,t.wake_check,m.generation::integer,COALESCE(m.until_at,CASE WHEN m.renewal='finite' THEN m.lease_until END) AS expires_at,(SELECT u.id FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
              ORDER BY u.started_at DESC NULLS LAST,u.created_at DESC,u.id DESC LIMIT 1) AS turn_id
            FROM tasks t LEFT JOIN task_monitoring m ON m.task_id=t.id AND m.owner_id=t.owner_id
            WHERE (m.task_id IS NULL OR m.state='active') AND t.owner_id=$1 AND t.state='open' AND t.next_check<=COALESCE($3::timestamptz,now())
@@ -1058,14 +1059,17 @@ export function createTasks(options: {
              AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.owner_id=t.owner_id AND u.session_id=t.session_id
                AND (u.status IN ('queued','running') OR (${waitingTurnSql('u')})))
          )
-         SELECT due.id,due.turn_id,due.next_check,due.wake_check,due.generation FROM due`,
+         SELECT due.id,due.turn_id,due.next_check,due.wake_check,due.generation,due.expires_at FROM due`,
         [ownerId, threadId, options.now?.() ?? null],
       );
       const plain: typeof rows = [];
       const withCheck: typeof rows = [];
       const capacityRetryAt = await subscriptionRetryAt(client, ownerId);
       for (const row of rows) {
-        if (capacityRetryAt) {
+        if (
+          capacityRetryAt &&
+          (!row.expires_at || row.expires_at > (options.now?.() ?? new Date()))
+        ) {
           if (row.generation !== null)
             await holdMonitoring(
               client,

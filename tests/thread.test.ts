@@ -3015,6 +3015,59 @@ test(
             ).rowCount,
             1,
           );
+          await db.pool.query(
+            "CREATE TABLE model_connections(id uuid PRIMARY KEY,owner_id text NOT NULL,provider text NOT NULL,method text NOT NULL,label text NOT NULL,status text NOT NULL,models jsonb NOT NULL,managed boolean NOT NULL,request_failures jsonb NOT NULL DEFAULT '{}')",
+          );
+          const savedPolicy = (
+            await db.pool.query(
+              'SELECT until_at,held_reason FROM task_monitoring WHERE task_id=$1',
+              [task!.id],
+            )
+          ).rows[0];
+          const savedCheckpoint = (
+            await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])
+          ).rows[0].next_check;
+          const capacityId = randomUUID();
+          await db.pool.query(
+            "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed,request_failures) VALUES($1,$2,'openai','subscription','Synthetic capacity','connected','[]',false,$3)",
+            [
+              capacityId,
+              ownerId,
+              JSON.stringify({
+                fixture: {
+                  reason:
+                    "I've reached my ChatGPT usage limit for now. I won't be able to process new requests until it resets.",
+                  retryAt: Date.now() + 3_600_000,
+                },
+              }),
+            ],
+          );
+          try {
+            await db.pool.query("UPDATE tasks SET state='open',next_check=$2 WHERE id=$1", [
+              task!.id,
+              new Date(clock.getTime() - 1),
+            ]);
+            await db.pool.query(
+              "UPDATE task_monitoring SET state='active',until_at=$2 WHERE task_id=$1",
+              [task!.id, new Date(clock.getTime() - 1)],
+            );
+            await service.resumeDue(threadId);
+            const expired = (
+              await db.pool.query('SELECT state FROM task_monitoring WHERE task_id=$1', [task!.id])
+            ).rows[0];
+            assert.equal(expired.state, 'expired');
+            assert.equal(cycles, 4);
+          } finally {
+            await db.pool.query('DROP TABLE model_connections');
+            await db.pool.query(
+              "UPDATE task_monitoring SET state='active',until_at=$2,held_reason=$3 WHERE task_id=$1",
+              [task!.id, savedPolicy.until_at, savedPolicy.held_reason],
+            );
+            await db.pool.query(
+              "UPDATE tasks SET state='open',closed_at=NULL,next_check=$2 WHERE id=$1",
+              [task!.id, savedCheckpoint],
+            );
+          }
           const stopped = await transaction(async (client) => {
             await thread.lockThread(client);
             return thread.cancelTurns(client, threadId, { background: true });

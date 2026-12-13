@@ -205,6 +205,7 @@ async function run(spec: AttemptSpec): Promise<AttemptResult> {
       seconds: trace.seconds,
       toolCalls: trace.tools.filter((call) => !call.handed).length,
       modelCalls: trace.usage.modelCalls,
+      modelDispatches: trace.usage.modelDispatches,
       tokens: trace.usage.tokens,
       costUsd: trace.usage.costUsd,
       toolErrors: trace.tools.filter((call) => call.isError).length,
@@ -278,6 +279,7 @@ async function run(spec: AttemptSpec): Promise<AttemptResult> {
       if (usage?.budgetCostUsd !== undefined) result.budgetCostUsd = usage.budgetCostUsd;
       if (usage) {
         result.modelCalls = usage.modelCalls;
+        result.modelDispatches = usage.modelDispatches;
         result.tokens = usage.tokens;
         result.metrics = {
           interactions: {},

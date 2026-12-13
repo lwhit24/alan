@@ -5,6 +5,7 @@ export type AttemptCost = {
   budgetCostUsd?: number;
   judgeCostUsd?: number | null;
   modelCalls?: number;
+  modelDispatches?: number;
   tokens?: number;
   judgeTokens?: number;
 };
@@ -116,7 +117,7 @@ export function createSpend() {
 }
 
 export function mergeAttemptCosts<T extends AttemptCost>(attempts: T[]) {
-  const { budgetCostUsd: _, ...last } = attempts.at(-1)!;
+  const { budgetCostUsd: _, modelDispatches: _dispatches, ...last } = attempts.at(-1)!;
   const sum = (
     price: (attempt: T) => number | null | undefined,
     count: (attempt: T) => number | undefined,
@@ -140,6 +141,14 @@ export function mergeAttemptCosts<T extends AttemptCost>(attempts: T[]) {
       (attempt) => attempt.judgeCostUsd,
       (attempt) => attempt.judgeTokens,
     ),
+    ...(attempts.length && attempts.every((attempt) => attempt.modelDispatches !== undefined)
+      ? {
+          modelDispatches: attempts.reduce(
+            (sum, attempt) => sum + (attempt.modelDispatches ?? 0),
+            0,
+          ),
+        }
+      : {}),
     modelCalls: attempts.reduce((sum, attempt) => sum + (attempt.modelCalls ?? 0), 0),
     tokens: attempts.reduce((sum, attempt) => sum + (attempt.tokens ?? 0), 0),
     judgeTokens: attempts.reduce((sum, attempt) => sum + (attempt.judgeTokens ?? 0), 0),

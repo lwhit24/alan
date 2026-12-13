@@ -1496,6 +1496,7 @@ test('seeded usage reaches the spending limit without inflating attempt cost', a
 
   const rows = [
     { cost_usd: 0.02, details: { inputTokens: 10, outputTokens: 5 } },
+    { cost_usd: null, details: { dispatchedRequests: 1, inputTokens: 0, outputTokens: 0 } },
     { cost_usd: 5, details: { evalSeed: true, inputTokens: 0, outputTokens: 0 } },
   ];
   const usage = await collectUsage({
@@ -1506,6 +1507,8 @@ test('seeded usage reaches the spending limit without inflating attempt cost', a
     }),
   } as unknown as Stack['pool']);
   assert.equal(usage.modelCalls, 1);
+  assert.equal(usage.modelDispatches, 1);
+  assert.equal(usage.requests?.length, 2);
   assert.equal(usage.costUsd, 0.02);
   assert.equal(usage.tokens, 15);
 });
@@ -4967,6 +4970,7 @@ test('memory cancellation estimates distinguish dispatch and use the wire reques
             query: async () => ({ rows }),
           } as unknown as Stack['pool']);
           assert.equal(usage.modelCalls, 1);
+          assert.equal(usage.modelDispatches ?? 0, sends);
           assert.equal(usage.costUsd, null);
           assert.equal(sends, beforeDispatch ? 0 : 1);
           if (beforeDispatch) assert.equal(usage.budgetCostUsd, 0);
