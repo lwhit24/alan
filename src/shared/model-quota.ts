@@ -1,3 +1,12 @@
+export const subscriptionLimitText =
+  "I've reached my ChatGPT usage limit for now. I won't be able to process new requests until it resets.";
+
+export function isSubscriptionLimit(text: string) {
+  return /ChatGPT user has reached their Subscription Sharing usage limit|ChatGPT usage limit|Subscription Sharing usage limit|subscription_sharing_(?:workplace_individual_)?usage_limit_exceeded/i.test(
+    text,
+  );
+}
+
 export interface ModelFailureSummary {
   kind: 'credits_depleted' | 'zero_quota' | 'daily_quota' | 'tpm_limit' | 'rate_limit';
   title: string;

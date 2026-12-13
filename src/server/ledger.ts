@@ -661,6 +661,7 @@ export function createLedger({
               status: 'succeeded',
               durationMs: 0,
               ...value,
+              ...(value.dispatchedRequests ? { requestPurpose: request.task } : {}),
             };
             record(usage);
             activeExecution.getStore()?.onEvent({ type: 'provider_usage', usage });

@@ -4711,7 +4711,7 @@ async function createFixtureTables(pool: pg.Pool, owner: string) {
   await pool.query(`${locksTable};
     CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text NOT NULL,status text NOT NULL DEFAULT 'idle',created_at timestamptz NOT NULL DEFAULT now(),archived_at timestamptz);
     CREATE TABLE turns(id uuid PRIMARY KEY,parent_turn_id uuid,owner_id text NOT NULL,thread_id uuid NOT NULL REFERENCES threads(id),message_id uuid,source text NOT NULL DEFAULT 'user',source_id text UNIQUE,channel text NOT NULL DEFAULT 'web',channel_source_id text,status text NOT NULL DEFAULT 'queued',waiting_reason text,handoff_browser_id text,background boolean NOT NULL DEFAULT false,withdrawn boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),started_at timestamptz,finished_at timestamptz,session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED);
-    CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,text text NOT NULL,thread_id uuid REFERENCES threads(id),turn_id uuid REFERENCES turns(id),attachments jsonb NOT NULL DEFAULT '[]',presentation jsonb,answer_choices jsonb,reply_to_message_id uuid,delivered_channel text,approval_answer boolean,assistant_reaction text,assistant_reacted_at timestamptz,hidden_at timestamptz,created_at timestamptz NOT NULL DEFAULT now())`);
+    CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,text text NOT NULL,thread_id uuid REFERENCES threads(id),turn_id uuid REFERENCES turns(id),attachments jsonb NOT NULL DEFAULT '[]',presentation jsonb,answer_choices jsonb,reply_to_message_id uuid,delivered_channel text,approval_answer boolean,assistant_reaction text,assistant_reacted_at timestamptz,assistant_reaction_status text,hidden_at timestamptz,created_at timestamptz NOT NULL DEFAULT now())`);
   const threadId = randomUUID();
   await pool.query('INSERT INTO threads(id,owner_id) VALUES($1,$2)', [threadId, owner]);
   return threadId;
@@ -5473,11 +5473,11 @@ test(
       assert.equal((await storedReaction()).assistant_reaction, '👍');
       assert.ok((await storedReaction()).assistant_reacted_at);
       const reactionAttempts = reacting.length;
-      assert.deepEqual(await react('👍'), { status: 'unchanged' });
+      assert.deepEqual(await react('👍'), { status: 'skipped', reason: 'delivery_failed' });
       assert.equal(reacting.length, reactionAttempts);
       failReaction = false;
       await pool.query(
-        'UPDATE messages SET assistant_reaction=NULL,assistant_reacted_at=NULL WHERE id=$1',
+        'UPDATE messages SET assistant_reaction=NULL,assistant_reacted_at=NULL,assistant_reaction_status=NULL WHERE id=$1',
         [ownerMessage],
       );
       assert.deepEqual(await react('👍'), { status: 'updated' });
@@ -5499,6 +5499,9 @@ test(
       assert.deepEqual(await react(null), { status: 'skipped', reason: 'delivery_failed' });
       assert.equal((await storedReaction()).assistant_reaction, '👍');
       failReaction = false;
+      await pool.query("UPDATE messages SET assistant_reaction_status='sent' WHERE id=$1", [
+        ownerMessage,
+      ]);
       assert.deepEqual(await react(null), { status: 'updated' });
       const aborted = new AbortController();
       aborted.abort();
@@ -6850,12 +6853,7 @@ test('Spectrum acknowledgements use read and persistent Tapbacks, with cold reac
       f.calls.filter((call) => call.kind === 'read').map((call) => call.args),
       [[`any;-;${f.config.ownerHandles[0]}`]],
     );
-    assert.deepEqual(f.calls.find((call) => call.kind === 'reaction')!.args.slice(0, 4), [
-      `any;-;${f.config.ownerHandles[0]}`,
-      message.messageId,
-      { kind: 'like' },
-      true,
-    ]);
+    assert.equal(f.calls.filter((call) => call.kind === 'reaction').length, 0);
     assert.equal(f.calls.filter((call) => call.kind === 'get').length, 1);
     const input = {
       channelId: 'imessage',
@@ -6872,7 +6870,14 @@ test('Spectrum acknowledgements use read and persistent Tapbacks, with cold reac
         .args.slice(2, 4),
       [{ kind: 'like' }, false],
     );
-    assert.equal(await f.transport.react!({ ...input, reaction: '👀' }), 'unsupported');
+    assert.equal(await f.transport.react!({ ...input, reaction: '👀' }), 'sent');
+    assert.deepEqual(
+      f.calls
+        .filter((call) => call.kind === 'reaction')
+        .at(-1)!
+        .args.slice(2, 4),
+      [{ kind: 'emoji', emoji: '👀' }, true],
+    );
     assert.equal(f.transport.presence, undefined);
     assert.equal(f.tokenRequests(), 1);
     assert.equal(f.options()!.retry, false);
@@ -7201,6 +7206,11 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
   let group = false;
   let denied = false;
   let sendError = 0;
+  let applied: Array<{
+    isFromMe: boolean;
+    reaction: { kind: number; emoji?: string };
+    dateCreated?: { seconds: number; nanos: number };
+  }> = [];
   const attachment = {
     guid: 'synthetic-file',
     fileName: 'image.png',
@@ -7217,6 +7227,7 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
     ],
     destinationCallerId: 'shared',
     content: { attachments: [attachment] },
+    appliedReactions: applied,
   });
   for (const serviceName of ['ChatService', 'MessageService', 'AttachmentService']) {
     const service = root.lookupService(`photon.imessage.v1.${serviceName}`);
@@ -7286,6 +7297,16 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
         assert.match(key, /^[a-f0-9]{64}$/);
         if (method.name === 'UploadAttachment') return done(null, { attachment });
         if (method.name === 'MarkChatRead') return done(null, {});
+        if (method.name === 'SetReaction')
+          applied = call.request.isSet
+            ? [
+                {
+                  isFromMe: true,
+                  reaction: call.request.reaction,
+                  dateCreated: { seconds: 2114424000, nanos: 0 },
+                },
+              ]
+            : [];
         done(null, { message: message('accepted-message') });
       };
     }
@@ -7310,6 +7331,13 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
     await f.transport.validateInbound!(inbound);
     await f.transport.acknowledge!(inbound, 'read');
     await f.transport.acknowledge!(inbound, 'received');
+    await f.transport.react!({
+      channelId: 'imessage',
+      accountId: inbound.accountId,
+      threadId: inbound.threadId,
+      messageId: inbound.messageId,
+      reaction: '👍',
+    });
     assert.deepEqual(Buffer.from(await inbound.attachments![0].read()), Buffer.from([1, 2, 3, 4]));
     const input = {
       channelId: 'imessage',
@@ -7328,6 +7356,28 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
       ],
     };
     await f.transport.post(input);
+    const reactionInput = {
+      channelId: 'imessage',
+      accountId: inbound.accountId,
+      threadId: inbound.threadId,
+      messageId: inbound.messageId,
+    };
+    await f.transport.react!({ ...reactionInput, reaction: '👀' });
+    await f.transport.react!({ ...reactionInput, reaction: '⏰' });
+    await f.transport.react!({ ...reactionInput, reaction: null });
+    assert.deepEqual(
+      calls
+        .filter((call) => call.method === 'SetReaction')
+        .map((call) => [call.body.reaction.emoji ?? null, Boolean(call.body.isSet)]),
+      [
+        [null, true],
+        [null, false],
+        ['👀', true],
+        ['👀', false],
+        ['⏰', true],
+        ['⏰', false],
+      ],
+    );
     const read = calls.find((call) => call.method === 'MarkChatRead')!;
     assert.equal(read.body.chatGuid, 'any;-;+447700900002');
     const tapback = calls.find((call) => call.method === 'SetReaction')!;
@@ -7335,7 +7385,7 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
     assert.equal(tapback.body.target.messageGuid, inbound.messageId);
     assert.equal(tapback.body.isSet, true);
     assert.equal(typeof tapback.body.reaction.kind, 'number');
-    assert.match(tapback.body.clientMessageId, /^[a-f0-9]{64}$/);
+    assert.match(tapback.key!, /^[a-f0-9]{64}$/);
     assert.equal(
       calls.find((call) => call.method === 'DownloadAttachment')!.body.attachmentGuid,
       'synthetic-file',
@@ -7348,7 +7398,7 @@ test('Spectrum executes the pinned SDK over gRPC for acknowledgements, replies a
       calls.find((call) => call.method === 'SendAttachmentMessage')!.body.replyTo,
       undefined,
     );
-    assert.equal(new Set(calls.filter((call) => call.key).map((call) => call.key)).size, 5);
+    assert.equal(new Set(calls.filter((call) => call.key).map((call) => call.key)).size, 10);
     const sent = calls.find((call) => call.method === 'SendTextMessage')!;
     assert.equal(sent.body.text, input.text);
     assert.equal(sent.body.replyTo.messageGuid, inbound.messageId);

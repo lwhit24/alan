@@ -166,6 +166,7 @@ export async function initializeDatabase() {
     ALTER TABLE turns ADD COLUMN IF NOT EXISTS handoff_browser_id text;
     DROP INDEX IF EXISTS messages_hidden_thread;
     CREATE INDEX IF NOT EXISTS messages_hidden_thread_recent ON messages(owner_id,thread_id,hidden_at DESC,id DESC) WHERE hidden_at IS NOT NULL;
+    ALTER TABLE messages ADD COLUMN IF NOT EXISTS assistant_reaction_status text;
     DROP INDEX IF EXISTS messages_owner_agent_reaction_time;
     CREATE TABLE IF NOT EXISTS approvals (
       id uuid PRIMARY KEY, owner_id text NOT NULL, thread_id uuid REFERENCES threads(id),
@@ -222,6 +223,7 @@ export async function initializeDatabase() {
       quiet_hours_enabled boolean NOT NULL DEFAULT true, locale text,
       hour_cycle text NOT NULL DEFAULT 'auto' CHECK (hour_cycle IN ('auto','h12','h23'))
     );
+    ALTER TABLE preferences ADD COLUMN IF NOT EXISTS assistant_name text NOT NULL DEFAULT 'Alan';
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS rules text NOT NULL DEFAULT '';
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS speech_voice text;
     ALTER TABLE preferences ADD COLUMN IF NOT EXISTS speech_reply text NOT NULL DEFAULT 'auto' CHECK (speech_reply IN ('auto','voice','always','never'));

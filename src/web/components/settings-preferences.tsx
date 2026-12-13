@@ -1,3 +1,4 @@
+import { defaultAssistantName } from '../../shared/assistant';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { AccountPreferences, AccountTheme } from '../../shared/account';
 import type { ModelsResponse } from '../../shared/models';
@@ -202,6 +203,7 @@ export function GeneralPreferences({
     error: loadError,
     refresh,
   } = usePageData<AccountPreferences>('/api/preferences');
+  const [assistantName, setAssistantName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const controller = useRef<AbortController | null>(null);
@@ -255,6 +257,23 @@ export function GeneralPreferences({
     : [];
   return (
     <>
+      <section className="account-region" aria-labelledby={`${id}-assistant`}>
+        <h3 id={`${id}-assistant`}>Assistant</h3>
+        <label htmlFor={`${id}-name`}>Name</label>
+        <input
+          id={`${id}-name`}
+          value={assistantName ?? data?.assistantName ?? defaultAssistantName}
+          maxLength={64}
+          disabled={busy || !data}
+          onChange={(event) => setAssistantName(event.target.value)}
+        />
+        <Button
+          disabled={busy || !assistantName?.trim() || assistantName === data?.assistantName}
+          onClick={() => void save({ assistantName: assistantName!.trim() })}
+        >
+          Save name
+        </Button>
+      </section>
       <section className="account-region" aria-labelledby={`${id}-appearance`}>
         <h3 id={`${id}-appearance`}>Appearance</h3>
         <div className="account-theme-previews" role="group" aria-label="Theme">

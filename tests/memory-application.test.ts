@@ -1990,10 +1990,15 @@ test(
     });
     const context = {
       prompt: 'How many Maple fairs did I attend?',
+      taskContext: {},
       signal: new AbortController().signal,
       history: [],
       currentMessageId: randomUUID(),
     } as unknown as Parameters<typeof recall.prepare>[0];
+    const local = await recall.prepare({ ...context, taskContext: undefined });
+    assert.ok(local?.facts.some((fact) => fact.path === 'about/maple'));
+    assert.equal(inputs.length, 0);
+    assert.ok(!JSON.stringify(local).includes('Foreign Maple detail.'));
     const before = await memory.load();
     const brief = await recall.prepare(context);
     assert.ok(brief);

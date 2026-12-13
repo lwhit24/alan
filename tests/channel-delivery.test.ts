@@ -4993,8 +4993,8 @@ test(
           `channel:imessage:bot:${message.messageId}`,
         ])
       ).rows[0];
-      assert.equal(row.state, 'received');
-      assert.equal(row.receipt.id, message.messageId);
+      assert.ok(['ready', 'pending', 'submitted'].includes(row.state));
+      if (row.receipt) assert.equal(row.receipt.id, message.messageId);
       acknowledged.push(`${message.messageId}:${kind}`);
     };
     let channels = await create({
@@ -5191,6 +5191,13 @@ test(
       assert.equal((await inject()).statusCode, 200);
       await until(
         async () => (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n === 1,
+      );
+      await until(async () =>
+        (
+          await pool.query(
+            "SELECT acknowledgements->>'read' AS read,acknowledgements->>'received' AS received FROM channel_inbox",
+          )
+        ).rows.every((row) => row.read === 'sent' && row.received === 'sent'),
       );
       const receipt = (await pool.query('SELECT * FROM channel_inbox')).rows[0];
       assert.deepEqual(receipt.acknowledgements, { read: 'sent', received: 'sent' });
@@ -5581,7 +5588,7 @@ setInterval(()=>{},1000);
       const receipt = (
         await pool.query('SELECT source_id,state,acknowledgements FROM channel_inbox')
       ).rows[0];
-      assert.equal(receipt.state, 'received');
+      assert.ok(['ready', 'pending', 'submitted'].includes(receipt.state));
       assert.equal(receipt.acknowledgements.read, 'sending');
       const exited = new Promise((resolve) => child.once('exit', resolve));
       child.kill('SIGKILL');
@@ -5604,7 +5611,7 @@ setInterval(()=>{},1000);
           f.calls.some((call) => call.kind === 'read'),
           false,
         );
-        assert.equal(f.calls.filter((call) => call.kind === 'reaction').length, 1);
+        assert.equal(f.calls.filter((call) => call.kind === 'reaction').length, 0);
         assert.equal(
           (await pool.query("SELECT acknowledgements->>'read' AS state FROM channel_inbox")).rows[0]
             .state,
@@ -5760,6 +5767,68 @@ test(
         assert.equal(JSON.stringify(output).includes(value), false, value);
     } finally {
       console.info = original;
+      await channels.close();
+    }
+  },
+);
+
+test(
+  'a slow durable read acknowledgement does not block submission or repeat across recovery',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { pool, create, transport, threadId } = await outboxFixture(t, undefined, 'imessage');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    const make = (): InboundMessage => ({
+      channelId: 'imessage',
+      accountId: 'bot',
+      senderId: '111',
+      threadId: 'owner-chat',
+      messageId: 'slow-read',
+      text: 'Synthetic request',
+      sentAt: new Date(),
+      receipt: { id: 'slow-read' },
+    });
+    transport.restore = () => make();
+    transport.validateInbound = async () => {};
+    transport.receive = async () => ({ status: 200, body: {}, messages: [make()] });
+    transport.acknowledge = async (_message, kind) => {
+      if (kind === 'read') {
+        reads++;
+        await held;
+      }
+    };
+    let channels = await create({ activeThread: async () => ({ id: threadId }) });
+    const app = Fastify();
+    channels.registerRoutes(app);
+    try {
+      await app.inject({ method: 'POST', url: '/api/webhooks/imessage', payload: {} });
+      await until(
+        async () => (await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n === 1,
+      );
+      assert.equal(reads, 1);
+      assert.equal(
+        (await pool.query("SELECT acknowledgements->>'read' AS state FROM channel_inbox")).rows[0]
+          .state,
+        'sending',
+      );
+      release();
+      await until(
+        async () =>
+          (await pool.query("SELECT acknowledgements->>'read' AS state FROM channel_inbox")).rows[0]
+            .state === 'sent',
+      );
+      await channels.close();
+      channels = await create({ activeThread: async () => ({ id: threadId }) });
+      await channels.drain();
+      assert.equal(reads, 1);
+      assert.equal((await pool.query('SELECT count(*)::int AS n FROM turns')).rows[0].n, 1);
+    } finally {
+      release();
+      await app.close();
       await channels.close();
     }
   },

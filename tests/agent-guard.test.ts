@@ -3992,6 +3992,7 @@ test('memory planning bounds pasted requests and recent owner messages', async (
     },
   });
   const brief = await recall.prepare({
+    taskContext: {} as RuntimeContext['taskContext'],
     prompt: request,
     history: [
       { role: 'user', text: previous },

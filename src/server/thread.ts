@@ -1,3 +1,5 @@
+import { subscriptionRetryAt, subscriptionNoticeNeeded } from './model-capacity.ts';
+import { isSubscriptionLimit, subscriptionLimitText } from '../shared/model-quota.ts';
 import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import {
   mapFrame,
@@ -1830,24 +1832,27 @@ async function failTurn(
   if (!turn.owner_started && !turn.work) return true;
   if (error === interrupted && turn.handed_off) return true;
   const work = turn.owner_started && !turn.task_id ? undefined : (turn.work ?? undefined);
-  const presented = modelFailure
-    ? undefined
-    : await present?.(
-        turn.thread_id,
-        error === interrupted
-          ? { kind: 'interrupted', outsideAction: turn.outside_action, ...(work ? { work } : {}) }
-          : { kind: 'failed', error, ...(next ? { next } : {}), ...(work ? { work } : {}) },
-        undefined,
-        turnId,
-      ).catch(() => undefined);
+  const exhausted = isSubscriptionLimit(error);
+  const presented =
+    modelFailure || exhausted
+      ? undefined
+      : await present?.(
+          turn.thread_id,
+          error === interrupted
+            ? { kind: 'interrupted', outsideAction: turn.outside_action, ...(work ? { work } : {}) }
+            : { kind: 'failed', error, ...(next ? { next } : {}), ...(work ? { work } : {}) },
+          undefined,
+          turnId,
+        ).catch(() => undefined);
   const body =
     typeof presented === 'string' && presented.trim()
       ? presented
       : error === interrupted
         ? `I was interrupted before I finished${work ? ` “${work}”` : ''}. ${turn.outside_action ? 'Something I started outside Nod may not have finished, so check it before you ask me to continue.' : 'Nothing was sent, submitted or deleted since your last message. Reply to continue.'}`
         : `I couldn't finish ${work ? `“${work}”` : 'this'}. ${error}${next && (work || failure !== 'offline') ? ` ${next}` : ''}`;
-  const message =
-    failure === 'model'
+  const message = exhausted
+    ? subscriptionLimitText
+    : failure === 'model'
       ? `${body}\n\n[Change the model or check its connection in ${appPages['/settings/models']}](/settings/models).`
       : body;
   await transaction(async (client) => {
@@ -1870,6 +1875,7 @@ async function failTurn(
       ],
     );
     if (!current.rowCount) return;
+    if (exhausted && !(await subscriptionNoticeNeeded(client, ownerId))) return;
     const ref = { threadId: turn.thread_id, turnId, taskMessageId: turn.taskMessageId };
     const streamId = `${failureStream}:${turnId}`;
     if (failure === 'unknown' && !expected)
@@ -2212,7 +2218,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       [ownerId, turn.session_id, turn.id],
     ),
     pool.query(
-      'SELECT time_zone,locale,hour_cycle,notification_rule,rules,quiet_hours_enabled,quiet_start,quiet_end,computer_use FROM preferences WHERE owner_id=$1',
+      'SELECT time_zone,locale,hour_cycle,notification_rule,rules,assistant_name,quiet_hours_enabled,quiet_start,quiet_end,computer_use FROM preferences WHERE owner_id=$1',
       [ownerId],
     ),
     dependencies.accountProfile?.().catch(() => undefined),
@@ -2263,6 +2269,7 @@ async function loadTurnContext(turn: any, dependencies: ThreadDependencies) {
       hourCycle: preference?.hour_cycle || defaultPreferences.hourCycle,
       notificationRule: preference?.notification_rule ?? defaultPreferences.notificationRule,
       rules: preference?.rules ?? defaultPreferences.rules,
+      assistantName: preference?.assistant_name ?? defaultPreferences.assistantName,
       quietHours: isQuietTime({
         ...defaultPreferences,
         timeZone: timeZone ?? null,
@@ -3514,7 +3521,9 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         ? `${offline.reason} (${offline.code}).`
         : (host?.text ?? failureText(error));
       const alternative =
-        failure === 'model' || output ? dependencies.modelAlternative?.() : undefined;
+        !isSubscriptionLimit(text) && (failure === 'model' || output)
+          ? dependencies.modelAlternative?.()
+          : undefined;
       const server = Boolean(offline && dependencies.desktopRuntime);
       logFailure('turn_failed', error, {
         threadId,
@@ -3527,8 +3536,10 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           waiting: pool.waitingCount,
         },
       });
+      const capacityBlocked = isSubscriptionLimit(text);
       const retryableReadOnly =
-        (failure === 'offline' ||
+        (capacityBlocked ||
+          failure === 'offline' ||
           (failure === 'model' &&
             ['rate_limited', 'timeout', 'unavailable', 'unknown'].includes(modelFailure.kind))) &&
         !replyCommitted &&
@@ -3537,7 +3548,7 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         !(error instanceof ContextLimitError) &&
         !(error instanceof OutputLimitError) &&
         !modelOutput &&
-        Number(turn.retry_count ?? 0) < maxReadOnlyRetries;
+        (capacityBlocked || Number(turn.retry_count ?? 0) < maxReadOnlyRetries);
       if (retryableReadOnly) {
         const requeued = await transaction(async (client) => {
           if ((await lockThread(client)).id !== threadId) return false;
@@ -3550,19 +3561,30 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
                AND NOT EXISTS (SELECT 1 FROM turns x JOIN chain c ON c.id=x.id WHERE x.outside_action_at IS NOT NULL)
                AND NOT EXISTS (SELECT 1 FROM approvals a JOIN chain c ON c.id IN (a.turn_id,a.execution_turn_id)
                  WHERE a.owner_id=u.owner_id AND a.status IN ('confirmed','executing','uncertain','completed'))
-               AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner_id=u.owner_id AND t.turn_id=u.id)
+               AND ($5::boolean OR NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner_id=u.owner_id AND t.turn_id=u.id))
              FOR UPDATE`,
-            [turnId, ownerId, threadId, fenceToken ?? null],
+            [turnId, ownerId, threadId, fenceToken ?? null, capacityBlocked],
           );
           if (!safe.rowCount) return false;
-          const retryAt = new Date(Date.now() + readOnlyRetryDelayMs);
+          const retryAt = capacityBlocked
+            ? ((await subscriptionRetryAt(client, ownerId)) ?? new Date(Date.now() + 30 * 60_000))
+            : new Date(Date.now() + readOnlyRetryDelayMs);
           await client.query(
             `UPDATE turns SET status='queued',retry_count=retry_count+1,started_at=NULL,
              lease_expires_at=NULL,fence_token=fence_token+1,start_after=$3
              WHERE id=$1 AND owner_id=$2`,
             [turnId, ownerId, retryAt],
           );
-          await insertEvent(client, turnId, 'retry', `Retrying after transient failure: ${text}`);
+          await insertEvent(
+            client,
+            turnId,
+            'retry',
+            capacityBlocked ? subscriptionLimitText : `Retrying after transient failure: ${text}`,
+          );
+          if (capacityBlocked) {
+            if (await subscriptionNoticeNeeded(client, ownerId))
+              await insertAssistantMessage(client, { turnId, threadId }, subscriptionLimitText);
+          }
           await sendDrain(client, threadId, retryAt);
           return true;
         }, pool).catch(() => false);
@@ -3583,9 +3605,11 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
         contextExhausted: error instanceof ContextLimitError,
         cause: offline
           ? { ...offline, ...(server ? { link: 'server' as const } : {}) }
-          : failure === 'model'
-            ? { reason: [text, alternative].filter(Boolean).join(' '), link: 'models' }
-            : undefined,
+          : isSubscriptionLimit(text)
+            ? { reason: subscriptionLimitText }
+            : failure === 'model'
+              ? { reason: [text, alternative].filter(Boolean).join(' '), link: 'models' }
+              : undefined,
       });
     }
   } finally {

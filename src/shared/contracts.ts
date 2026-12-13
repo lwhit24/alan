@@ -399,6 +399,7 @@ export interface ScheduleHistory {
 export type HourCycle = 'auto' | 'h12' | 'h23';
 export type SpeechReplyMode = 'auto' | 'voice' | 'always' | 'never';
 export interface Preferences {
+  assistantName?: string;
   speechVoice?: string | null;
   speechReply?: SpeechReplyMode;
   notificationRule: string;

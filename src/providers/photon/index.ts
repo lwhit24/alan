@@ -1,3 +1,4 @@
+import { isMessageReaction } from '../../shared/emoji.ts';
 import { channelTiming } from '../../ports/failure-log.ts';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { iMessageAdapter, iMessageFormatConverter } from '@photon-ai/chat-adapter-imessage';
@@ -452,27 +453,15 @@ export function createPhotonTransport(
       await owned(message);
     },
     async acknowledge(message, kind) {
+      if (kind !== 'read') return;
       const target = active(message);
       await owned(message);
       await photonCall(
-        kind === 'read' ? 'read' : 'tapback',
+        'read',
         async () => {
-          const client = await connection.get();
-          if (kind === 'read') await client.chats.markRead(target.guid);
-          else
-            await client.messages.setReaction(
-              target.guid,
-              message.messageId,
-              { kind: 'like' },
-              true,
-              {
-                clientMessageId: createHash('sha256')
-                  .update(`${accountId}:${message.messageId}:received`)
-                  .digest('hex'),
-              },
-            );
+          await (await connection.get()).chats.markRead(target.guid);
         },
-        `${accountId}:${message.messageId}:${kind}`,
+        `${accountId}:${message.messageId}:read`,
       );
     },
     canDeliverLiteral({ text, literal }) {
@@ -592,24 +581,33 @@ export function createPhotonTransport(
     async react(input) {
       const target = active(input);
       input.signal?.throwIfAborted();
-      const kind = input.reaction ? reactions[input.reaction] : undefined;
-      if (input.reaction && !kind) return 'unsupported';
+      if (input.reaction !== null && !isMessageReaction(input.reaction)) return 'unsupported';
+      const desired: SettableMessageReaction | undefined = input.reaction
+        ? reactions[input.reaction]
+          ? { kind: reactions[input.reaction] }
+          : { kind: 'emoji', emoji: input.reaction }
+        : undefined;
       const client = await connection.get();
       const message = await photonCall('reaction lookup', async () =>
         assertOwned(await client.messages.get(input.messageId), target.peer, input.messageId),
       );
-      const kinds = kind
-        ? [kind]
-        : message.appliedReactions
-            .filter((item) => item.isFromMe)
-            .map((item) => item.reaction.kind)
-            .filter((value): value is SettableMessageReaction['kind'] =>
-              ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji'].includes(
-                value,
-              ),
-            );
-      if (kinds.length > 8) throw new Error('Spectrum returned too many own reactions.');
-      for (const value of kinds) {
+      const own = message.appliedReactions
+        .filter((item) => item.isFromMe)
+        .map((item) => item.reaction);
+      if (own.length > 8) throw new Error('Spectrum returned too many own reactions.');
+      const same = (value: { kind: string; emoji?: string }) =>
+        desired &&
+        value.kind === desired.kind &&
+        (value.kind !== 'emoji' || value.emoji === desired.emoji);
+      for (const value of own) {
+        if (same(value)) continue;
+        if (
+          !['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji'].includes(
+            value.kind,
+          ) ||
+          (value.kind === 'emoji' && !isMessageReaction(value.emoji))
+        )
+          throw new Error('Spectrum returned an unsupported own reaction.');
         input.signal?.throwIfAborted();
         await photonCall(
           'reaction',
@@ -617,10 +615,18 @@ export function createPhotonTransport(
             client.messages.setReaction(
               target.guid,
               input.messageId,
-              { kind: value },
-              Boolean(input.reaction),
+              value as SettableMessageReaction,
+              false,
             ),
-          `${accountId}:${input.messageId}:${value}:${Boolean(input.reaction)}:${randomUUID()}`,
+          `${accountId}:${input.messageId}:remove:${randomUUID()}`,
+        );
+      }
+      if (desired && !own.some(same)) {
+        input.signal?.throwIfAborted();
+        await photonCall(
+          'reaction',
+          () => client.messages.setReaction(target.guid, input.messageId, desired, true),
+          `${accountId}:${input.messageId}:set:${randomUUID()}`,
         );
       }
       return 'sent';

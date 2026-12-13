@@ -13712,6 +13712,38 @@ test(
             for (const item of cases) modelErrors.set(item.prompt, item.error);
             for (const item of cases) {
               const submitted = await thread.submitUserMessage(item.prompt);
+              if (/model-(?:subscription|workplace)-usage-cap-fixture/.test(item.prompt)) {
+                await waitFor(async () =>
+                  Boolean(
+                    (
+                      await db.pool.query(
+                        "SELECT 1 FROM turns WHERE id=$1 AND status='queued' AND start_after>now()",
+                        [submitted.turnId],
+                      )
+                    ).rowCount,
+                  ),
+                );
+                const notices = await db.pool.query(
+                  "SELECT text FROM messages WHERE owner_id='local-development' AND role='assistant' AND text LIKE '%ChatGPT usage limit%' ORDER BY created_at DESC",
+                );
+                assert.ok(notices.rowCount);
+                assert.doesNotMatch(
+                  notices.rows[0].text,
+                  /HTTP|subscription_sharing|settings\/models/,
+                );
+                const held = (
+                  await db.pool.query('SELECT retry_count,start_after FROM turns WHERE id=$1', [
+                    submitted.turnId,
+                  ])
+                ).rows[0];
+                assert.equal(held.retry_count, 1);
+                assert.ok(held.start_after.getTime() > Date.now() + 20 * 60_000);
+                await db.pool.query(
+                  "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1",
+                  [submitted.turnId],
+                );
+                continue;
+              }
               await waitFor(settled(submitted.turnId));
               await waitFor(async () =>
                 Boolean(

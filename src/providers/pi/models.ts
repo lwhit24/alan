@@ -1,3 +1,4 @@
+import { isSubscriptionLimit } from '../../shared/model-quota.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -1428,65 +1429,50 @@ export async function createPiModelRuntime(
       ...(companion
         ? { reasoning: access.textModel!.effort === 'off' ? undefined : access.textModel!.effort }
         : {}),
-      ...(guardedFetch ||
-      (
-        [
-          'openai-completions',
-          'openai-responses',
-          'openai-codex-responses',
-          'azure-openai-responses',
-          'anthropic-messages',
-          'mistral-conversations',
-          'pi-messages',
-          'openrouter-images',
-        ] as const
-      ).some((api) => hasApi(target, api))
-        ? {
-            fetch: async (input: string | URL | Request, init?: RequestInit) => {
-              const headers = new Headers(init?.headers);
-              if (headers.get('authorization') === `Bearer ${keyless}`)
-                headers.delete('authorization');
-              reportDispatch?.({
-                id: randomUUID(),
-                provider: target.provider,
-                model: target.id,
-                category: 'agent',
-                operation: cacheWarm ? 'cache_warm_dispatched' : 'request_dispatched',
-                status: 'succeeded',
-                durationMs: 0,
-                costUsd: null,
-                dispatchedRequests: 1,
-              });
-              phase = 'request';
-              const response = await (options?.fetch ?? nodFetch)(input, {
-                ...init,
-                ...(guardedFetch ? { headers, redirect: 'error' } : {}),
-                ...(access.provider === 'compatible'
-                  ? {
-                      dispatcher: (endpointConnections ??= new Dispatcher1Wrapper(
-                        new Agent({
-                          headersTimeout: localModelSilenceMs,
-                          bodyTimeout: localModelSilenceMs,
-                        }),
-                      )),
-                    }
-                  : {}),
-              } as RequestInit).catch((error: unknown) => {
-                let cause = error;
-                for (let depth = 0; depth < 4 && cause instanceof Error; depth++) {
-                  const code = (cause as Error & { code?: unknown }).code;
-                  if (typeof code === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(code))
-                    transportCause = code;
-                  cause = cause.cause;
+      ...{
+        fetch: async (input: string | URL | Request, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          if (headers.get('authorization') === `Bearer ${keyless}`) headers.delete('authorization');
+          reportDispatch?.({
+            id: randomUUID(),
+            provider: target.provider,
+            model: target.id,
+            category: 'agent',
+            operation: cacheWarm ? 'cache_warm_dispatched' : 'request_dispatched',
+            status: 'succeeded',
+            durationMs: 0,
+            costUsd: null,
+            dispatchedRequests: 1,
+          });
+          phase = 'request';
+          const response = await (options?.fetch ?? nodFetch)(input, {
+            ...init,
+            ...(guardedFetch ? { headers, redirect: 'error' } : {}),
+            ...(access.provider === 'compatible'
+              ? {
+                  dispatcher: (endpointConnections ??= new Dispatcher1Wrapper(
+                    new Agent({
+                      headersTimeout: localModelSilenceMs,
+                      bodyTimeout: localModelSilenceMs,
+                    }),
+                  )),
                 }
-                throw error;
-              });
-              phase = 'response';
-              status = response.status;
-              return usage ? usage.response(response) : response;
-            },
-          }
-        : {}),
+              : {}),
+          } as RequestInit).catch((error: unknown) => {
+            let cause = error;
+            for (let depth = 0; depth < 4 && cause instanceof Error; depth++) {
+              const code = (cause as Error & { code?: unknown }).code;
+              if (typeof code === 'string' && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(code))
+                transportCause = code;
+              cause = cause.cause;
+            }
+            throw error;
+          });
+          phase = 'response';
+          status = response.status;
+          return usage ? usage.response(response) : response;
+        },
+      },
       onPayload: async (payload, target) => {
         completeRequest = await access.prepareRequest?.(target.id, automatic || cacheWarm);
         const changed = await options?.onPayload?.(payload, target);
@@ -1619,6 +1605,7 @@ export async function createPiModelRuntime(
               message.stopReason !== 'aborted' &&
               !options?.signal?.aborted &&
               (message.stopReason !== 'error' ||
+                isSubscriptionLimit(message.errorMessage ?? '') ||
                 !(
                   isRetryableAssistantError(message) ||
                   isContextOverflow(message, target.contextWindow)

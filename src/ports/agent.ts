@@ -127,6 +127,7 @@ export interface RuntimeContext {
   hourCycle?: 'auto' | 'h12' | 'h23';
   notificationRule?: string;
   rules?: string;
+  assistantName?: string;
   quietHours?: boolean;
   account?: RuntimeAccount;
   connectedApps?: ConnectedApp[];

@@ -6170,7 +6170,7 @@ test(
           onEvent: (event) => {
             if (event.type === 'model_usage') usage.push(event);
             if (event.type === 'provider_usage') {
-              usage.push(event.usage);
+              if (!event.usage.dispatchedRequests) usage.push(event.usage);
               if (event.usage.operation === 'cache_warm' && (outcome === 'failed' || changeContext))
                 completeRefresh();
             }
@@ -11789,7 +11789,9 @@ test('turn-bound reviews and memory writes can finish slowly and still stop befo
             const result = curator.curate(
               { task, instructions: 'Check the synthetic action.', input: {} },
               stopped === undefined ? undefined : stop.signal,
-              (usage) => reports.push(usage),
+              (usage) => {
+                if (!usage.dispatchedRequests) reports.push(usage);
+              },
             );
             const checked =
               stopped !== false
@@ -11846,7 +11848,9 @@ test('turn-bound review and memory timeouts retain their cause while Stop ends r
           const result = curator.curate(
             { task, instructions: 'Check the synthetic action.', input: {} },
             stop.signal,
-            (usage) => reports.push(usage),
+            (usage) => {
+              if (!usage.dispatchedRequests) reports.push(usage);
+            },
           );
           const checked = assert.rejects(result, stopped ? /unavailable|abort/i : /timed out/);
           for (let attempt = 1; attempt <= (stopped ? 1 : 3); attempt++) {
@@ -11915,7 +11919,9 @@ test('model HTTP failures keep their response status within each request and ret
     curator.curate(
       { task: 'access', instructions: 'Check synthetic mail.', input: {} },
       new AbortController().signal,
-      (usage) => reports.push(usage),
+      (usage) => {
+        if (!usage.dispatchedRequests) reports.push(usage);
+      },
     ),
     (error: Error & { providerStatus?: number }) => {
       assert.equal(error.providerStatus, 403);
@@ -12334,7 +12340,9 @@ test('recall moves to the next backup after one failed request and reports every
     }).curate(
       { task: 'recall', instructions: 'Synthetic recall.', input: {} },
       undefined,
-      (event) => usage.push(`${event.model}:${event.status}`),
+      (event) => {
+        if (!event.dispatchedRequests) usage.push(`${event.model}:${event.status}`);
+      },
     );
   assert.equal(await recall(['fixture-primary', 'fixture-backup']), null);
   assert.deepEqual(requests, ['fixture-primary', 'fixture-backup']);
@@ -14930,4 +14938,134 @@ test('model dispatch accounting includes transport failure and cancellation but 
       assert.equal(dispatched.length, mode === 'refused' ? 0 : 1);
       if (dispatched.length) assert.equal(dispatched[0].dispatchedRequests, 1);
     });
+});
+
+test('a completed reply and optional reaction share one model execution without dropping queued input', async (t) => {
+  for (const queued of [false, true])
+    await t.test(String(queued), async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-reaction-count-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      let executions = 0;
+      const reactions: unknown[] = [];
+      const runtime = createAgentRuntime({
+        agent: createPiAgent({
+          provider: 'openai',
+          apiKey: 'fixture-key',
+          sessionRoot: join(directory, 'sessions'),
+          createSession: async (options) => {
+            const result = await createAgentSession(options);
+            result.session.agent.streamFunction = () => {
+              const first = executions++ === 0;
+              const message = fauxAssistantMessage(
+                first
+                  ? [
+                      { type: 'text', text: 'Synthetic complete reply.' },
+                      {
+                        type: 'toolCall',
+                        id: 'reaction',
+                        name: 'react_to_message',
+                        arguments: { messageId: randomUUID(), reaction: '❤️' },
+                      },
+                    ]
+                  : 'Synthetic follow-up reply.',
+                { stopReason: first ? 'toolUse' : 'stop' },
+              );
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: 'start', partial: message });
+              stream.push({ type: 'done', reason: first ? 'toolUse' : 'stop', message });
+              return stream;
+            };
+            return result;
+          },
+        }),
+        computer: fakeComputer(),
+        workspace: fakeWorkspace(),
+      });
+      t.after(() => runtime.dispose());
+      let delivered = false;
+      const result = await runtime.runTurn({
+        ...context(directory),
+        turnId: randomUUID(),
+        prompt: 'Synthetic conversation.',
+        reactToMessage: async (...args) => {
+          reactions.push(args);
+          return { status: 'updated' };
+        },
+        takeMessages: async () => {
+          if (!queued || delivered) return [];
+          delivered = true;
+          return [{ id: randomUUID(), text: 'Synthetic follow-up.', attachments: [] }];
+        },
+      });
+      assert.equal(result.status, 'succeeded');
+      assert.equal(reactions.length, 1);
+      assert.equal(executions, queued ? 2 : 1);
+    });
+});
+
+test('subscription exhaustion dispatches once and never selects a paid curator fallback', async (t) => {
+  let requests = 0;
+  const dispatches: Partial<ProviderUsageEvent>[] = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    requests++;
+    return Response.json(
+      {
+        error: {
+          code: 'subscription_sharing_usage_limit_exceeded',
+          message: 'The ChatGPT user has reached their Subscription Sharing usage limit.',
+        },
+      },
+      { status: 429 },
+    );
+  });
+  const base = smallContextAccess('compatible', 'fixture-subscription', 8192);
+  const subscription: ModelAccess = {
+    ...base,
+    provider: 'openai',
+    method: 'subscription',
+    read: async () => chatgptFixtureCredential(),
+    definition: {
+      ...base.definition,
+      spec: {
+        ...base.definition.spec,
+        provider: 'openai',
+        api: 'openai-responses',
+        baseUrl: 'https://api.openai.com/v1',
+      },
+    },
+  };
+  const curator = createPiMemoryCurator({
+    provider: 'openai',
+    resolve: async () => [subscription, smallContextAccess('compatible', 'fixture-paid', 8192)],
+  });
+  await assert.rejects(
+    curator.curate(
+      { task: 'recall', instructions: 'Synthetic recall', input: {} },
+      undefined,
+      (usage) => dispatches.push(usage),
+    ),
+    /ChatGPT usage limit/,
+  );
+  const directory = await mkdtemp(join(tmpdir(), 'nod-exhaustion-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const runtime = createAgentRuntime({
+    agent: createPiAgent({
+      provider: 'openai',
+      resolve: async () => [subscription, smallContextAccess('compatible', 'fixture-paid', 8192)],
+      sessionRoot: join(directory, 'sessions'),
+    }),
+    computer: fakeComputer(),
+    workspace: fakeWorkspace(),
+  });
+  t.after(() => runtime.dispose());
+  await assert.rejects(
+    runtime.runTurn({ ...context(directory), turnId: randomUUID(), prompt: 'Synthetic question.' }),
+    /Subscription Sharing usage limit/,
+  );
+  assert.equal(requests, 2);
+  assert.equal(
+    dispatches.reduce((count, row) => count + (row.dispatchedRequests ?? 0), 0),
+    1,
+  );
+  assert.equal(dispatches.filter((row) => !row.dispatchedRequests).length, 1);
 });

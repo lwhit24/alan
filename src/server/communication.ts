@@ -1,3 +1,4 @@
+import { defaultAssistantName } from '../shared/assistant.ts';
 import type { Pool } from 'pg';
 import { computerInternalArgs, isComputerAction } from './computer-use.ts';
 import { z } from 'zod';
@@ -299,6 +300,7 @@ export async function loadConversationLanguage(
 }
 
 export function createCommunication(options: {
+  assistantName?: () => Promise<string>;
   pool: Pool;
   ownerId: string;
   preferences?: () => Promise<string[]>;
@@ -421,7 +423,8 @@ export function createCommunication(options: {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       const result = await options.review(
-        instructions,
+        `${instructions}
+Your conversational name is ${JSON.stringify((await options.assistantName?.()) ?? defaultAssistantName)}. Nod is the application, not your name.`,
         {
           purpose,
           languageContext: language,

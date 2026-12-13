@@ -1,3 +1,4 @@
+import { defaultAssistantName } from '../shared/assistant.ts';
 import type { MonitoringResult } from '../shared/task-monitoring.ts';
 import type { FlightSearch } from '../ports/flights.ts';
 import { presentationInputSchema, type Presentation } from '../shared/presentation.ts';
@@ -1129,17 +1130,29 @@ export function createAgentRuntime(dependencies: {
             };
           });
       const system =
-        context.proactivity?.instructions ??
-        systemPrompt(workspace, dependencies.skills, context.taskContext, context.background);
+        (context.proactivity?.instructions
+          ? `Your name is ${JSON.stringify(context.assistantName ?? defaultAssistantName)}. Nod is the application.\n${context.proactivity.instructions}`
+          : undefined) ??
+        systemPrompt(
+          workspace,
+          dependencies.skills,
+          context.taskContext,
+          context.background,
+          false,
+          context.assistantName,
+        );
       const compactInstructions = {
         systemPrompt:
-          context.proactivity?.instructions ??
+          (context.proactivity?.instructions
+            ? `Your name is ${JSON.stringify(context.assistantName ?? defaultAssistantName)}. Nod is the application.\n${context.proactivity.instructions}`
+            : undefined) ??
           systemPrompt(
             workspace,
             dependencies.skills,
             context.taskContext,
             context.background,
             true,
+            context.assistantName,
           ),
         ownerContext: compactOwnerContext(context),
       };
@@ -1510,7 +1523,7 @@ export function createAgentRuntime(dependencies: {
       const opening = agent.open({
         ...execution,
         ...(context.model ? { model: context.model } : {}),
-        ...(!context.modelChosen && (context.taskContext || coordinator)
+        ...(!context.modelChosen && coordinator && !context.taskContext
           ? { lighterEffort: true }
           : {}),
         automatic: Boolean(context.automatic),

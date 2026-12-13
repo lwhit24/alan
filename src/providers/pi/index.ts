@@ -1,3 +1,4 @@
+import { isSubscriptionLimit } from '../../shared/model-quota.ts';
 import type { ProviderUsageEvent } from '../../ports/provider-usage.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -521,6 +522,11 @@ export function createPiAgent(options: {
             );
             break;
           } catch (error) {
+            if (
+              (error as { movesOn?: boolean })?.movesOn === false ||
+              isSubscriptionLimit(String((error as Error)?.message))
+            )
+              throw error;
             failure ??= error;
           }
         }
@@ -865,7 +871,8 @@ export function createPiAgent(options: {
         compaction: budget.compaction,
         transport: 'sse',
         steeringMode: 'all',
-        cacheWarming: input.keepWarm ? 'idle' : 'streaming',
+        cacheWarming:
+          access?.method === 'subscription' ? 'off' : input.keepWarm ? 'idle' : 'streaming',
         retry,
       });
       const extensionLoader = new DefaultResourceLoader({
@@ -1258,14 +1265,20 @@ export function createPiAgent(options: {
           )
         )
           return { action: 'end' as const };
+        const reactionComplete =
+          turn.toolResults.length > 0 &&
+          turn.toolResults.every((tool) => tool.toolName === 'react_to_message' && !tool.isError) &&
+          turn.message.content.some((part) => part.type === 'text' && part.text.trim());
+        let queued = false;
         if (
           input.nextMessages &&
           result?.action !== 'end' &&
           ['stop', 'toolUse'].includes(turn.message.stopReason)
         )
           for (const message of await input.nextMessages({
-            ending: turn.message.stopReason === 'stop',
+            ending: reactionComplete || turn.message.stopReason === 'stop',
           })) {
+            queued = true;
             if (message.audio && readsNativeAudio(model))
               await session.sendCustomMessage(
                 audioMessage(message.text, message.images, message.audio),
@@ -1273,6 +1286,8 @@ export function createPiAgent(options: {
               );
             else await session.steer(message.text, message.images);
           }
+        if (reactionComplete && !queued && result?.action !== 'continue')
+          return { action: 'end' as const };
         return result ?? undefined;
       };
       const startEarly = (message: AssistantMessage, index: number) => {
@@ -1426,6 +1441,8 @@ export function createPiAgent(options: {
           }
         }
         if (event.type === 'message_end' && event.message.role === 'assistant') {
+          if (isSubscriptionLimit(event.message.errorMessage ?? ''))
+            settings.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
           const overflow = isContextOverflow(event.message, model.contextWindow);
           toolCallCount = Math.max(
             1,

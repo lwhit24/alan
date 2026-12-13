@@ -1,3 +1,4 @@
+import { isSubscriptionLimit, subscriptionLimitText } from '../../shared/model-quota.ts';
 import {
   InMemoryCredentialStore,
   getSupportedThinkingLevels,
@@ -110,7 +111,17 @@ export function createPiMemoryCurator(options: {
       return {
         ...(await createPiModelRuntime(access, {
           automatic,
-          reportDispatch: (usage) => report?.({ ...usage, model: usage.model!, costUsd: null }),
+          reportDispatch: (usage) =>
+            report?.({
+              id: usage.id,
+              provider: usage.provider,
+              model: usage.model!,
+              operation: usage.operation,
+              dispatchedRequests: 1,
+              status: 'succeeded',
+              durationMs: 0,
+              costUsd: null,
+            }),
         })),
         effort: access.effort,
         hasTextCompanion: Boolean(access.textModel),
@@ -327,6 +338,8 @@ export function createPiMemoryCurator(options: {
             }),
           );
         capturePiModelCall(options.traces, call, { source: 'curator', task });
+        if (isSubscriptionLimit(reply.errorMessage ?? ''))
+          throw Object.assign(new Error(subscriptionLimitText), { movesOn: false });
         return reply;
       };
       const retryOptions = {

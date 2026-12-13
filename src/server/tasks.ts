@@ -1,3 +1,5 @@
+import { subscriptionRetryAt, subscriptionNoticeNeeded } from './model-capacity.ts';
+import { subscriptionLimitText, isSubscriptionLimit } from '../shared/model-quota.ts';
 import type { FastifyInstance } from 'fastify';
 import type { Pool, PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
@@ -998,7 +1000,10 @@ export function createTasks(options: {
         [ownerId, row.id],
       );
     if (retry) await wakeThreadAt(client, retry);
-    if (notice.rowCount)
+    if (
+      notice.rowCount &&
+      (!isSubscriptionLimit(reason) || (await subscriptionNoticeNeeded(client, ownerId)))
+    )
       await insertAssistantMessage(client, { turnId: row.turn_id, threadId }, reason);
   }
   async function resumeMonitoring(
@@ -1052,7 +1057,25 @@ export function createTasks(options: {
       );
       const plain: typeof rows = [];
       const withCheck: typeof rows = [];
+      const capacityRetryAt = await subscriptionRetryAt(client, ownerId);
       for (const row of rows) {
+        if (capacityRetryAt) {
+          if (row.generation !== null)
+            await holdMonitoring(
+              client,
+              row,
+              threadId,
+              new MonitoringLimitError(subscriptionLimitText, capacityRetryAt),
+            );
+          else {
+            await client.query(
+              "UPDATE tasks SET next_check=$3,now_text=$4 WHERE owner_id=$1 AND id=$2 AND state='open'",
+              [ownerId, row.id, capacityRetryAt, subscriptionLimitText],
+            );
+            await wakeThreadAt(client, capacityRetryAt);
+          }
+          continue;
+        }
         if (row.generation !== null) {
           try {
             if (row.wake_check && options.evaluateWakeCheck) {

@@ -1,3 +1,4 @@
+import { defaultAssistantName } from '../shared/assistant.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { PoolClient } from 'pg';
@@ -382,6 +383,7 @@ export function createOnboardingSuggestions(options: {
   ownerId: string;
   observe?<T>(operation: () => Promise<T>): Promise<T>;
   curator: MemoryCurator;
+  assistantName?: () => Promise<string>;
   answers(): Promise<string[]>;
   timeZone(): Promise<string | null>;
   telegram(): Promise<boolean>;
@@ -538,7 +540,14 @@ export function createOnboardingSuggestions(options: {
     signal: AbortSignal,
   ) {
     const raw = await options.curator.curate(
-      { task: 'plan', instructions, input: { ...currentTime(timeZone), ...input } },
+      {
+        task: 'plan',
+        instructions: instructions.replace(
+          'You are Nod,',
+          `You are ${JSON.stringify((await options.assistantName?.()) ?? defaultAssistantName)},`,
+        ),
+        input: { ...currentTime(timeZone), ...input },
+      },
       signal,
     );
     signal.throwIfAborted();
@@ -549,7 +558,7 @@ export function createOnboardingSuggestions(options: {
         .curate(
           {
             task: 'plan',
-            instructions: `${instructions} This is a repair of previous. Correct every listed problem. Keep tasks that still satisfy the rules at now, including their source and kind. Shorten an overlong title to at most eight words while retaining its concrete work and named subject; do not repeat the rejected wording.`,
+            instructions: `${instructions.replace('You are Nod,', `You are ${JSON.stringify((await options.assistantName?.()) ?? defaultAssistantName)},`)} This is a repair of previous. Correct every listed problem. Keep tasks that still satisfy the rules at now, including their source and kind. Shorten an overlong title to at most eight words while retaining its concrete work and named subject; do not repeat the rejected wording.`,
             input: {
               ...currentTime(timeZone),
               ...input,
@@ -1028,7 +1037,10 @@ export function createOnboardingSuggestions(options: {
       .curate(
         {
           task: 'ideas',
-          instructions: followInstructions,
+          instructions: followInstructions.replace(
+            'You are Nod,',
+            `You are ${JSON.stringify((await options.assistantName?.()) ?? defaultAssistantName)},`,
+          ),
           input: {
             ...currentTime(await options.timeZone().catch(() => null)),
             messages: messages.map(({ role, text }) => ({ role, text })),
