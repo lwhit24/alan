@@ -2441,3 +2441,47 @@ test('updates email keeps fixed answers scoped to each submission across route i
   assert.equal((await signup(personalBusiness)).statusCode, 200);
   assert.deepEqual(sent[2], personalBusiness);
 });
+
+test('subscription exhaustion never advances the memory reflection cursor or consumes malformed-response retries', async () => {
+  const { createMemoryLearning } = await import('../src/server/memory-learning.ts');
+  const pool = {
+    query: async () => ({
+      rows: [
+        {
+          id: randomUUID(),
+          text: 'I prefer synthetic amber light.',
+          at: '2026-02-01T00:00:00.000000Z',
+          zone: 'UTC',
+        },
+      ],
+    }),
+  } as unknown as pg.Pool;
+  const memory = createMemoryService({
+    pool,
+    ownerId: 'synthetic-capacity-memory',
+    store: memoryObjectStore(),
+  });
+  await memory.edit((tree) => {
+    tree.reflected = '2026-01-01T00:00:00.000000Z/00000000-0000-0000-0000-000000000000';
+    tree.retries = 2;
+  });
+  const before = await memory.load();
+  const learning = createMemoryLearning({
+    pool,
+    ownerId: 'synthetic-capacity-memory',
+    memory,
+    curator: {
+      id: 'fixture',
+      configured: true,
+      curate: async () => {
+        throw new Error('The ChatGPT user has reached their Subscription Sharing usage limit.');
+      },
+    },
+  });
+  for (let attempt = 0; attempt < 4; attempt++)
+    await assert.rejects(learning.reflect(), /Subscription Sharing usage limit/);
+  const after = await memory.load();
+  assert.equal(after.reflected, before.reflected);
+  assert.equal(after.retries, 2);
+  assert.deepEqual(after.entries, before.entries);
+});

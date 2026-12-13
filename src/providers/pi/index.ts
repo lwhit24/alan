@@ -1267,7 +1267,19 @@ export function createPiAgent(options: {
           return { action: 'end' as const };
         const reactionComplete =
           turn.toolResults.length > 0 &&
-          turn.toolResults.every((tool) => tool.toolName === 'react_to_message' && !tool.isError) &&
+          turn.toolResults.every((tool) => {
+            if (tool.toolName !== 'react_to_message' || tool.isError) return false;
+            try {
+              const result = JSON.parse(
+                tool.content
+                  .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+                  .join('\n'),
+              );
+              return result.status === 'updated' || result.status === 'unchanged';
+            } catch {
+              return false;
+            }
+          }) &&
           turn.message.content.some((part) => part.type === 'text' && part.text.trim());
         let queued = false;
         if (

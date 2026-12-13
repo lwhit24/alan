@@ -3583,7 +3583,13 @@ async function executeTurn(turn: any, dependencies: ThreadDependencies) {
           );
           if (capacityBlocked) {
             if (await subscriptionNoticeNeeded(client, ownerId))
-              await insertAssistantMessage(client, { turnId, threadId }, subscriptionLimitText);
+              await insertAssistantMessage(
+                client,
+                { turnId, threadId },
+                subscriptionLimitText,
+                [],
+                `capacity-failure:${turnId}`,
+              );
           }
           await sendDrain(client, threadId, retryAt);
           return true;

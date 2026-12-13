@@ -1,3 +1,4 @@
+import { isSubscriptionLimit } from '../shared/model-quota.ts';
 import { logFailure } from './failure-log.ts';
 import type { Pool } from 'pg';
 import type { PgBoss } from 'pg-boss';
@@ -96,7 +97,10 @@ export function createMemoryLearning(options: {
   async function ask(instructions: string, input: object) {
     const reply = await options.curator
       .curate({ task: 'reflect', instructions, input })
-      .catch((error) => logFailure('memory_maintenance_failed', error));
+      .catch((error) => {
+        if (isSubscriptionLimit(String(error?.message))) throw error;
+        logFailure('memory_maintenance_failed', error);
+      });
     const parsed = answer.safeParse(reply);
     return parsed.success ? parsed.data.ops : undefined;
   }

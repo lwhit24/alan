@@ -6012,6 +6012,7 @@ test(
         const refreshCompleted = new Promise<void>((resolve) => {
           completeRefresh = resolve;
         });
+        const dispatched: ProviderUsageEvent[] = [];
         const usage: Array<{
           id: string;
           operation?: string;
@@ -6170,6 +6171,7 @@ test(
           onEvent: (event) => {
             if (event.type === 'model_usage') usage.push(event);
             if (event.type === 'provider_usage') {
+              if (event.usage.dispatchedRequests) dispatched.push(event.usage);
               if (!event.usage.dispatchedRequests) usage.push(event.usage);
               if (event.usage.operation === 'cache_warm' && (outcome === 'failed' || changeContext))
                 completeRefresh();
@@ -6201,6 +6203,10 @@ test(
         assert.equal(realRequests, 2);
         assert.ok(requests > realRequests);
         assert.equal(usage.length, requests);
+        assert.equal(
+          dispatched.reduce((count, row) => count + (row.dispatchedRequests ?? 0), 0),
+          requests,
+        );
         assert.equal(traces.length, requests);
         assert.equal(
           traces.filter((trace) => trace.metadata.request_kind === 'regular').length,
@@ -14941,8 +14947,12 @@ test('model dispatch accounting includes transport failure and cancellation but 
 });
 
 test('a completed reply and optional reaction share one model execution without dropping queued input', async (t) => {
-  for (const queued of [false, true])
-    await t.test(String(queued), async () => {
+  for (const [queued, supported] of [
+    [false, true],
+    [true, true],
+    [false, false],
+  ] as const)
+    await t.test(`${queued}:${supported}`, async () => {
       const directory = await mkdtemp(join(tmpdir(), 'nod-reaction-count-'));
       t.after(() => rm(directory, { recursive: true, force: true }));
       let executions = 0;
@@ -14989,7 +14999,7 @@ test('a completed reply and optional reaction share one model execution without 
         prompt: 'Synthetic conversation.',
         reactToMessage: async (...args) => {
           reactions.push(args);
-          return { status: 'updated' };
+          return supported ? { status: 'updated' } : { status: 'skipped', reason: 'unsupported' };
         },
         takeMessages: async () => {
           if (!queued || delivered) return [];
@@ -14999,7 +15009,7 @@ test('a completed reply and optional reaction share one model execution without 
       });
       assert.equal(result.status, 'succeeded');
       assert.equal(reactions.length, 1);
-      assert.equal(executions, queued ? 2 : 1);
+      assert.equal(executions, queued || !supported ? 2 : 1);
     });
 });
 

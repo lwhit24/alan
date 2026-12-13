@@ -1004,7 +1004,13 @@ export function createTasks(options: {
       notice.rowCount &&
       (!isSubscriptionLimit(reason) || (await subscriptionNoticeNeeded(client, ownerId)))
     )
-      await insertAssistantMessage(client, { turnId: row.turn_id, threadId }, reason);
+      await insertAssistantMessage(
+        client,
+        { turnId: row.turn_id, threadId },
+        reason,
+        [],
+        isSubscriptionLimit(reason) ? `capacity-failure:${row.turn_id}` : undefined,
+      );
   }
   async function resumeMonitoring(
     client: PoolClient,
