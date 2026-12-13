@@ -339,7 +339,13 @@ export function createPiMemoryCurator(options: {
           );
         capturePiModelCall(options.traces, call, { source: 'curator', task });
         if (isSubscriptionLimit(reply.errorMessage ?? ''))
-          throw Object.assign(new Error(subscriptionLimitText), { movesOn: false });
+          throw Object.assign(new Error(subscriptionLimitText), {
+            movesOn: false,
+            code: 'subscription_usage_limit',
+            status:
+              Number([...String(reply.errorMessage).matchAll(/\(HTTP (\d{3})\)/g)].at(-1)?.[1]) ||
+              undefined,
+          });
         return reply;
       };
       const retryOptions = {

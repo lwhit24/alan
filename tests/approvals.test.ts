@@ -6262,3 +6262,26 @@ test('trust.answer bounds reply interpretation with a timeout and honors caller 
     releaseCurate();
   }
 });
+
+test('channel presentation reports subscription exhaustion locally without another review or an approval fallback', async () => {
+  let reviews = 0;
+  const communication = createCommunication({
+    pool: {} as import('pg').Pool,
+    ownerId: 'synthetic-capacity',
+    review: async () => {
+      reviews++;
+      throw new Error(
+        'The ChatGPT user has reached their Subscription Sharing usage limit. (HTTP 429)',
+      );
+    },
+  });
+  const text = await communication.present(null, { kind: 'command', command: 'status', data: {} });
+  assert.match(text, /ChatGPT usage limit/);
+  assert.doesNotMatch(text, /HTTP|Subscription Sharing|settings/);
+  assert.equal(reviews, 1);
+  assert.throws(
+    () => communication.present(null, { kind: 'confirmation' }),
+    /saved action description/,
+  );
+  assert.equal(reviews, 1);
+});
