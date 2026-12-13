@@ -1237,11 +1237,13 @@ export async function createPiModelRuntime(
     trace,
     readAudio,
     reportCacheUsage,
+    reportDispatch,
     automatic = false,
   }: {
     trace?: (call: PiModelCall) => void;
     readAudio?: AgentSessionOptions['readAudio'];
     reportCacheUsage?: (usage: ProviderUsageEvent) => void;
+    reportDispatch?: (usage: ProviderUsageEvent) => void;
     automatic?: boolean;
   } = {},
 ) {
@@ -1444,6 +1446,17 @@ export async function createPiModelRuntime(
               const headers = new Headers(init?.headers);
               if (headers.get('authorization') === `Bearer ${keyless}`)
                 headers.delete('authorization');
+              reportDispatch?.({
+                id: randomUUID(),
+                provider: target.provider,
+                model: target.id,
+                category: 'agent',
+                operation: cacheWarm ? 'cache_warm_dispatched' : 'request_dispatched',
+                status: 'succeeded',
+                durationMs: 0,
+                costUsd: null,
+                dispatchedRequests: 1,
+              });
               phase = 'request';
               const response = await (options?.fetch ?? nodFetch)(input, {
                 ...init,

@@ -1,3 +1,4 @@
+import type { ProviderUsageEvent } from '../../ports/provider-usage.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
@@ -577,6 +578,8 @@ export function createPiAgent(options: {
                 parentRunId: input.parentRunId,
               },
             )),
+        reportDispatch: (usage: ProviderUsageEvent) =>
+          input.onEvent({ type: 'provider_usage', usage: { ...usage, turnId: input.turnId } }),
         reportCacheUsage: (usage) =>
           input.onEvent({
             type: 'provider_usage',

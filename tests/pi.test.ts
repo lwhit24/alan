@@ -747,7 +747,10 @@ test('streamed content part arrays reach the answer as text', async (t) => {
     [compatible, ['Synthetic answer.']],
     [mistral, ['thinking', 'Synthetic answer.']],
   ] as const) {
-    const { runtime, model } = await createPiModelRuntime(access);
+    const dispatched: ProviderUsageEvent[] = [];
+    const { runtime, model } = await createPiModelRuntime(access, {
+      reportDispatch: (usage) => dispatched.push(usage),
+    });
     const streamed: string[] = [];
     const events = runtime.streamSimple(model, {
       messages: [{ role: 'user', content: 'Synthetic question.', timestamp: 1 }],
@@ -755,6 +758,10 @@ test('streamed content part arrays reach the answer as text', async (t) => {
     for await (const event of events) if (event.type === 'text_delta') streamed.push(event.delta);
     const result = await events.result();
     assert.equal(streamed.join(''), 'Synthetic answer.');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].dispatchedRequests, 1);
+    assert.equal(dispatched[0].costUsd, null);
+    assert.equal(JSON.stringify(dispatched).includes('fixture-parts-key'), false);
     assert.deepEqual(
       result.content.map((block) => (block.type === 'text' ? block.text : block.type)),
       blocks,
@@ -14893,4 +14900,34 @@ test('a model stream that stalls after its first event outlasts the first-event 
   const reply = await completion;
   assert.equal(reply.stopReason, 'error');
   assert.match(reply.errorMessage!, /stopped responding for 600 seconds, so the request timed out/);
+});
+
+test('model dispatch accounting includes transport failure and cancellation but excludes preparation refusal', async (t) => {
+  for (const mode of ['failure', 'cancelled', 'refused'] as const)
+    await t.test(mode, async () => {
+      const dispatched: ProviderUsageEvent[] = [];
+      const controller = new AbortController();
+      const access = smallContextAccess('compatible', 'fixture-dispatch', 8192);
+      if (mode === 'refused')
+        access.prepareRequest = async () => {
+          throw new Error('Synthetic refusal');
+        };
+      const { runtime, model } = await createPiModelRuntime(access, {
+        reportDispatch: (usage) => dispatched.push(usage),
+      });
+      const events = runtime.streamSimple(
+        model,
+        { messages: [{ role: 'user', content: 'Synthetic question', timestamp: 1 }] },
+        {
+          signal: controller.signal,
+          fetch: async () => {
+            if (mode === 'cancelled') controller.abort();
+            throw new Error('Synthetic transport failure');
+          },
+        },
+      );
+      await events.result();
+      assert.equal(dispatched.length, mode === 'refused' ? 0 : 1);
+      if (dispatched.length) assert.equal(dispatched[0].dispatchedRequests, 1);
+    });
 });

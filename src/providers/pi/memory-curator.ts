@@ -94,7 +94,11 @@ export function createPiMemoryCurator(options: {
   estimateAnthropicRequestUsd?: (model: Model<Api>, body: RequestInit['body']) => number | null;
 }): MemoryCurator {
   let loaded: ReturnType<typeof load> | undefined;
-  async function load(automatic: boolean, resolved: ModelAccess | ModelAccess[] | undefined) {
+  async function load(
+    automatic: boolean,
+    resolved: ModelAccess | ModelAccess[] | undefined,
+    report?: Parameters<MemoryCurator['curate']>[2],
+  ) {
     const access = [resolved ?? []].flat()[0];
     if (options.resolve && !access) throw new Error('The selected model is unavailable.');
     if (access)
@@ -104,7 +108,10 @@ export function createPiMemoryCurator(options: {
       );
     if (access)
       return {
-        ...(await createPiModelRuntime(access, { automatic })),
+        ...(await createPiModelRuntime(access, {
+          automatic,
+          reportDispatch: (usage) => report?.({ ...usage, model: usage.model!, costUsd: null }),
+        })),
         effort: access.effort,
         hasTextCompanion: Boolean(access.textModel),
         subscription: access.method === 'subscription',
@@ -173,7 +180,7 @@ export function createPiMemoryCurator(options: {
       const turnBound =
         signal !== undefined && ['review', 'access', 'skill', 'remember'].includes(task);
       if (options.resolve) loaded = undefined;
-      loaded ??= load(automatic, candidates).catch((error) => {
+      loaded ??= load(automatic, candidates, report).catch((error) => {
         loaded = undefined;
         throw error;
       });
