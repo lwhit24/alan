@@ -610,7 +610,7 @@ export const toolDefinitions = {
   ),
   react_to_message: defineTool(
     'react_to_message',
-    'Add one fitting emoji to an owner message (e.g. 👍, 👌, 📝), or null to remove it. Use to quickly acknowledge FYIs, new context, or short updates when no full reply is needed, varying with brief replies like "Got it." so it feels natural. A reaction never grants permission.',
+    'Optionally set or replace a contextual emoji on an owner message, or null to remove it. Choose early with substantial work tools. Ordinary conversation often needs none. Include a complete normal reply in the same response when sufficient. A reaction never grants permission.',
     Type.Object({
       messageId: Type.String({ pattern: '^[0-9a-fA-F-]{36}$' }),
       reaction: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),

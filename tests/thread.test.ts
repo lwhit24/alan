@@ -3015,6 +3015,59 @@ test(
             ).rowCount,
             1,
           );
+          await db.pool.query(
+            "CREATE TABLE model_connections(id uuid PRIMARY KEY,owner_id text NOT NULL,provider text NOT NULL,method text NOT NULL,label text NOT NULL,status text NOT NULL,models jsonb NOT NULL,managed boolean NOT NULL,request_failures jsonb NOT NULL DEFAULT '{}')",
+          );
+          const savedPolicy = (
+            await db.pool.query(
+              'SELECT until_at,held_reason FROM task_monitoring WHERE task_id=$1',
+              [task!.id],
+            )
+          ).rows[0];
+          const savedCheckpoint = (
+            await db.pool.query('SELECT next_check FROM tasks WHERE id=$1', [task!.id])
+          ).rows[0].next_check;
+          const capacityId = randomUUID();
+          await db.pool.query(
+            "INSERT INTO model_connections(id,owner_id,provider,method,label,status,models,managed,request_failures) VALUES($1,$2,'openai','subscription','Synthetic capacity','connected','[]',false,$3)",
+            [
+              capacityId,
+              ownerId,
+              JSON.stringify({
+                fixture: {
+                  reason:
+                    "I've reached my ChatGPT usage limit for now. I won't be able to process new requests until it resets.",
+                  retryAt: Date.now() + 3_600_000,
+                },
+              }),
+            ],
+          );
+          try {
+            await db.pool.query("UPDATE tasks SET state='open',next_check=$2 WHERE id=$1", [
+              task!.id,
+              new Date(clock.getTime() - 1),
+            ]);
+            await db.pool.query(
+              "UPDATE task_monitoring SET state='active',until_at=$2 WHERE task_id=$1",
+              [task!.id, new Date(clock.getTime() - 1)],
+            );
+            await service.resumeDue(threadId);
+            const expired = (
+              await db.pool.query('SELECT state FROM task_monitoring WHERE task_id=$1', [task!.id])
+            ).rows[0];
+            assert.equal(expired.state, 'expired');
+            assert.equal(cycles, 4);
+          } finally {
+            await db.pool.query('DROP TABLE model_connections');
+            await db.pool.query(
+              "UPDATE task_monitoring SET state='active',until_at=$2,held_reason=$3 WHERE task_id=$1",
+              [task!.id, savedPolicy.until_at, savedPolicy.held_reason],
+            );
+            await db.pool.query(
+              "UPDATE tasks SET state='open',closed_at=NULL,next_check=$2 WHERE id=$1",
+              [task!.id, savedCheckpoint],
+            );
+          }
           const stopped = await transaction(async (client) => {
             await thread.lockThread(client);
             return thread.cancelTurns(client, threadId, { background: true });
@@ -13712,6 +13765,38 @@ test(
             for (const item of cases) modelErrors.set(item.prompt, item.error);
             for (const item of cases) {
               const submitted = await thread.submitUserMessage(item.prompt);
+              if (/model-(?:subscription|workplace)-usage-cap-fixture/.test(item.prompt)) {
+                await waitFor(async () =>
+                  Boolean(
+                    (
+                      await db.pool.query(
+                        "SELECT 1 FROM turns WHERE id=$1 AND status='queued' AND start_after>now()",
+                        [submitted.turnId],
+                      )
+                    ).rowCount,
+                  ),
+                );
+                const notices = await db.pool.query(
+                  "SELECT text FROM messages WHERE owner_id='local-development' AND role='assistant' AND text LIKE '%ChatGPT usage limit%' ORDER BY created_at DESC",
+                );
+                assert.ok(notices.rowCount);
+                assert.doesNotMatch(
+                  notices.rows[0].text,
+                  /HTTP|subscription_sharing|settings\/models/,
+                );
+                const held = (
+                  await db.pool.query('SELECT retry_count,start_after FROM turns WHERE id=$1', [
+                    submitted.turnId,
+                  ])
+                ).rows[0];
+                assert.equal(held.retry_count, 1);
+                assert.ok(held.start_after.getTime() > Date.now() + 20 * 60_000);
+                await db.pool.query(
+                  "UPDATE turns SET status='cancelled',finished_at=now() WHERE id=$1",
+                  [submitted.turnId],
+                );
+                continue;
+              }
               await waitFor(settled(submitted.turnId));
               await waitFor(async () =>
                 Boolean(

@@ -1,3 +1,5 @@
+import { isSubscriptionLimit } from '../shared/model-quota.ts';
+import { subscriptionRetryAt } from './model-capacity.ts';
 import type { Pool } from 'pg';
 import { z } from 'zod';
 import type { MemoryCurator } from '../ports/memory-curator.ts';
@@ -111,10 +113,18 @@ export function createProcedureCurator(options: {
       .catch((error) => logFailure('procedure_curate_save_failed', error, { taskId }));
   }
 
-  async function enqueue(taskId: string) {
+  async function enqueue(taskId: string, startAfter?: Date) {
     if (!curator.configured) return;
     await boss
-      .send(queue, { taskId }, { singletonKey: `curate:${taskId}`, retryLimit: 0 })
+      .send(
+        queue,
+        { taskId },
+        {
+          singletonKey: `curate:${taskId}${startAfter ? `:capacity:${startAfter.getTime()}` : ''}`,
+          retryLimit: 0,
+          ...(startAfter ? { startAfter } : {}),
+        },
+      )
       .catch((error) => logFailure('procedure_curate_enqueue', error, { taskId }));
   }
 
@@ -123,9 +133,14 @@ export function createProcedureCurator(options: {
     const run = () =>
       boss.work<{ taskId: string }>(queue, { localConcurrency: 1 }, async (jobs) => {
         for (const job of jobs)
-          await inspectTask(job.data.taskId).catch((error) =>
-            logFailure('procedure_curate_failed', error, { taskId: job.data.taskId }),
-          );
+          await inspectTask(job.data.taskId).catch(async (error) => {
+            if (isSubscriptionLimit(String(error?.message)))
+              await enqueue(
+                job.data.taskId,
+                (await subscriptionRetryAt(pool, ownerId)) ?? new Date(Date.now() + 30 * 60_000),
+              );
+            else logFailure('procedure_curate_failed', error, { taskId: job.data.taskId });
+          });
       });
     if (options.consumers)
       await options.consumers.register({

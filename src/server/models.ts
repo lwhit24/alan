@@ -1,3 +1,4 @@
+import { isSubscriptionLimit, subscriptionLimitText } from '../shared/model-quota.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { FastifyInstance } from 'fastify';
@@ -529,6 +530,7 @@ export function createModelService(options: {
   function requestAccess(
     row: ModelRecord,
   ): Pick<ModelAccess, 'read' | 'prepareRequest' | 'reserve'> {
+    const probeKey = randomUUID();
     return {
       read: () => read(row.id),
       reserve,
@@ -540,6 +542,51 @@ export function createModelService(options: {
             tag,
           ),
         ).get(modelId);
+        for (const subscription of rows.filter(
+          (item) =>
+            item.method === 'subscription' &&
+            (item.id === row.id || item.id === selection?.connectionId),
+        )) {
+          const subscriptionTag = credentialTag(await read(subscription.id));
+          const exhausted = failures(subscription, subscriptionTag).filter(([, item]) =>
+            isSubscriptionLimit(item.reason),
+          );
+          if (!exhausted.length) continue;
+          const pause = (until: number) =>
+            Object.assign(new ModelRequestError(subscriptionLimitText), {
+              movesOn: false,
+              retryAt: new Date(until),
+            });
+          if (row.id !== subscription.id)
+            throw pause(
+              Math.max(Date.now() + 300_000, ...exhausted.map(([, item]) => item.retryAt)),
+            );
+          await store.change((state) => {
+            const saved = state.connections.find((item) => item.id === subscription.id);
+            if (!saved || credentialTag(credential(saved)) !== subscriptionTag) return;
+            const current = failures(saved, subscriptionTag).filter(([, item]) =>
+              isSubscriptionLimit(item.reason),
+            );
+            for (const [, item] of current) {
+              if (
+                item.retryAt > Date.now() ||
+                ((item.probeUntil ?? 0) > Date.now() && item.probeKey !== probeKey)
+              )
+                throw pause(Math.max(item.retryAt, item.probeUntil ?? 0));
+            }
+            if (
+              current.some(
+                ([, item]) => item.probeKey === probeKey && (item.probeUntil ?? 0) > Date.now(),
+              )
+            )
+              return;
+            for (const [, item] of current) {
+              item.probeUntil = Date.now() + 300_000;
+              item.probeKey = probeKey;
+            }
+          });
+          await reload();
+        }
         if (automatic && failure && Date.now() < failure.retryAt)
           throw new ConnectionError(
             `${modelProviderNames[row.provider]} failed the last request to ${modelId} (${failure.reason}). Automatic requests to this model are paused until a request succeeds. Check this connection in ${appPages['/settings/models']} or ask again to make a new request.`,
@@ -560,13 +607,24 @@ export function createModelService(options: {
             rows.find((item) => item.id === row.id),
             tag,
           );
-          if (!error && !recorded.some(([id]) => id === modelId)) return;
+          if (
+            !error &&
+            !recorded.some(
+              ([id, item]) =>
+                id === modelId ||
+                (row.method === 'subscription' && isSubscriptionLimit(item.reason)),
+            )
+          )
+            return;
           try {
             await store.change((state) => {
               const saved = state.connections.find((item) => item.id === row.id);
               if (!saved || credentialTag(credential(saved)) !== tag) return;
               const current = new Map(failures(saved, tag));
               if (!error) {
+                if (row.method === 'subscription')
+                  for (const [id, item] of current)
+                    if (isSubscriptionLimit(item.reason)) current.delete(id);
                 if (current.delete(modelId))
                   for (const item of current.values())
                     item.retryAt = Math.min(item.retryAt, Date.now());
@@ -582,8 +640,16 @@ export function createModelService(options: {
               saved.requestFailures[modelId] = {
                 credentialTag: tag,
                 failures: count,
-                retryAt: Date.now() + failureWindow(count),
-                reason: redactSecretText(modelFailureReason(error))
+                retryAt:
+                  Date.now() +
+                  (row.method === 'subscription' && isSubscriptionLimit(error)
+                    ? Math.max(30 * 60_000, failureWindow(count))
+                    : failureWindow(count)),
+                reason: redactSecretText(
+                  row.method === 'subscription' && isSubscriptionLimit(error)
+                    ? subscriptionLimitText
+                    : modelFailureReason(error),
+                )
                   .replace(/\s*\[request phase: [^\]]*\]\s*$/, '')
                   .replace(/\s+/g, ' ')
                   .trim()

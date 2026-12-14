@@ -35,6 +35,7 @@ export interface SetupRun {
   costUsd: number;
   unpricedCalls: number;
   modelCalls: number;
+  modelDispatches?: number;
   tokens: number;
   compactions: number;
   seconds: number;
@@ -57,6 +58,7 @@ export interface QuestionRun {
     costUsd: number;
     unpricedCalls?: number;
     modelCalls: number;
+    modelDispatches?: number;
     notes: number;
     confirmed: number;
     learned: number;
@@ -151,4 +153,32 @@ export function judgePrompt(
   if (task === 'single-session-preference')
     return `I will give you a question, a rubric for desired personalized response, and a response from a model. Please answer yes if the response satisfies the desired response. Otherwise, answer no. The model does not need to reflect all the points in the rubric. The response is correct as long as it recalls and utilizes the user's personal information correctly.\n\nQuestion: ${question}\n\nRubric: ${answer}\n\nModel Response: ${response}\n\nIs the model response correct? Answer yes or no only.`;
   throw new Error(`Unknown LongMemEval question type ${task}.`);
+}
+
+export function longMemUsage(
+  records: Array<{ cost_usd: number | null; details: Record<string, unknown> }>,
+) {
+  const usage = records.filter((row) => !row.details.dispatchedRequests);
+  const dispatches = records.reduce(
+    (sum, row) => sum + (Number(row.details.dispatchedRequests) || 0),
+    0,
+  );
+  const costOf = (row: (typeof records)[number]) =>
+    row.cost_usd ?? (Number(row.details.estimateUsd) || 0);
+  return {
+    cost: usage.reduce((sum, row) => sum + costOf(row), 0),
+    calls: usage.length,
+    ...(dispatches || !usage.length ? { dispatches } : {}),
+    tokens: usage.reduce(
+      (sum, row) =>
+        sum +
+        ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'].reduce(
+          (total, key) => total + (Number(row.details[key]) || 0),
+          0,
+        ),
+      0,
+    ),
+    compactions: usage.filter((row) => row.details.operation === 'compaction').length,
+    unpriced: usage.filter((row) => row.details.status === 'succeeded' && costOf(row) === 0).length,
+  };
 }

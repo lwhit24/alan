@@ -705,6 +705,7 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
             return;
           }
           await currentTransport.validateInbound?.(message);
+          const acknowledgements: Array<'read' | 'received'> = [];
           for (const kind of ['read', 'received'] as const) {
             if (
               closed ||
@@ -720,6 +721,23 @@ export async function createChannels(pool: Pool, options: ChannelOptions) {
               [ownerId, row.source_id, kind],
             );
             if (!claimed.rowCount) continue;
+            acknowledgements.push(kind);
+          }
+          if (closed || replacing || currentTransport !== transport || stopSignal?.aborted) return;
+          await pool.query(
+            "UPDATE channel_inbox SET state='ready',receipt_retry_at=NULL WHERE owner_id=$1 AND source_id=$2 AND state='received'",
+            [ownerId, row.source_id],
+          );
+          void drain().catch((cause) => logFailure('channel_drain_failed', cause));
+          for (const kind of acknowledgements) {
+            if (
+              closed ||
+              replacing ||
+              currentTransport !== transport ||
+              !permitted(row) ||
+              stopSignal?.aborted
+            )
+              return;
             let state = 'sent';
             try {
               await currentTransport.acknowledge?.(message, kind);

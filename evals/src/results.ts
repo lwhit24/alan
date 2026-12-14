@@ -43,6 +43,7 @@ export interface AttemptResult {
   seconds: number;
   toolCalls: number;
   modelCalls: number;
+  modelDispatches?: number;
   tokens: number;
   costUsd: number | null;
   budgetCostUsd?: number;

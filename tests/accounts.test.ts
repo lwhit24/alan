@@ -5392,6 +5392,53 @@ describe('model connections', { skip: !process.env.TEST_DATABASE_URL }, () => {
     assert.equal(owner.view().unpricedPreparationModel, undefined);
   });
 
+  test('subscription exhaustion survives restart, gates all models on the connection and clears on a successful probe', async (t) => {
+    const f = await fixture(t);
+    const catalog = await f.backend.catalog('openai', 'api_key', {
+      type: 'api_key',
+      key: 'fixture-capacity-catalog',
+    });
+    const backend = {
+      ...f.backend,
+      catalog: async () => catalog,
+      signIn: stubSignIn(async () => subscriptionCredential()),
+    };
+    let owner = await f.create('fixture-subscription-capacity', backend);
+    const signIn = await owner.start('openai');
+    await owner.complete(
+      new URL(`http://127.0.0.1:1455/auth/callback?state=${signIn.attempt}&code=fixture`),
+    );
+    const access = await owner.resolve();
+    const complete = await access.prepareRequest!(access.definition.choice.id, false);
+    await complete!('The ChatGPT user has reached their Subscription Sharing usage limit.', 429);
+    const { subscriptionRetryAt } = await import('../src/server/model-capacity.ts');
+    const retry = await subscriptionRetryAt(f.database, 'fixture-subscription-capacity');
+    assert.ok(retry && retry.getTime() >= Date.now() + 29 * 60_000);
+    assert.equal(await subscriptionRetryAt(f.database, 'fixture-other-owner'), undefined);
+    await owner.close();
+    owner = await f.create('fixture-subscription-capacity', backend);
+    const restored = await owner.resolve();
+    await assert.rejects(
+      restored.prepareRequest!(catalog[1].choice.id, false),
+      /ChatGPT usage limit/,
+    );
+    await assert.rejects(
+      restored.prepareRequest!(catalog[0].choice.id, true),
+      /ChatGPT usage limit/,
+    );
+    t.mock.timers.enable({ apis: ['Date'], now: retry!.getTime() + 1 });
+    const probe = await restored.prepareRequest!(catalog[1].choice.id, true);
+    const competing = await f.create('fixture-subscription-capacity', backend);
+    await assert.rejects(
+      (await competing.resolve()).prepareRequest!(catalog[0].choice.id, true),
+      /ChatGPT usage limit/,
+    );
+    await assert.doesNotReject(restored.prepareRequest!(catalog[1].choice.id, true));
+    await probe!();
+    assert.equal(await subscriptionRetryAt(f.database, 'fixture-subscription-capacity'), undefined);
+    await assert.doesNotReject(restored.prepareRequest!(catalog[0].choice.id, true));
+  });
+
   test('classification keeps subscription access on the approved small model', async (t) => {
     const f = await fixture(t);
     const catalog = await f.backend.catalog('openai', 'api_key', {
@@ -8210,7 +8257,7 @@ describe('persisted setting analytics privacy', { skip: !process.env.TEST_DATABA
     });
     await database.query(`CREATE TABLE turns(id uuid PRIMARY KEY);
       CREATE TABLE messages(id uuid PRIMARY KEY,owner_id text NOT NULL,role text NOT NULL,thread_id uuid,created_at timestamptz NOT NULL);
-      CREATE TABLE preferences(owner_id text PRIMARY KEY,notification_rule text NOT NULL DEFAULT '',rules text NOT NULL DEFAULT '',
+      CREATE TABLE preferences(owner_id text PRIMARY KEY,assistant_name text NOT NULL DEFAULT 'Alan',notification_rule text NOT NULL DEFAULT '',rules text NOT NULL DEFAULT '',
         time_zone text,quiet_start text NOT NULL DEFAULT '22:00',quiet_end text NOT NULL DEFAULT '08:00',
         quiet_hours_enabled boolean NOT NULL DEFAULT true,locale text,hour_cycle text NOT NULL DEFAULT 'auto',
         speech_voice text,speech_reply text NOT NULL DEFAULT 'auto',proactive_paused boolean NOT NULL DEFAULT false,
@@ -8312,7 +8359,16 @@ describe('persisted setting analytics privacy', { skip: !process.env.TEST_DATABA
     const { createPreferencesStore } = await import('../src/server/preferences.ts');
     const f = await fixture(t);
     const preferences = createPreferencesStore(f.database, f.owner, f.analytics.forOwner(f.owner));
-    await preferences.update({ proactivePaused: false });
+    await preferences.update({ proactivePaused: false, assistantName: 'Synthetic Assistant' });
+    assert.equal(
+      (await createPreferencesStore(f.database, f.owner).get()).assistantName,
+      'Synthetic Assistant',
+    );
+    assert.equal(
+      (await createPreferencesStore(f.database, 'other-identity-owner').get()).assistantName,
+      'Alan',
+    );
+    await assert.rejects(preferences.update({ assistantName: 'Invalid\nName' }));
     f.captured.length = 0;
     const privatePatch = {
       notificationRule: 'Synthetic private notification rule',

@@ -1,3 +1,4 @@
+import { isSubscriptionLimit, subscriptionLimitText } from '../../shared/model-quota.ts';
 import {
   InMemoryCredentialStore,
   getSupportedThinkingLevels,
@@ -94,7 +95,11 @@ export function createPiMemoryCurator(options: {
   estimateAnthropicRequestUsd?: (model: Model<Api>, body: RequestInit['body']) => number | null;
 }): MemoryCurator {
   let loaded: ReturnType<typeof load> | undefined;
-  async function load(automatic: boolean, resolved: ModelAccess | ModelAccess[] | undefined) {
+  async function load(
+    automatic: boolean,
+    resolved: ModelAccess | ModelAccess[] | undefined,
+    report?: Parameters<MemoryCurator['curate']>[2],
+  ) {
     const access = [resolved ?? []].flat()[0];
     if (options.resolve && !access) throw new Error('The selected model is unavailable.');
     if (access)
@@ -104,7 +109,20 @@ export function createPiMemoryCurator(options: {
       );
     if (access)
       return {
-        ...(await createPiModelRuntime(access, { automatic })),
+        ...(await createPiModelRuntime(access, {
+          automatic,
+          reportDispatch: (usage) =>
+            report?.({
+              id: usage.id,
+              provider: usage.provider,
+              model: usage.model!,
+              operation: usage.operation,
+              dispatchedRequests: 1,
+              status: 'succeeded',
+              durationMs: 0,
+              costUsd: null,
+            }),
+        })),
         effort: access.effort,
         hasTextCompanion: Boolean(access.textModel),
         subscription: access.method === 'subscription',
@@ -173,7 +191,7 @@ export function createPiMemoryCurator(options: {
       const turnBound =
         signal !== undefined && ['review', 'access', 'skill', 'remember'].includes(task);
       if (options.resolve) loaded = undefined;
-      loaded ??= load(automatic, candidates).catch((error) => {
+      loaded ??= load(automatic, candidates, report).catch((error) => {
         loaded = undefined;
         throw error;
       });
@@ -320,6 +338,14 @@ export function createPiMemoryCurator(options: {
             }),
           );
         capturePiModelCall(options.traces, call, { source: 'curator', task });
+        if (isSubscriptionLimit(reply.errorMessage ?? ''))
+          throw Object.assign(new Error(subscriptionLimitText), {
+            movesOn: false,
+            code: 'subscription_usage_limit',
+            status:
+              Number([...String(reply.errorMessage).matchAll(/\(HTTP (\d{3})\)/g)].at(-1)?.[1]) ||
+              undefined,
+          });
         return reply;
       };
       const retryOptions = {

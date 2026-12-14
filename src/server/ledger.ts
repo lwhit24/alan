@@ -71,7 +71,7 @@ const spentThisMonth = `COALESCE((SELECT sum(cost_usd::text::numeric) FROM model
 const pageSize = 30;
 const planUsage = `(cost_usd IS NULL AND (details->>'estimateUsd')::float8>0)`;
 const unpricedUsage = (prefix = '') =>
-  `(${prefix}details->>'status'='succeeded' AND COALESCE(${prefix}cost_usd,(${prefix}details->>'estimateUsd')::float8,0)=0)`;
+  `(${prefix}details->>'status'='succeeded' AND NOT ${prefix}details ? 'dispatchedRequests' AND COALESCE(${prefix}cost_usd,(${prefix}details->>'estimateUsd')::float8,0)=0)`;
 const cost = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 const titleMarkdown = unified().use(remarkParse).use(remarkGfm);
@@ -429,7 +429,7 @@ export function createLedger({
       .query(usageSql, values)
       .then(saved, (error) => logFailure('ledger_usage_failed', error, { turnId: attributedTurn }));
     pendingUsage.set(id, { values, pending, scope, saved });
-    analytics?.(modelUsed(usage, execution));
+    if (!usage.dispatchedRequests) analytics?.(modelUsed(usage, execution));
     telemetry?.record({ ...usage, turnId: attributedTurn ?? undefined });
   }
 
@@ -661,6 +661,7 @@ export function createLedger({
               status: 'succeeded',
               durationMs: 0,
               ...value,
+              ...(value.dispatchedRequests ? { requestPurpose: request.task } : {}),
             };
             record(usage);
             activeExecution.getStore()?.onEvent({ type: 'provider_usage', usage });

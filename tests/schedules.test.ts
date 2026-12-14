@@ -3927,7 +3927,7 @@ test(
         created_at timestamptz NOT NULL DEFAULT now()
       );
       CREATE TABLE preferences (
-        owner_id text PRIMARY KEY, notification_rule text NOT NULL DEFAULT '',
+        owner_id text PRIMARY KEY, assistant_name text NOT NULL DEFAULT 'Alan', notification_rule text NOT NULL DEFAULT '',
         rules text NOT NULL DEFAULT '', time_zone text, locale text,
         hour_cycle text NOT NULL DEFAULT 'auto', quiet_hours_enabled boolean NOT NULL DEFAULT false,
         quiet_start text NOT NULL DEFAULT '22:00', quiet_end text NOT NULL DEFAULT '08:00',

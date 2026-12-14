@@ -1,3 +1,4 @@
+import { isSubscriptionLimit } from '../../shared/model-quota.ts';
 import {
   clampThinkingLevel,
   createAssistantMessageEventStream,
@@ -61,7 +62,9 @@ function failedRequest(
 
 export function failedBeforeAnswer(message: AssistantMessage, phase: string | undefined) {
   return (
-    message.stopReason === 'error' && (isRetryableAssistantError(message) || phase !== 'stream')
+    message.stopReason === 'error' &&
+    !isSubscriptionLimit(message.errorMessage ?? '') &&
+    (isRetryableAssistantError(message) || phase !== 'stream')
   );
 }
 

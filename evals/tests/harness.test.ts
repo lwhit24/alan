@@ -1,3 +1,4 @@
+import { longMemUsage } from '../src/longmemeval-data.ts';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
 import { lookup } from 'node:dns/promises';
@@ -1496,6 +1497,7 @@ test('seeded usage reaches the spending limit without inflating attempt cost', a
 
   const rows = [
     { cost_usd: 0.02, details: { inputTokens: 10, outputTokens: 5 } },
+    { cost_usd: null, details: { dispatchedRequests: 1, inputTokens: 0, outputTokens: 0 } },
     { cost_usd: 5, details: { evalSeed: true, inputTokens: 0, outputTokens: 0 } },
   ];
   const usage = await collectUsage({
@@ -1506,6 +1508,8 @@ test('seeded usage reaches the spending limit without inflating attempt cost', a
     }),
   } as unknown as Stack['pool']);
   assert.equal(usage.modelCalls, 1);
+  assert.equal(usage.modelDispatches, 1);
+  assert.equal(usage.requests?.length, 2);
   assert.equal(usage.costUsd, 0.02);
   assert.equal(usage.tokens, 15);
 });
@@ -4967,6 +4971,7 @@ test('memory cancellation estimates distinguish dispatch and use the wire reques
             query: async () => ({ rows }),
           } as unknown as Stack['pool']);
           assert.equal(usage.modelCalls, 1);
+          assert.equal(usage.modelDispatches ?? 0, sends);
           assert.equal(usage.costUsd, null);
           assert.equal(sends, beforeDispatch ? 0 : 1);
           if (beforeDispatch) assert.equal(usage.budgetCostUsd, 0);
@@ -5457,4 +5462,37 @@ test('an allowed memory resend needs a compaction in an earlier turn', () => {
   assert.deepEqual(repeats(['a', 'a', 'a'], []), [0, 1, 1]);
   assert.deepEqual(repeats(['a', 'a', 'a'], ['t1']), [0, 1, 0]);
   assert.deepEqual(repeats(['a', 'a'], ['']), [0, 1]);
+});
+
+test('LongMemEval keeps dispatch accounting separate from completed usage', () => {
+  const completed = {
+    cost_usd: 0.25,
+    details: { status: 'succeeded', inputTokens: 20, outputTokens: 5 },
+  };
+  const dispatch = {
+    cost_usd: null,
+    details: { status: 'succeeded', dispatchedRequests: 1, operation: 'request_dispatched' },
+  };
+  const compacted = {
+    cost_usd: null,
+    details: { status: 'succeeded', operation: 'compaction', inputTokens: 3 },
+  };
+  assert.deepEqual(longMemUsage([dispatch, completed, dispatch, compacted]), {
+    cost: 0.25,
+    calls: 2,
+    dispatches: 2,
+    tokens: 28,
+    compactions: 1,
+    unpriced: 1,
+  });
+  assert.equal(longMemUsage([completed]).dispatches, undefined);
+  assert.equal(longMemUsage([]).dispatches, 0);
+  assert.deepEqual(longMemUsage([dispatch]), {
+    cost: 0,
+    calls: 0,
+    dispatches: 1,
+    tokens: 0,
+    compactions: 0,
+    unpriced: 0,
+  });
 });

@@ -26,6 +26,8 @@ export interface UsageDetails {
   category: 'agent' | 'memory' | 'review' | 'tasks' | 'task_classification';
   operation: string;
   attempt?: number;
+  dispatchedRequests?: number;
+  requestPurpose?: string;
   model?: string;
   status: 'succeeded' | 'failed' | 'cancelled';
   durationMs: number;

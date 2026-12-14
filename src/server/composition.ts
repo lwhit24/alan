@@ -1,3 +1,4 @@
+import { defaultAssistantName } from '../shared/assistant.ts';
 import { createPhotonTransport } from '../providers/photon/index.ts';
 import { createPhotonSetupVerifier } from '../providers/photon/settings.ts';
 import { MonitoringLimitError, monitoringRetryAt } from './task-monitoring.ts';
@@ -1045,6 +1046,7 @@ async function initializeApplication(
   });
   const sleepNotice = desktopMode ? createSleepNotice({ pool, ownerId, refresh }) : undefined;
   const communication = createCommunication({
+    assistantName: async () => (await getPreferences()).assistantName ?? defaultAssistantName,
     pool,
     ownerId,
     review,
@@ -1902,6 +1904,7 @@ async function initializeApplication(
     },
   };
   const onboardingSuggestions = createOnboardingSuggestions({
+    assistantName: async () => (await getPreferences()).assistantName ?? defaultAssistantName,
     ownerId,
     observe: (run) => analytics.withSystemWork(ownerId, 'onboarding', run),
     curator: onboardingCurator,

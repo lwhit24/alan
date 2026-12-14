@@ -1,3 +1,6 @@
+import { logRepeatedFailure } from './failure-log.ts';
+import { isSubscriptionLimit, subscriptionLimitText } from '../shared/model-quota.ts';
+import { defaultAssistantName } from '../shared/assistant.ts';
 import type { Pool } from 'pg';
 import { computerInternalArgs, isComputerAction } from './computer-use.ts';
 import { z } from 'zod';
@@ -299,6 +302,7 @@ export async function loadConversationLanguage(
 }
 
 export function createCommunication(options: {
+  assistantName?: () => Promise<string>;
   pool: Pool;
   ownerId: string;
   preferences?: () => Promise<string[]>;
@@ -421,7 +425,8 @@ export function createCommunication(options: {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
       const result = await options.review(
-        instructions,
+        `${instructions}
+Your conversational name is ${JSON.stringify((await options.assistantName?.()) ?? defaultAssistantName)}. Nod is the application, not your name.`,
         {
           purpose,
           languageContext: language,
@@ -624,6 +629,14 @@ export function createCommunication(options: {
     };
   }
 
+  function capacityFailure(error: unknown): string {
+    if (isSubscriptionLimit(String((error as Error)?.message))) {
+      logRepeatedFailure('channel_subscription_exhausted', 'subscription', error);
+      return subscriptionLimitText;
+    }
+    throw error;
+  }
+
   function present(
     threadId: string | null,
     input: ChannelPresentation | { kind: string; [key: string]: unknown },
@@ -645,10 +658,11 @@ export function createCommunication(options: {
         supplied.success ? supplied.data : undefined,
         undefined,
         turnId,
-      ).then(({ text }) => text);
+      ).then(({ text }) => text, capacityFailure);
     }
     return generate(threadId, input.kind, input, signal, undefined, undefined, turnId).then(
       ({ text }) => text,
+      capacityFailure,
     );
   }
 
