@@ -1,0 +1,56 @@
+name: Milestone four Linux qualification
+on:
+  push:
+    branches: [operations/pr8-server-update]
+    paths: [.github/workflows/m4-qualification.yml]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: acae1ebcc7727c0b4a6e66a0dbdb3a55f82428b8
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node
+      - name: Install checksum-verified Compose 5.8.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.docker/cli-plugins"
+          gh release download v5.8.1 --repo docker/compose --pattern docker-compose-linux-x86_64 --output "$RUNNER_TEMP/compose"
+          echo 'cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  '"$RUNNER_TEMP/compose" | sha256sum --check --status
+          install -m 755 "$RUNNER_TEMP/compose" "$HOME/.docker/cli-plugins/docker-compose"
+          test "$(docker compose version --short)" = 5.8.1
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - name: Build actual merged Linux AMD64 images
+        run: |
+          test "$(git rev-parse HEAD)" = acae1ebcc7727c0b4a6e66a0dbdb3a55f82428b8
+          for service in browser workspace server; do
+            file="Dockerfile.$service"
+            if test "$service" = server; then file=deployment/self-host/Dockerfile; fi
+            docker buildx build --load --platform linux/amd64 --label org.opencontainers.image.revision=acae1ebcc7727c0b4a6e66a0dbdb3a55f82428b8 --file "$file" --tag "nod-$service:m4-qualified" .
+          done
+      - name: Qualify egress and command recovery
+        env:
+          NOD_TEST_WORKSPACE_IMAGE: nod-workspace:m4-qualified
+        run: pnpm exec tsx --test --test-name-pattern='workspace egress|fully detached' tests/sandbox.test.ts
+      - name: Qualify source self-host installation
+        env:
+          NOD_IMAGE_TAG: m4-qualified
+        run: node deployment/self-host/check.mjs
+      - name: Qualify browser isolation and rendering
+        run: node --import tsx desktop/scripts/check-browser-image.mjs nod-browser:m4-qualified
+      - name: Qualify RTK and unfiltered exports
+        run: node --import tsx scripts/eval-rtk.ts --smoke --image nod-workspace:m4-qualified
+      - name: Qualify bundle snapshot and fresh-project restore
+        env:
+          NOD_IMAGE_TAG: m4-qualified
+        run: |
+          node deployment/self-host/bundle.mjs "$RUNNER_TEMP/m4-bundles"
+          bundle=$(find "$RUNNER_TEMP/m4-bundles" -mindepth 1 -maxdepth 1 -type d | head -1)
+          test -n "$bundle"
+          node deployment/self-host/check.mjs "$bundle"
