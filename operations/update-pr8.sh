@@ -28,6 +28,7 @@ alan-compose config --quiet
 alan-compose up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 --help >/dev/null
 alan-compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 180 --help >/dev/null
 alan-compose stop --help >/dev/null
+alan-compose start --help >/dev/null
 alan-compose ps --quiet --help >/dev/null
 alan-compose port --help >/dev/null
 alan-compose exec -T --help >/dev/null
@@ -51,38 +52,39 @@ quiet() {
 
 snapshot_verify() {
   local snapshot=$1
-  test "$(cat "$snapshot/complete")" = alan-pr8-snapshot-v1
-  test "$(cat "$snapshot/source-commit")" = "$OLD"
-  (cd "$snapshot" && sha256sum --check --status checksums.sha256)
-  alan-compose exec -T postgres pg_restore --list < "$snapshot/postgres.dump" > /dev/null
+  test "$(cat "$snapshot/complete")" = alan-pr8-snapshot-v1 || return 1
+  test "$(cat "$snapshot/source-commit")" = "$OLD" || return 1
+  (cd "$snapshot" && sha256sum --check --status checksums.sha256) || return 1
+  alan-compose exec -T postgres pg_restore --list < "$snapshot/postgres.dump" > /dev/null || return 1
+  alan-compose exec -T postgres pg_restore --file=/dev/null < "$snapshot/postgres.dump" || return 1
   while read -r volume; do
-    test -n "$volume"
-    tar -tzf "$snapshot/$volume.tar.gz" > /dev/null
+    test -n "$volume" || return 1
+    tar -tzf "$snapshot/$volume.tar.gz" > /dev/null || return 1
   done < "$snapshot/volumes"
-  cmp "$snapshot/.env" "$ACTIVE/deployment/self-host/.env"
+  cmp "$snapshot/.env" "$ACTIVE/deployment/self-host/.env" || return 1
 }
 
 snapshot_take() {
   local snapshot="$STATE/pre-update" volume helper
-  test ! -e "$snapshot" || fail 'A snapshot attempt already exists; inspect it rather than overwrite it.'
-  mkdir -m 700 "$snapshot"
-  cp "$ACTIVE/deployment/self-host/.env" "$snapshot/.env"
-  printf '%s\n' "$OLD" > "$snapshot/source-commit"
-  cp "$STATE/all-volumes.before" "$snapshot/mounts"
-  alan-compose config > "$snapshot/compose.resolved.yaml"
-  alan-compose exec -T postgres pg_dump -U nod -d nod --format=custom > "$snapshot/postgres.dump"
-  helper=$(cat "$STATE/server.image")
-  awk -F= '$1!="/var/lib/postgresql/data" {print $2}' "$STATE/all-volumes.before" | LC_ALL=C sort -u > "$snapshot/volumes"
+  test ! -e "$snapshot" || fail 'A snapshot attempt already exists; inspect it rather than overwrite it.' || return 1
+  mkdir -m 700 "$snapshot" || return 1
+  cp "$ACTIVE/deployment/self-host/.env" "$snapshot/.env" || return 1
+  printf '%s\n' "$OLD" > "$snapshot/source-commit" || return 1
+  cp "$STATE/all-volumes.before" "$snapshot/mounts" || return 1
+  alan-compose config > "$snapshot/compose.resolved.yaml" || return 1
+  alan-compose exec -T postgres pg_dump -U nod -d nod --format=custom > "$snapshot/postgres.dump" || return 1
+  helper=$(cat "$STATE/server.image") || return 1
+  awk -F= 'NF==2 && $2!="" && $1!="/var/lib/postgresql/data" {print $2}' "$STATE/all-volumes.before" | LC_ALL=C sort -u > "$snapshot/volumes" || return 1
   while read -r volume; do
-    [[ "$volume" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail 'Invalid volume identity.'
-    docker run --rm --pull never --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --mount "type=volume,src=$volume,dst=/data,readonly" --entrypoint tar "$helper" -C /data -czf - . > "$snapshot/$volume.tar.gz"
+    [[ "$volume" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || fail 'Invalid volume identity.' || return 1
+    docker run --rm --pull never --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true --mount "type=volume,src=$volume,dst=/data,readonly" --entrypoint tar "$helper" -C /data -czf - . > "$snapshot/$volume.tar.gz" || return 1
   done < "$snapshot/volumes"
-  printf 'alan-pr8-snapshot-v1\n' > "$snapshot/complete"
-  (cd "$snapshot" && sha256sum .env source-commit mounts compose.resolved.yaml postgres.dump volumes complete ./*.tar.gz > checksums.sha256)
-  snapshot_verify "$snapshot"
-  sync -f "$snapshot"
-  printf '%s\n' "$snapshot" > "$STATE/snapshot"
-  sync -f "$STATE"
+  printf 'alan-pr8-snapshot-v1\n' > "$snapshot/complete" || return 1
+  (cd "$snapshot" && sha256sum .env source-commit mounts compose.resolved.yaml postgres.dump volumes complete ./*.tar.gz > checksums.sha256) || return 1
+  snapshot_verify "$snapshot" || return 1
+  sync -f "$snapshot" || return 1
+  printf '%s\n' "$snapshot" > "$STATE/snapshot" || return 1
+  sync -f "$STATE" || return 1
 }
 
 server_replace() {
@@ -133,6 +135,8 @@ verify() {
   STAGE=verify
   test "$(git -C "$ACTIVE" rev-parse HEAD)" = "$TARGET"
   image_tag verify
+  snapshot=$(cat "$STATE/snapshot")
+  (cd "$snapshot" && sha256sum --check --status checksums.sha256)
   sha256sum --check --status "$STATE/compose-wrapper.sha256"
   server=$(alan-compose ps --quiet server)
   test -n "$server"
@@ -141,6 +145,15 @@ verify() {
   for service in browser workspace postgres runtime workspace-network; do
     test "$(alan-compose ps --quiet "$service")" = "$(cat "$STATE/$service.container")"
   done
+  for service in server browser workspace postgres runtime workspace-network; do
+    container=$(alan-compose ps --quiet "$service")
+    test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
+    health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container")
+    test "$health" = none || test "$health" = healthy
+  done
+  if test -s "$STATE/https.container"; then
+    test "$(alan-compose ps --quiet https)" = "$(cat "$STATE/https.container")"
+  fi
   volumes "$server" > "$STATE/server-volumes.after"
   cmp "$STATE/server-volumes.before" "$STATE/server-volumes.after"
   : > "$STATE/all-volumes.after"
@@ -175,7 +188,8 @@ PY
 
 case "$MODE" in
   counts)
-    alan-compose exec -T postgres psql -X -U nod -d nod -c "SELECT CASE WHEN COALESCE((details->>'dispatchedRequests')::int,0)>0 THEN 'dispatch' ELSE 'usage' END AS kind,COALESCE(details->>'operation','unknown') AS operation,count(*) AS records,COALESCE(sum((details->>'dispatchedRequests')::int),0) AS dispatched FROM model_usage WHERE created_at>=now()-interval '10 minutes' GROUP BY 1,2 ORDER BY 1,2"
+    alan-compose exec -T postgres psql -X -U nod -d nod -c "SELECT CASE WHEN COALESCE((details->>'dispatchedRequests')::int,0)>0 THEN 'dispatch' ELSE 'usage' END AS kind,COALESCE(details->>'operation','unknown') AS operation,count(*) AS records,COALESCE(sum((details->>'dispatchedRequests')::int),0) AS dispatched FROM model_usage WHERE owner_id='local-development' AND created_at>=now()-interval '10 minutes' GROUP BY 1,2 ORDER BY 1,2"
+    alan-compose exec -T postgres psql -X -U nod -d nod -c "WITH latest AS (SELECT id FROM turns WHERE owner_id='local-development' AND source='user' AND NOT background ORDER BY created_at DESC,id DESC LIMIT 1) SELECT COALESCE(m.details->>'operation','unknown') AS operation,count(*) AS records,COALESCE(sum((m.details->>'dispatchedRequests')::int),0) AS dispatched FROM model_usage m JOIN latest l ON l.id=m.turn_id WHERE m.owner_id='local-development' GROUP BY 1 ORDER BY 1"
     exit 0 ;;
   diagnostics)
     STAGE=diagnostics
@@ -223,6 +237,17 @@ for line in sys.stdin:
     alan-compose stop server
     git -C "$ACTIVE" checkout --detach "$OLD"
     if test -f "$STATE/snapshot"; then image_tag rollback; fi
+    old_tag=$(python3 - "$STATE" <<'PYTAG'
+from pathlib import Path
+import re, sys
+state=Path(sys.argv[1])
+backup=Path(state.joinpath('snapshot').read_text().strip())
+values=re.findall(r'(?m)^NOD_IMAGE_TAG=([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})$',backup.joinpath('.env').read_text())
+assert len(values)==1, 'Invalid saved image tag.'
+print(values[0])
+PYTAG
+)
+    docker image tag "$(cat "$STATE/server.image")" "nod-server:$old_tag"
     alan-compose config --quiet
     runtime_start
     server_replace
@@ -230,6 +255,7 @@ for line in sys.stdin:
     volumes "$(alan-compose ps --quiet server)" > "$STATE/server-volumes.rollback"
     cmp "$STATE/server-volumes.before" "$STATE/server-volumes.rollback"
     test "$(docker inspect --format '{{.State.Health.Status}}' "$(alan-compose ps --quiet server)")" = healthy
+    if test -s "$STATE/https.container"; then alan-compose start https; fi
     printf 'Old server restored on current volumes. Both additive PR8 columns and current data were retained; no schema downgrade or database rewind was performed. Pre-update snapshot remains available for fresh-project disaster recovery.\n'
     exit 0 ;;
   update) ;;
@@ -263,7 +289,10 @@ volumes "$(cat "$STATE/server.container")" > "$STATE/server-volumes.before"
 : > "$STATE/all-volumes.before"
 for service in server browser workspace postgres runtime workspace-network https; do
   container=$(alan-compose ps --quiet "$service")
-  if test -n "$container"; then volumes "$container" >> "$STATE/all-volumes.before"; fi
+  if test -n "$container"; then
+    volumes "$container" >> "$STATE/all-volumes.before"
+    if test "$service" = https; then printf '%s\n' "$container" > "$STATE/https.container"; fi
+  fi
 done
 LC_ALL=C sort -u -o "$STATE/all-volumes.before" "$STATE/all-volumes.before"
 docker inspect --format '{{json .Config.Env}}' "$(cat "$STATE/server.container")" > "$STATE/server-env.before.json"
@@ -298,9 +327,12 @@ done
 test "$(readlink -f /opt/alan/current)" = "$ACTIVE"
 STAGE=snapshot
 quiet
+if test -s "$STATE/https.container"; then alan-compose stop https; fi
 alan-compose stop server browser workspace
 if ! (set -Eeuo pipefail; snapshot_take); then
+  rm -f "$STATE/pre-update/complete"
   alan-compose up -d --no-deps --no-build --pull never --no-recreate --wait --wait-timeout 180 browser workspace server
+  if test -s "$STATE/https.container"; then alan-compose start https; fi
   fail 'Snapshot verification failed. Unchanged old containers restarted; retain the failed snapshot for inspection.'
 fi
 STAGE=replace
@@ -309,6 +341,7 @@ image_tag apply
 alan-compose config --quiet
 runtime_start
 server_replace
+if test -s "$STATE/https.container"; then alan-compose start https; fi
 verify
 touch "$STATE/completed"
 alan-compose ps
