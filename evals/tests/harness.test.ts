@@ -1,3 +1,4 @@
+import { longMemUsage } from '../src/longmemeval-data.ts';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
 import { lookup } from 'node:dns/promises';
@@ -5461,4 +5462,37 @@ test('an allowed memory resend needs a compaction in an earlier turn', () => {
   assert.deepEqual(repeats(['a', 'a', 'a'], []), [0, 1, 1]);
   assert.deepEqual(repeats(['a', 'a', 'a'], ['t1']), [0, 1, 0]);
   assert.deepEqual(repeats(['a', 'a'], ['']), [0, 1]);
+});
+
+test('LongMemEval keeps dispatch accounting separate from completed usage', () => {
+  const completed = {
+    cost_usd: 0.25,
+    details: { status: 'succeeded', inputTokens: 20, outputTokens: 5 },
+  };
+  const dispatch = {
+    cost_usd: null,
+    details: { status: 'succeeded', dispatchedRequests: 1, operation: 'request_dispatched' },
+  };
+  const compacted = {
+    cost_usd: null,
+    details: { status: 'succeeded', operation: 'compaction', inputTokens: 3 },
+  };
+  assert.deepEqual(longMemUsage([dispatch, completed, dispatch, compacted]), {
+    cost: 0.25,
+    calls: 2,
+    dispatches: 2,
+    tokens: 28,
+    compactions: 1,
+    unpriced: 1,
+  });
+  assert.equal(longMemUsage([completed]).dispatches, undefined);
+  assert.equal(longMemUsage([]).dispatches, 0);
+  assert.deepEqual(longMemUsage([dispatch]), {
+    cost: 0,
+    calls: 0,
+    dispatches: 1,
+    tokens: 0,
+    compactions: 0,
+    unpriced: 0,
+  });
 });

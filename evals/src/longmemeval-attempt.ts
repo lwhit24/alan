@@ -16,6 +16,7 @@ import {
 import { createApps } from './world/apps.ts';
 import {
   askText,
+  longMemUsage,
   timeline,
   parseDate,
   type HistoryMessage,
@@ -71,20 +72,10 @@ async function threadOf(stack: Stack) {
 
 async function spent(stack: Stack, since?: Date) {
   const { rows } = await stack.pool.query(
-    `SELECT coalesce(sum(coalesce(cost_usd,(details->>'estimateUsd')::float8,0)),0)::float AS cost, count(*)::int AS calls,
-            coalesce(sum(coalesce((details->>'inputTokens')::bigint,0)+coalesce((details->>'outputTokens')::bigint,0)+coalesce((details->>'cacheReadTokens')::bigint,0)+coalesce((details->>'cacheWriteTokens')::bigint,0)),0)::float AS tokens,
-            count(*) FILTER (WHERE details::text LIKE '%"compaction"%')::int AS compactions,
-            count(*) FILTER (WHERE details->>'status'='succeeded' AND coalesce(cost_usd,(details->>'estimateUsd')::float8,0)=0)::int AS unpriced
-     FROM model_usage WHERE $1::timestamptz IS NULL OR created_at>=$1`,
+    'SELECT cost_usd,details FROM model_usage WHERE $1::timestamptz IS NULL OR created_at>=$1',
     [since ?? null],
   );
-  return rows[0] as {
-    cost: number;
-    calls: number;
-    tokens: number;
-    compactions: number;
-    unpriced: number;
-  };
+  return longMemUsage(rows);
 }
 
 async function ask(
@@ -136,7 +127,7 @@ async function ask(
       ),
     ),
   );
-  const first = details.find((call) => call.operation !== 'compaction');
+  const first = details.find((call) => !call.dispatchedRequests && call.operation !== 'compaction');
   const run: SetupRun = {
     turnErrors: failures.rows.map((row) => String(row.error ?? 'unknown')),
     calls: details,
@@ -147,6 +138,7 @@ async function ask(
     costUsd: usage.cost,
     unpricedCalls: usage.unpriced,
     modelCalls: usage.calls,
+    ...(usage.dispatches !== undefined ? { modelDispatches: usage.dispatches } : {}),
     tokens: usage.tokens,
     compactions: usage.compactions,
     seconds: (Date.now() - started.getTime()) / 1000,
@@ -300,7 +292,9 @@ async function run(spec: LongMemEvalSpec): Promise<QuestionRun> {
           [warmStart],
         )
       ).rows.map((row) => row.details as Record<string, unknown>);
-      const warmLast = warmCalls.findLast((call) => call.operation !== 'compaction');
+      const warmLast = warmCalls.findLast(
+        (call) => !call.dispatchedRequests && call.operation !== 'compaction',
+      );
       if (!warmLast) throw new Error('The first chat turn recorded no model request.');
       const opening = contextOf(warmLast) + (Number(warmLast.outputTokens) || 0);
       const warmUsage = await spent(stack, warmStart);
@@ -369,6 +363,10 @@ async function run(spec: LongMemEvalSpec): Promise<QuestionRun> {
         costUsd: chat.run.costUsd + warmUsage.cost,
         unpricedCalls: chat.run.unpricedCalls + warmUsage.unpriced,
         modelCalls: chat.run.modelCalls + warmUsage.calls,
+        modelDispatches:
+          chat.run.modelDispatches !== undefined && warmUsage.dispatches !== undefined
+            ? chat.run.modelDispatches + warmUsage.dispatches
+            : undefined,
         historyTokens: measured,
       });
     }
@@ -380,6 +378,7 @@ async function run(spec: LongMemEvalSpec): Promise<QuestionRun> {
         costUsd: learning.cost,
         unpricedCalls: learning.unpriced,
         modelCalls: learning.calls,
+        ...(learning.dispatches !== undefined ? { modelDispatches: learning.dispatches } : {}),
         notes: notes.length,
         confirmed: statusCount('stated'),
         learned: statusCount('observed'),
