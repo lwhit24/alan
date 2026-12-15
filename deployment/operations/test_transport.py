@@ -14,7 +14,8 @@ from pathlib import Path
 class SSHBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.TemporaryDirectory(prefix='alan-ssh-boundary-', dir='/run')
+        Path('/usr/local/libexec').mkdir(mode=0o755, exist_ok=True)
+        cls.directory = tempfile.TemporaryDirectory(prefix='alan-ssh-boundary-', dir='/usr/local/libexec')
         cls.root = Path(cls.directory.name)
         for name in ['host', 'client', 'unauthorized']:
             subprocess.run(['ssh-keygen', '-t', 'ecdsa' if name == 'unauthorized' else 'ed25519', '-N', '', '-f', str(cls.root / name)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

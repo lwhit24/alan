@@ -19,8 +19,11 @@ def private_address(value):
 
 
 def authorize_key(arguments, lookup):
-    require(len(arguments) == 6, 'ssh_connection_arguments')
-    remote, remote_port, local, local_port, kind, encoded = arguments
+    require(len(arguments) == 3 and len(arguments[0]) <= 160, 'ssh_connection_arguments')
+    connection, kind, encoded = arguments
+    endpoints = connection.split()
+    require(len(endpoints) == 4, 'ssh_connection_endpoints')
+    local, local_port, remote, remote_port = endpoints
     require(private_address(remote) and private_address(local), 'ssh_private_source')
     require(remote_port.isdigit() and local_port.isdigit() and 0 < int(remote_port) <= 65535 and 0 < int(local_port) <= 65535, 'ssh_connection_port')
     require(kind == 'ssh-ed25519' and len(encoded) <= 128, 'ssh_key_type')

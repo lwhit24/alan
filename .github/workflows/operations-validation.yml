@@ -39,6 +39,12 @@ jobs:
         run: |
           sh -n deployment/operations/ssh-transport.sh
           python3 -m py_compile deployment/operations/*.py
+  plan-evidence:
+    name: Free-plan capability evidence
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
       - name: Verify published free-plan capability documentation
         run: |
           python3 - <<'PY'
