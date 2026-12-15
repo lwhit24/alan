@@ -808,3 +808,20 @@ class QualificationBoundaryTests(unittest.TestCase):
             self.assertTrue(validate(self.api(), REVISION, BASE))
             with self.assertRaises(Refused):
                 validate(self.api(failed_core=True), REVISION, BASE)
+
+
+class RepositoryMetadataContractTests(unittest.TestCase):
+    def test_repository_metadata_uses_the_canonical_api_endpoint(self):
+        from protocol import GitHub
+        requests = []
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                return io.BytesIO(b'{"id":1485124314,"private":false}')
+        with patch('urllib.request.build_opener', return_value=Opener()):
+            metadata = GitHub('lwhit24/alan', 'synthetic-token').api('')
+        self.assertEqual(metadata, {'id': 1485124314, 'private': False})
+        self.assertEqual(requests[0].full_url, 'https://api.github.com/repos/lwhit24/alan')
+        for suffix in ['https://evil.invalid', '/unsafe\r\nHeader: value', None]:
+            with self.subTest(suffix=suffix), patch('urllib.request.build_opener', side_effect=AssertionError('must refuse before HTTP')), self.assertRaises(Refused):
+                GitHub('lwhit24/alan').api(suffix)

@@ -62,7 +62,7 @@ class GitHub:
         self.token = token
 
     def api(self, suffix):
-        require(suffix.startswith('/') and not any(c in suffix for c in '\r\n'), 'api_path')
+        require(type(suffix) is str and (suffix == '' or suffix.startswith('/')) and not any(c in suffix for c in '\r\n'), 'api_path')
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'alan-operations', 'X-GitHub-Api-Version': '2022-11-28'}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
