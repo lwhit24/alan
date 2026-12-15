@@ -26,7 +26,7 @@ permissions:
 jobs:
   operations:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main' && github.actor_id == '167648926' && github.run_attempt == 1
-    uses: lwhit24/alan/.github/workflows/operations-runtime.yml@e264e72b1ec2e76b82b034d8aa54497a0980808a
+    uses: lwhit24/alan/.github/workflows/operations-runtime.yml@6fc5d41498d3490641a9c9b9b01a6f13d6b4269e
     with:
       operation: ${{ inputs.operation }}
       revision: ${{ inputs.revision }}
