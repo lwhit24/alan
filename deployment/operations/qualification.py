@@ -11,6 +11,10 @@ def validate(github, revision, previous):
     branch = github.api('/branches/main')
     require(branch.get('protected') is True and branch['commit']['sha'] == revision, 'qualification_main')
     require(subprocess.run(['git', 'merge-base', '--is-ancestor', previous, revision], check=False).returncode == 0, 'qualification_base')
+    runs = github.api('/actions/runs?head_sha=' + revision + '&event=push&per_page=100')['workflow_runs']
+    for path in ['.github/workflows/ci.yml', '.github/workflows/security.yml', '.github/workflows/operations-validation.yml']:
+        candidates = [run for run in runs if run.get('path') == path and run.get('head_sha') == revision]
+        require(bool(candidates) and max(candidates, key=lambda run: run['id']).get('conclusion') == 'success', 'qualification_workflow_runs')
     checks = github.api('/commits/' + revision + '/check-runs?per_page=100')['check_runs']
     required = {'Checks, tests and build', 'Secret scanning', 'Semgrep', 'CodeQL (javascript-typescript)', 'CodeQL (python)', 'Operations security tests'}
     latest = {}

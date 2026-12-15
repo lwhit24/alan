@@ -21,7 +21,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: alan-production-operations
+  group: ${{ (inputs.operation == 'deploy' || inputs.operation == 'rollback') && 'alan-production-write' || format('alan-read-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   inspect:
@@ -54,6 +54,10 @@ jobs:
         with:
           ref: ${{ steps.controller.outputs.revision }}
           persist-credentials: false
+      - name: Enforce Personal Free network budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 deployment/operations/budget.py
       - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
         with:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}
@@ -106,6 +110,10 @@ jobs:
         with:
           ref: ${{ steps.controller.outputs.revision }}
           persist-credentials: false
+      - name: Enforce Personal Free network budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 deployment/operations/budget.py
       - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
         with:
           oauth-client-id: ${{ vars.TS_CLIENT_ID }}

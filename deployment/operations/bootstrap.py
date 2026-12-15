@@ -50,7 +50,7 @@ def source_bundle(revision, checksum, directory):
             if path.is_absolute() or '..' in path.parts:
                 raise RuntimeError('bootstrap_archive_path')
             relative = Path(*path.parts[1:])
-            selected = str(relative).startswith('deployment/operations/') or str(relative) in {'.github/workflows/operations.yml', '.github/workflows/operations-runtime.yml', '.github/workflows/qualify-release.yml'}
+            selected = str(relative).startswith(('deployment/operations/', '.github/workflows/'))
             if selected and member.isfile():
                 if member.size > 1024 * 1024:
                     raise RuntimeError('bootstrap_file_size')
@@ -158,8 +158,8 @@ def main(arguments):
                 continue
             shutil.copyfile(path, DESTINATION / path.name)
             (DESTINATION / path.name).chmod(0o644)
-        controls = {'.github/workflows/operations-runtime.yml': digest((source / '.github/workflows/operations-runtime.yml').read_bytes()), 'deployment/operations/client.py': digest((source / 'deployment/operations/client.py').read_bytes()), 'deployment/operations/protocol.py': digest((source / 'deployment/operations/protocol.py').read_bytes())}
-        release_files = {path: digest((source / path).read_bytes()) for path in ['.github/workflows/qualify-release.yml', 'deployment/operations/release.py', 'deployment/operations/qualification.py']}
+        controls = {'.github/workflows/operations-runtime.yml': digest((source / '.github/workflows/operations-runtime.yml').read_bytes()), 'deployment/operations/client.py': digest((source / 'deployment/operations/client.py').read_bytes()), 'deployment/operations/protocol.py': digest((source / 'deployment/operations/protocol.py').read_bytes()), 'deployment/operations/budget.py': digest((source / 'deployment/operations/budget.py').read_bytes())}
+        release_files = {path: digest((source / path).read_bytes()) for path in ['.github/workflows/qualify-release.yml', '.github/workflows/ci.yml', '.github/workflows/security.yml', '.github/workflows/operations-validation.yml', '.github/workflows/operations-oidc-check.yml', 'deployment/operations/release.py', 'deployment/operations/qualification.py', 'deployment/operations/engine.py', 'deployment/operations/protocol.py']}
         github = GitHub('lwhit24/alan')
         if not all(digest(github.file(path, controller_revision)) == checksum for path, checksum in controls.items()):
             raise RuntimeError('controller_content_mismatch')

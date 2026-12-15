@@ -191,7 +191,7 @@ def authorize(request, claims, policy, github):
         branch = github.api('/branches/main')
         require(branch.get('protected') is True and branch.get('commit', {}).get('sha') == request['revision'], 'unapproved_revision')
         qualification = github.api(f"/actions/runs/{request['qualification_run_id']}")
-        require(qualification.get('head_sha') == request['revision'] and qualification.get('event') == 'workflow_dispatch' and qualification.get('conclusion') == 'success' and qualification.get('path') == '.github/workflows/qualify-release.yml' and qualification.get('head_repository', {}).get('id') == policy['repository_id'], 'qualification_required')
+        require(qualification.get('actor', {}).get('id') == policy['owner_id'] and qualification.get('run_attempt') == 1 and qualification.get('head_sha') == request['revision'] and qualification.get('event') == 'workflow_dispatch' and qualification.get('conclusion') == 'success' and qualification.get('path') == '.github/workflows/qualify-release.yml' and qualification.get('head_repository', {}).get('id') == policy['repository_id'], 'qualification_required')
         for path, checksum in policy['release_files'].items():
             require(digest(github.file(path, request['revision'])) == checksum, 'qualification_changed')
         artifact = github.api(f"/actions/artifacts/{request['artifact_id']}")

@@ -64,7 +64,7 @@ jobs:
               parser=Text(); parser.feed(content)
               text=' '.join(parser.parts)
               excerpts=[]
-              for pattern in ['Personal', 'Free', 'all plans', 'available on', 'federat', 'trust credential', 'access control']:
+              for pattern in ['Personal', 'Free', 'all plans', 'available on', 'federat', 'trust credential', 'access control', 'Workload identity', 'OpenID', '1,000', 'ephemeral', 'overage', 'exceed', 'payment']:
                   found=list(re.finditer(re.escape(pattern),text,re.I))[:3]
                   excerpts += [text[max(0,m.start()-80):m.start()+220] for m in found]
               print(json.dumps({'source':url,'excerpts':excerpts}))

@@ -26,7 +26,7 @@ class RealSnapshotTests(unittest.TestCase):
                 execute(['docker', 'pull', IMAGE])
                 execute(['docker', 'run', '-d', '--name', name, '--network', 'none', '--tmpfs', '/var/lib/postgresql/data', '-e', 'POSTGRES_USER=nod', '-e', 'POSTGRES_DB=nod', '-e', 'POSTGRES_PASSWORD=synthetic-test-only', IMAGE])
                 for attempt in range(80):
-                    ready = subprocess.run(['docker', 'exec', name, 'pg_isready', '-U', 'nod', '-d', 'nod'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    ready = subprocess.run(['docker', 'exec', name, 'pg_isready', '-h', '127.0.0.1', '-U', 'nod', '-d', 'nod'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if ready.returncode == 0:
                         break
                     time.sleep(0.1)

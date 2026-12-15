@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -103,6 +104,23 @@ def read_release(archive, destination, revision):
                 observed_index.add(reference)
                 require(contains(target['digest'], expected[reference]), 'image_index_config')
     return release
+
+
+def compatible_schema(before, after):
+    if not all(after.get(key) == value for key, value in before.items()):
+        return False
+    tables = {key.split(':', 1)[1].split('.', 1)[0] for key in before if key.startswith('column:')}
+    for key in after.keys() - before.keys():
+        category, identity = key.split(':', 1)
+        table = identity.split('.', 1)[0]
+        if table not in tables:
+            continue
+        value = after[key]
+        if category == 'column' and not (value[2] == 'YES' or value[3] is not None):
+            return False
+        if category == 'constraint' or (category == 'index' and re.search(r'CREATE\s+UNIQUE\s+INDEX', value, re.I)):
+            return False
+    return True
 
 
 class Commands:
@@ -217,11 +235,15 @@ class Engine:
                 os.fsync(stream.fileno())
         checksums = {path.name: sha_file(path) for path in backup.iterdir()}
         atomic(backup / 'checksums.json', checksums)
-        self.verify_snapshot(backup)
+        self.verify_snapshot(backup, require_complete=False)
         atomic(backup / 'complete.json', {'revision': before['revision'], 'version': 1})
         return backup
 
-    def verify_snapshot(self, backup):
+    def verify_snapshot(self, backup, require_complete=True):
+        if require_complete:
+            complete = json.loads((backup / 'complete.json').read_bytes())
+            inventory = json.loads((backup / 'inventory.json').read_bytes())
+            require(complete.get('version') == 1 and complete.get('revision') == inventory.get('revision'), 'snapshot_complete')
         checksums = json.loads((backup / 'checksums.json').read_bytes())
         require(set(checksums) == {path.name for path in backup.iterdir()} - {'checksums.json', 'complete.json'}, 'snapshot_members')
         require(all(sha_file(backup / name) == checksum for name, checksum in checksums.items()), 'snapshot_checksum')
@@ -292,22 +314,36 @@ class Engine:
         if operation == 'preflight' and request['intent'] in {'status', 'diagnostics', 'counts'}:
             return {'ok': True, 'revision': current['revision'], 'health_checked': False}
         if operation == 'counts':
-            rows = self.sql("SELECT jsonb_build_object('dispatches',COALESCE(sum((details->>'dispatchedRequests')::int),0),'usage_records',count(*) FILTER (WHERE NOT details ? 'dispatchedRequests')) FROM model_usage WHERE owner_id='local-development' AND created_at>=now()-interval '10 minutes'")
+            rows = self.sql("WITH recent AS (SELECT m.details,m.turn_id,COALESCE(u.background,false) AS background,u.task_id FROM model_usage m LEFT JOIN turns u ON u.id=m.turn_id AND u.owner_id=m.owner_id WHERE m.owner_id='local-development' AND m.created_at>=now()-interval '10 minutes') SELECT jsonb_build_object('dispatches',COALESCE(sum((details->>'dispatchedRequests')::int),0),'usage_records',count(*) FILTER (WHERE NOT details ? 'dispatchedRequests'),'background_dispatches',COALESCE(sum((details->>'dispatchedRequests')::int) FILTER (WHERE background),0),'auxiliary_dispatches',COALESCE(sum((details->>'dispatchedRequests')::int) FILTER (WHERE turn_id IS NULL),0),'task_dispatches',COALESCE(sum((details->>'dispatchedRequests')::int) FILTER (WHERE task_id IS NOT NULL),0),'recall_dispatches',COALESCE(sum((details->>'dispatchedRequests')::int) FILTER (WHERE details->>'requestPurpose'='recall'),0),'cache_warm_dispatches',COALESCE(sum((details->>'dispatchedRequests')::int) FILTER (WHERE details->>'operation'='cache_warm_dispatched'),0),'latest_owner_turn_dispatches',(SELECT COALESCE(sum((m.details->>'dispatchedRequests')::int),0) FROM model_usage m WHERE m.owner_id='local-development' AND m.turn_id=(SELECT id FROM turns WHERE owner_id='local-development' AND source='user' AND NOT background AND task_id IS NULL ORDER BY created_at DESC,id DESC LIMIT 1))) FROM recent")
             counts = json.loads(rows)
-            require(set(counts) == {'dispatches', 'usage_records'} and all(type(value) is int and 0 <= value < 10**9 for value in counts.values()), 'count_response')
+            require(set(counts) == {'dispatches', 'usage_records', 'background_dispatches', 'auxiliary_dispatches', 'task_dispatches', 'recall_dispatches', 'cache_warm_dispatches', 'latest_owner_turn_dispatches'} and all(type(value) is int and 0 <= value < 10**9 for value in counts.values()), 'count_response')
             return {'ok': True, 'revision': current['revision'], 'window_minutes': 10, **counts}
         if operation == 'diagnostics':
             rows = self.compose('logs', '--since', '10m', '--tail', '300', '--no-color', '--no-log-prefix', 'server').decode(errors='replace')
             totals = {}
+            timings = {}
             events = {'photon_operation_failed', 'photon_operation_timing', 'channel_processing_timing', 'channel_inbound_dropped', 'turn_failed', 'channel_acknowledgement_failed'}
             for line in rows.splitlines():
                 try:
-                    event = json.loads(line).get('event')
+                    value = json.loads(line)
+                    event = value.get('event')
                     if event in events:
                         totals[event] = totals.get(event, 0) + 1
+                    key = None
+                    if event == 'channel_processing_timing' and value.get('channel') == 'imessage' and value.get('stage') in {'webhook', 'signature', 'durable_intake', 'model_execution', 'outbound'}:
+                        key = 'channel:' + value['stage']
+                    if event == 'photon_operation_timing' and value.get('operation') in {'message lookup', 'reply lookup', 'reaction lookup', 'read', 'send', 'reaction', 'attachment upload', 'attachment download', 'token exchange'} and value.get('outcome') in {'success', 'failure'}:
+                        key = 'photon:' + value['operation'] + ':' + value['outcome']
+                    duration = value.get('durationMs')
+                    if key and type(duration) in (int, float) and math.isfinite(duration) and 0 <= duration <= 86400000:
+                        record = timings.setdefault(key, {'count': 0, 'total_ms': 0, 'min_ms': duration, 'max_ms': duration})
+                        record['count'] += 1
+                        record['total_ms'] = round(record['total_ms'] + duration, 3)
+                        record['min_ms'] = min(record['min_ms'], duration)
+                        record['max_ms'] = max(record['max_ms'], duration)
                 except (ValueError, AttributeError):
                     pass
-            return {'ok': True, 'revision': current['revision'], 'window_minutes': 10, 'event_counts': totals}
+            return {'ok': True, 'revision': current['revision'], 'window_minutes': 10, 'event_counts': totals, 'timings': timings}
         before = self.preflight(require_health=operation == 'verify')
         if operation in {'preflight', 'verify'}:
             return {'ok': True, 'revision': before['revision'], 'healthy': all(item['running'] and item['health'] in {'healthy', 'none'} for item in before['containers'].values())}
@@ -343,7 +379,7 @@ class Engine:
             after = self.replace(request['revision'], images, before, (backup / '.env').read_bytes())
             old_schema = json.loads((backup / 'schema.json').read_bytes())
             new_schema = self.schema()
-            safe = all(new_schema.get(key) == value for key, value in old_schema.items())
+            safe = compatible_schema(old_schema, new_schema)
             require(safe and (release['schema'] == 'additive' or old_schema == new_schema), 'migration_contract')
             current = {'revision': request['revision'], 'images': {service: info['image'] for service, info in after.items() if service in {'server', 'browser', 'workspace'}}, 'runtime_fingerprint': release['runtime_fingerprint'], 'snapshot': str(backup), 'rollback_safe': safe, 'previous': {key: before['current'][key] for key in ['revision', 'images', 'runtime_fingerprint']}}
             atomic(self.root / 'current.json', current)
@@ -354,7 +390,7 @@ class Engine:
                 try:
                     old_schema = json.loads((backup / 'schema.json').read_bytes())
                     observed_schema = self.schema()
-                    safe = all(observed_schema.get(key) == value for key, value in old_schema.items())
+                    safe = compatible_schema(old_schema, observed_schema)
                 except BaseException:
                     pass
                 observed_revision = self.call('git', '-C', str(self.active), 'rev-parse', 'HEAD').decode().strip()

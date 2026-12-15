@@ -5,6 +5,7 @@ import os
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, '/usr/local/lib/alan-operations')
@@ -40,8 +41,10 @@ def execute(envelope, policy, state, network=None, keys=None, commands=None):
     engine = Engine(policy, state, commands or Commands(state / 'private.log'))
     entry = {'run_id': request['run_id'], 'operation': request['operation'], 'fingerprint': fingerprint, 'state': 'started', 'stage': 'preflight'}
     atomic(journal, entry)
+    started = time.monotonic()
     try:
         result = engine.operate(request, state / 'releases' / str(request['run_id']), github)
+        result['elapsed_ms'] = round((time.monotonic() - started) * 1000)
         entry.update(state='completed', stage='complete', result=result)
         atomic(journal, entry)
         return result
@@ -68,7 +71,10 @@ def main():
         envelope = json.loads(data)
     except ValueError:
         raise Refused('envelope_json') from None
-    with (STATE / 'operations.lock').open('a') as lock:
+    request = validate_request(envelope.get('request', {}))
+    write = request['operation'] in {'deploy', 'rollback'}
+    lock_path = STATE / ('operations.lock' if write else f"read-{request['run_id']}-{request['operation']}.lock")
+    with lock_path.open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

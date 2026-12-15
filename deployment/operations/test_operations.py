@@ -38,7 +38,7 @@ class API:
             '/actions/runs/14': {'event': 'workflow_dispatch', 'head_sha': REVISION, 'head_repository': {'id': POLICY['repository_id']}, 'display_title': title(REQUEST)},
             '/actions/runs/14/approvals': [{'state': 'approved', 'user': {'id': POLICY['owner_id']}, 'environments': [{'name': 'production'}]}],
             '/branches/main': {'protected': True, 'commit': {'sha': REVISION}},
-            '/actions/runs/13': {'head_sha': REVISION, 'event': 'workflow_dispatch', 'conclusion': 'success', 'path': '.github/workflows/qualify-release.yml', 'head_repository': {'id': POLICY['repository_id']}},
+            '/actions/runs/13': {'actor': {'id': POLICY['owner_id']}, 'run_attempt': 1, 'head_sha': REVISION, 'event': 'workflow_dispatch', 'conclusion': 'success', 'path': '.github/workflows/qualify-release.yml', 'head_repository': {'id': POLICY['repository_id']}},
             '/actions/artifacts/12': {'expired': False, 'name': 'alan-release-' + REVISION, 'workflow_run': {'id': 13}, 'digest': 'sha256:' + REQUEST['artifact_sha256']},
         }
         self.control = b'trusted'
@@ -248,7 +248,7 @@ class EngineFixture(Engine):
         if 'count(*) FROM turns' in statement:
             return '1' if self.failure == 'active' else '0'
         if 'usage_records' in statement:
-            return '{"dispatches":19,"usage_records":19}'
+            return '{"dispatches":19,"usage_records":19,"background_dispatches":2,"auxiliary_dispatches":0,"task_dispatches":3,"recall_dispatches":2,"cache_warm_dispatches":0,"latest_owner_turn_dispatches":2}'
         raise AssertionError(statement)
 
     def compose(self, *argv, **kwargs):
@@ -422,5 +422,133 @@ class PrivatePeerTests(unittest.TestCase):
             authorize_key(arguments, lambda remote, port: {'Node': {'Tags': ['tag:alan-ops-deploy'], 'Expired': True}})
 
 
+class SchemaCompatibilityTests(unittest.TestCase):
+    def test_additive_contract_preserves_old_writer_compatibility(self):
+        from engine import compatible_schema
+        before = {'column:preferences.rules': ['text', 'text', 'NO', "''::text"]}
+        for addition in [
+            {'column:preferences.assistant_name': ['text', 'text', 'NO', "'Alan'::text"]},
+            {'column:preferences.optional': ['text', 'text', 'YES', None]},
+            {'column:new_table.value': ['text', 'text', 'NO', None], 'constraint:new_table.pk': 'PRIMARY KEY (value)'},
+            {'index:preferences.lookup': 'CREATE INDEX lookup ON preferences (rules)'},
+        ]:
+            self.assertTrue(compatible_schema(before, {**before, **addition}))
+        for after in [
+            {}, {'column:preferences.rules': ['integer', 'int4', 'NO', None]},
+            {**before, 'column:preferences.required': ['text', 'text', 'NO', None]},
+            {**before, 'constraint:preferences.new_rule': 'CHECK (rules <> upper(rules))'},
+            {**before, 'index:preferences.unique_rule': 'CREATE UNIQUE INDEX unique_rule ON preferences (rules)'},
+        ]:
+            self.assertFalse(compatible_schema(before, after))
+
+
+class FreeBudgetTests(unittest.TestCase):
+    def test_reservations_and_completed_jobs_are_conservative(self):
+        import datetime
+        from budget import within_free_budget
+        now = datetime.datetime(2026, 12, 15, tzinfo=datetime.timezone.utc)
+        class History:
+            def api(self, path):
+                if path.startswith('/actions/workflows/'):
+                    return {'workflow_runs': [{'id': 14, 'status': 'in_progress', 'created_at': '2026-12-15T00:00:00Z'}, {'id': 15, 'status': 'completed', 'created_at': '2026-12-02T00:00:00Z'}]}
+                return {'total_count': 1, 'jobs': [{'started_at': '2026-12-02T00:00:00Z', 'completed_at': '2026-12-02T00:01:01Z'}]}
+        self.assertEqual(within_free_budget(History(), 14, now), 87)
+        with self.assertRaises(Refused):
+            within_free_budget(History(), 999, now)
+        class Exhausted:
+            def api(self, path):
+                return {'workflow_runs': [{'id': index, 'status': 'in_progress', 'created_at': '2026-12-15T00:00:00Z'} for index in range(12)]}
+        with self.assertRaises(Refused):
+            within_free_budget(Exhausted(), 1, now)
+
+
+class DownloadBoundaryTests(unittest.TestCase):
+    def test_redirect_does_not_forward_github_credential(self):
+        import urllib.error
+        import email.message
+        from protocol import GitHub
+        payload = b'synthetic-artifact'
+        headers = email.message.Message()
+        headers['Location'] = 'https://synthetic.blob.core.windows.net/file?sig=synthetic'
+        requests = []
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                if len(requests) == 1:
+                    raise urllib.error.HTTPError(request.full_url, 302, 'redirect', headers, None)
+                return io.BytesIO(payload)
+        with tempfile.TemporaryDirectory() as directory, patch('urllib.request.build_opener', return_value=Opener()):
+            output = Path(directory) / 'artifact.zip'
+            GitHub('lwhit24/alan', 'synthetic-private-token').artifact(12, output, digest(payload))
+            self.assertEqual(output.read_bytes(), payload)
+        self.assertEqual(requests[0].get_header('Authorization'), 'Bearer synthetic-private-token')
+        self.assertIsNone(requests[1].get_header('Authorization'))
+
+    def test_untrusted_redirect_refused_before_contact(self):
+        import urllib.error
+        import email.message
+        from protocol import GitHub
+        for location in ['http://synthetic.blob.core.windows.net/file', 'https://evil.invalid/file', 'https://token@synthetic.blob.core.windows.net/file']:
+            headers = email.message.Message()
+            headers['Location'] = location
+            class Opener:
+                def open(self, request, timeout):
+                    raise urllib.error.HTTPError(request.full_url, 302, 'redirect', headers, None)
+            with tempfile.TemporaryDirectory() as directory, patch('urllib.request.build_opener', return_value=Opener()), self.assertRaises(Refused):
+                GitHub('lwhit24/alan', 'synthetic').artifact(12, Path(directory) / 'refused', 'a' * 64)
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_pinned_archive_includes_validation_workflow_dependencies(self):
+        import bootstrap
+        content = io.BytesIO()
+        with tarfile.open(fileobj=content, mode='w:gz') as archive:
+            for name in ['deployment/operations/protocol.py', '.github/workflows/ci.yml', '.github/workflows/security.yml', '.github/workflows/operations-validation.yml', '.github/workflows/operations-oidc-check.yml']:
+                info = tarfile.TarInfo('alan-' + REVISION + '/' + name)
+                info.size = 4
+                archive.addfile(info, io.BytesIO(b'test'))
+        data = content.getvalue()
+        with tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, 'fetch', return_value=data):
+            root = Path(directory)
+            bootstrap.source_bundle(REVISION, digest(data), root)
+            self.assertEqual((root / '.github/workflows/ci.yml').read_bytes(), b'test')
+            self.assertTrue((root / '.github/workflows/operations-oidc-check.yml').exists())
+            with self.assertRaises(RuntimeError):
+                bootstrap.source_bundle(REVISION, '0' * 64, root)
+
+    def test_path_traversal_is_rejected(self):
+        import bootstrap
+        content = io.BytesIO()
+        with tarfile.open(fileobj=content, mode='w:gz') as archive:
+            info = tarfile.TarInfo('alan/../../escape')
+            info.size = 4
+            archive.addfile(info, io.BytesIO(b'evil'))
+        data = content.getvalue()
+        with tempfile.TemporaryDirectory() as directory, patch.object(bootstrap, 'fetch', return_value=data), self.assertRaises(RuntimeError):
+            bootstrap.source_bundle(REVISION, digest(data), Path(directory))
+
+
+class GitHubGateTests(unittest.TestCase):
+    def test_readback_rejects_bypass_wrong_owner_and_extra_branches(self):
+        import configure_github as settings
+        class Configuration:
+            def __init__(self):
+                self.values = {
+                    '/branches/main/protection': {'enforce_admins': {'enabled': True}, 'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}, 'required_status_checks': {'contexts': settings.CHECKS}, 'required_pull_request_reviews': {}},
+                    '/actions/oidc/customization/sub': {'use_default': False, 'include_claim_keys': settings.SUBJECT_KEYS},
+                }
+                for name in ['production', 'production-inspect']:
+                    self.values['/environments/' + name] = {'can_admins_bypass': False, 'deployment_branch_policy': {'protected_branches': False, 'custom_branch_policies': True}, 'protection_rules': [{'type': 'required_reviewers', 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}]}
+                    self.values['/environments/' + name + '/deployment-branch-policies'] = {'branch_policies': [{'name': 'main'}]}
+            def api(self, method, path):
+                return self.values[path]
+        self.assertTrue(settings.check(Configuration()))
+        for path, key, value in [('/environments/production', 'can_admins_bypass', True), ('/environments/production', 'protection_rules', []), ('/environments/production/deployment-branch-policies', 'branch_policies', [{'name': 'main'}, {'name': 'feature'}]), ('/branches/main/protection', 'enforce_admins', {'enabled': False})]:
+            api = Configuration()
+            api.values[path][key] = value
+            with self.subTest(path=path, key=key), self.assertRaises(Refused):
+                settings.check(api)
