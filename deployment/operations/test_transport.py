@@ -29,7 +29,7 @@ class SSHBoundaryTests(unittest.TestCase):
         for address in cls.addresses:
             subprocess.run(['ip', 'address', 'add', address + '/32', 'dev', 'lo'], check=True)
         module = str(Path(__file__).parent.resolve())
-        authorize = '#!/usr/bin/python3\nimport sys\nsys.path.insert(0,' + repr(module) + ')\nfrom authorize_key import authorize_key\nfrom protocol import Refused\ntry:\n print(authorize_key(sys.argv[1:],lambda remote,port: {"Node":{"Tags":["tag:alan-ops-inspect"] if remote==' + repr(cls.addresses[1]) + ' else ["tag:untrusted"]}}))\nexcept BaseException: sys.exit(1)\n'
+        authorize = '#!/usr/bin/python3\nimport sys\nsys.path.insert(0,' + repr(module) + ')\nfrom authorize_key import authorize_key\nfrom protocol import Refused\ntry:\n print(authorize_key(sys.argv[1:],lambda remote,port: {"Node":{"Tags":["tag:alan-ops-inspect"] if remote==' + repr(cls.addresses[1]) + ' else ["tag:untrusted"]}}))\nexcept BaseException as error: print(type(error).__name__+":"+str(error)+":argv="+repr(sys.argv[1:]),file=sys.stderr); sys.exit(1)\n'
         (cls.root / 'authorize').write_text(authorize)
         (cls.root / 'authorize').chmod(0o755)
         with socket.socket() as listener:
@@ -52,7 +52,7 @@ PermitUserRC no
 DisableForwarding yes
 AllowUsers {cls.user}
 ForceCommand {cls.root}/transport
-LogLevel ERROR
+LogLevel VERBOSE
 '''
         (cls.root / 'config').write_text(config)
         cls.log = (cls.root / 'sshd.log').open('wb')
@@ -87,7 +87,7 @@ LogLevel ERROR
 
     def test_authorized_transport_reaches_only_dispatch_boundary(self):
         result = self.ssh(['alan-operations'])
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(result.returncode, 0, result.stderr.decode() + (self.root / 'sshd.log').read_text())
         self.assertEqual(json.loads(result.stdout), {'ok': True, 'transport': 'restricted'})
 
     def test_arbitrary_shell_and_untrusted_scripts_refused(self):
