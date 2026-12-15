@@ -20,7 +20,7 @@ def render(revision, archive_sha256, bootstrap_sha256, controller):
         'Source archive SHA256: ' + archive_sha256,
         'Bootstrap SHA256: ' + bootstrap_sha256,
         '', 'Personal Free account: https://login.tailscale.com/start',
-        'New tailnet policy: copy deployment/operations/tailnet-policy.json from this reviewed revision. Remove the new account default allow-all; do not install anything on the laptop.',
+        'New tailnet policy: replace the new account default allow-all with this complete policy. Do not install anything on the laptop.', '```json', Path('deployment/operations/tailnet-policy.json').read_text().strip(), '```',
         '', 'Inspection federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production-inspect'), 'Scope: auth_keys write; tag:alan-ops-inspect only.',
         '', 'Deployment federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production'), 'Scope: auth_keys write; tag:alan-ops-deploy only.',
         '', 'Create one non-reusable, short-expiry VPS enrolment key with tag:alan-production. Never paste that key into chat.',

@@ -197,6 +197,10 @@ def main(arguments):
         run(['useradd', '--system', '--create-home', '--home-dir', '/var/empty/alan-deploy', '--shell', '/bin/sh', '--password', 'x', '--user-group', 'alan-deploy'])
         if run(['id', '-Gn', 'alan-deploy']).decode().strip() != 'alan-deploy':
             raise RuntimeError('deployment_group_membership')
+        libexec = Path('/usr/local/libexec')
+        libexec.mkdir(mode=0o755, exist_ok=True)
+        if libexec.is_symlink() or libexec.stat().st_uid != 0 or libexec.stat().st_mode & 0o022:
+            raise RuntimeError('libexec_ownership')
         shutil.copyfile(source / 'deployment/operations/ssh-transport.sh', '/usr/local/libexec/alan-ssh-transport')
         Path('/usr/local/libexec/alan-ssh-transport').chmod(0o755)
         dispatcher = Path('/usr/local/libexec/alan-dispatch')
