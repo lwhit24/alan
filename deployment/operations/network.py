@@ -40,7 +40,7 @@ def connect():
     tag = os.environ['ALAN_NETWORK_TAG']
     require(tag in {'tag:alan-ops-inspect', 'tag:alan-ops-deploy'}, 'network_tag')
     require(bool(os.environ.get('TS_CLIENT_ID')) and bool(os.environ.get('TS_AUDIENCE')), 'network_federation_configuration')
-    environment = dict(os.environ)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('INPUT_')}
     inputs = {'oauth-client-id': os.environ['TS_CLIENT_ID'], 'audience': os.environ['TS_AUDIENCE'], 'tags': tag, 'version': '1.104.5', 'use-cache': 'false', 'log-mode': 'quiet', 'retry': '1', 'timeout': '60s', 'args': '--accept-routes=false --accept-dns=false'}
     for name, value in inputs.items():
         environment['INPUT_' + name.upper()] = value

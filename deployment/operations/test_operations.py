@@ -71,7 +71,7 @@ class ApprovalTests(unittest.TestCase):
                 authorize(REQUEST, claims(), POLICY, api)
 
     def test_release_and_workflow_tampering(self):
-        cases = [('/branches/main', 'protected', False), ('/branches/main', 'commit', {'sha': BASE}), ('/actions/runs/13', 'conclusion', 'failure'), ('/actions/runs/13', 'head_sha', BASE), ('/actions/runs/13', 'path', '.github/workflows/untrusted.yml'), ('/actions/artifacts/12', 'expired', True), ('/actions/artifacts/12', 'digest', 'sha256:' + '0' * 64), ('/actions/artifacts/12', 'workflow_run', {'id': 999}), ('/actions/runs/14', 'display_title', 'different approved request')]
+        cases = [('/branches/main', 'protected', False), ('/branches/main', 'commit', {'sha': BASE}), ('/actions/runs/13', 'conclusion', 'failure'), ('/actions/runs/13', 'head_sha', BASE), ('/actions/runs/13', 'path', '.github/workflows/untrusted.yml'), ('/actions/artifacts/12', 'name', 'alan-qualification-' + REVISION), ('/actions/artifacts/12', 'expired', True), ('/actions/artifacts/12', 'digest', 'sha256:' + '0' * 64), ('/actions/artifacts/12', 'workflow_run', {'id': 999}), ('/actions/runs/14', 'display_title', 'different approved request')]
         for path, key, value in cases:
             with self.subTest(path=path, key=key):
                 api = API()
@@ -774,3 +774,35 @@ class NetworkLogBoundaryTests(unittest.TestCase):
             network.main()
         self.assertEqual(json.loads(output.getvalue()), {'ok': False, 'code': 'private_network_invalid_client'})
         logout.assert_called_once()
+
+
+class QualificationBoundaryTests(unittest.TestCase):
+    def api(self, protected=True, failed_core=False):
+        class QualificationAPI:
+            def api(self, path):
+                if path == '': return {'private': False}
+                if path == '/branches/main': return {'protected': protected, 'commit': {'sha': REVISION}}
+                if path.startswith('/actions/runs?'):
+                    return {'workflow_runs': [{'id': index, 'path': path, 'head_sha': REVISION, 'conclusion': 'failure' if index == 1 else 'success'} for index, path in enumerate(['.github/workflows/ci.yml', '.github/workflows/security.yml', '.github/workflows/operations-validation.yml'], 1)]}
+                if path.startswith('/actions/runs/1/jobs'):
+                    return {'jobs': [{'name': 'Checks, tests and build', 'conclusion': 'failure' if failed_core else 'success'}, {'name': 'Secret scanning', 'conclusion': 'success'}, {'name': 'Windows packaging', 'conclusion': 'failure'}]}
+                if path.endswith('/check-runs?per_page=100'):
+                    return {'check_runs': [{'id': index, 'name': name, 'conclusion': 'success', 'app': {'slug': 'github-actions'}} for index, name in enumerate(['Checks, tests and build', 'Secret scanning', 'Semgrep', 'CodeQL (javascript-typescript)', 'CodeQL (python)', 'Operations security tests'])]}
+                raise AssertionError(path)
+        return QualificationAPI()
+
+    def test_unprotected_main_only_qualifies_in_non_deployable_mode(self):
+        from qualification import validate
+        from types import SimpleNamespace
+        with patch('qualification.subprocess.run', return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaises(Refused):
+                validate(self.api(protected=False), REVISION, BASE)
+            self.assertTrue(validate(self.api(protected=False), REVISION, BASE, qualification_only=True))
+
+    def test_vps_gates_require_successful_core_ci_independently_of_desktop_packaging(self):
+        from qualification import validate
+        from types import SimpleNamespace
+        with patch('qualification.subprocess.run', return_value=SimpleNamespace(returncode=0)):
+            self.assertTrue(validate(self.api(), REVISION, BASE))
+            with self.assertRaises(Refused):
+                validate(self.api(failed_core=True), REVISION, BASE)

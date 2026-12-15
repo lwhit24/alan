@@ -9,8 +9,14 @@ on:
       previous_revision:
         type: string
         required: true
+      qualification_only:
+        description: Build a non-deployable artifact before production activation
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
+  checks: read
 concurrency:
   group: alan-release-qualification
   cancel-in-progress: false
@@ -30,6 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ALAN_REVISION: ${{ inputs.revision }}
           ALAN_PREVIOUS_REVISION: ${{ inputs.previous_revision }}
+          ALAN_QUALIFICATION_ONLY: ${{ inputs.qualification_only }}
         run: python3 deployment/operations/qualification.py
       - uses: ./.github/actions/setup-node
       - name: Install verified Compose 5.8.1
@@ -74,7 +81,7 @@ jobs:
         id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: alan-release-${{ inputs.revision }}
+          name: ${{ inputs.qualification_only && 'alan-qualification-' || 'alan-release-' }}${{ inputs.revision }}
           path: ${{ runner.temp }}/alan-release/
           compression-level: 0
           if-no-files-found: error
@@ -84,5 +91,7 @@ jobs:
           ALAN_REVISION: ${{ inputs.revision }}
           ARTIFACT_ID: ${{ steps.artifact.outputs.artifact-id }}
           ARTIFACT_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+          QUALIFICATION_ONLY: ${{ inputs.qualification_only }}
         run: |
+          printf 'Qualification only: `%s`\n\n' "$QUALIFICATION_ONLY" >> "$GITHUB_STEP_SUMMARY"
           printf 'Revision: `%s`\n\nQualification run: `%s`\n\nArtifact: `%s`\n\nSHA256: `%s`\n' "$ALAN_REVISION" "$GITHUB_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" >> "$GITHUB_STEP_SUMMARY"
