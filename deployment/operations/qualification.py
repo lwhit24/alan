@@ -1,0 +1,27 @@
+import os
+import re
+import subprocess
+
+from protocol import GitHub, require
+
+
+def validate(github, revision, previous):
+    require(re.fullmatch('[a-f0-9]{40}', revision) and re.fullmatch('[a-f0-9]{40}', previous), 'qualification_revision')
+    require(github.api('').get('private') is False, 'public_repository_required')
+    branch = github.api('/branches/main')
+    require(branch.get('protected') is True and branch['commit']['sha'] == revision, 'qualification_main')
+    require(subprocess.run(['git', 'merge-base', '--is-ancestor', previous, revision], check=False).returncode == 0, 'qualification_base')
+    checks = github.api('/commits/' + revision + '/check-runs?per_page=100')['check_runs']
+    required = {'Checks, tests and build', 'Secret scanning', 'Semgrep', 'CodeQL (javascript-typescript)', 'CodeQL (python)', 'Operations security tests'}
+    latest = {}
+    for check in checks:
+        name = check['name']
+        if name not in latest or check['id'] > latest[name]['id']:
+            latest[name] = check
+    require(all(name in latest and latest[name]['conclusion'] == 'success' and latest[name].get('app', {}).get('slug') == 'github-actions' for name in required), 'qualification_checks')
+    return True
+
+
+if __name__ == '__main__':
+    validate(GitHub('lwhit24/alan', os.environ['GH_TOKEN']), os.environ['ALAN_REVISION'], os.environ['ALAN_PREVIOUS_REVISION'])
+    print('Protected main revision and required checks verified.')

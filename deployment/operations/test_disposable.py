@@ -1,0 +1,105 @@
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+from engine import Commands, Engine, atomic
+from protocol import Refused
+
+
+IMAGE = 'postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb'
+
+
+@unittest.skipUnless(os.environ.get('NOD_TEST_OPS_DOCKER') == '1', 'requires disposable Docker fixture')
+class RealSnapshotTests(unittest.TestCase):
+    def test_real_volumes_postgresql_restore_and_checksum_refusal(self):
+        name = 'alan-ops-test-' + uuid.uuid4().hex
+        volumes = [name + '-' + str(index) for index in range(4)]
+        execute = lambda argv, **kwargs: subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs).stdout
+        with tempfile.TemporaryDirectory(prefix='alan-real-snapshot-') as temporary:
+            root = Path(temporary)
+            try:
+                execute(['docker', 'pull', IMAGE])
+                execute(['docker', 'run', '-d', '--name', name, '--network', 'none', '--tmpfs', '/var/lib/postgresql/data', '-e', 'POSTGRES_USER=nod', '-e', 'POSTGRES_DB=nod', '-e', 'POSTGRES_PASSWORD=synthetic-test-only', IMAGE])
+                for attempt in range(80):
+                    ready = subprocess.run(['docker', 'exec', name, 'pg_isready', '-U', 'nod', '-d', 'nod'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if ready.returncode == 0:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(ready.returncode, 0)
+                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "CREATE TABLE fixture(value text);INSERT INTO fixture VALUES ('synthetic-preserved-secret');"])
+                for volume in volumes:
+                    execute(['docker', 'volume', 'create', volume])
+                    execute(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,src={volume},dst=/data', '--entrypoint', 'sh', IMAGE, '-c', 'printf synthetic-volume-state > /data/state'])
+                engine = Engine({'active': str(root)}, root, Commands(root / 'private.log'))
+                engine.env = root / '.env'
+                engine.env.write_bytes(b'SYNTHETIC_SECRET=preserved\n')
+                stopped = []
+                def compose(*argv, **kwargs):
+                    if argv[0] == 'stop':
+                        stopped.append(argv[1])
+                        return b''
+                    if argv[0] == 'exec':
+                        return engine.call('docker', 'exec', '-i', name, *argv[3:], **kwargs)
+                    raise AssertionError(argv)
+                engine.compose = compose
+                before = {'revision': 'a' * 40, 'containers': {'server': {'running': True, 'image': IMAGE, 'mounts': {'/var/lib/nod': volumes[0]}}, 'workspace': {'running': True, 'image': IMAGE, 'mounts': {'/workspace': volumes[1], '/home/node': volumes[2]}}, 'browser': {'running': True, 'image': IMAGE, 'mounts': {'/data': volumes[3]}}, 'postgres': {'running': True, 'image': IMAGE, 'mounts': {'/var/lib/postgresql/data': name + '-database'}}}}
+                backup = engine.snapshot(root / 'backup', before)
+                self.assertEqual(set(stopped), {'server', 'browser', 'workspace'})
+                self.assertTrue((backup / 'complete.json').is_file())
+                self.assertEqual((backup / '.env').read_bytes(), engine.env.read_bytes())
+                execute(['docker', 'exec', name, 'createdb', '-U', 'nod', 'restored'])
+                with (backup / 'postgres.dump').open('rb') as data:
+                    execute(['docker', 'exec', '-i', name, 'pg_restore', '--exit-on-error', '-U', 'nod', '-d', 'restored'], stdin=data)
+                self.assertEqual(execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'restored', '-Atqc', 'SELECT value FROM fixture']).strip(), b'synthetic-preserved-secret')
+                restored = name + '-restored'
+                volumes.append(restored)
+                execute(['docker', 'volume', 'create', restored])
+                with next(backup.glob('volume-*.tar.gz')).open('rb') as data:
+                    execute(['docker', 'run', '--rm', '-i', '--network', 'none', '--mount', f'type=volume,src={restored},dst=/data', '--entrypoint', 'tar', IMAGE, '-C', '/data', '-xzf', '-'], stdin=data)
+                self.assertEqual(execute(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,src={restored},dst=/data,readonly', '--entrypoint', 'cat', IMAGE, '/data/state']), b'synthetic-volume-state')
+                (backup / 'postgres.dump').write_bytes(b'corrupt')
+                with self.assertRaises(Refused):
+                    engine.verify_snapshot(backup)
+            finally:
+                subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for volume in volumes:
+                    subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+@unittest.skipUnless(os.environ.get('NOD_TEST_OPS_DOCKER') == '1', 'requires disposable Docker fixture')
+class RealImageTests(unittest.TestCase):
+    def test_actual_docker_archive_identity_graph(self):
+        import gzip
+        import zipfile
+        from engine import LAYOUT, read_release, sha_file
+        from protocol import canonical
+        revision = uuid.uuid4().hex + '12345678'
+        reference = 'nod-server:' + revision
+        execute = lambda argv, **kwargs: subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs).stdout
+        with tempfile.TemporaryDirectory(prefix='alan-oci-fixture-') as temporary:
+            root = Path(temporary)
+            (root / 'Dockerfile').write_text('FROM scratch\nLABEL org.opencontainers.image.revision=' + revision + '\nUSER 1000\nCOPY probe /probe\n')
+            (root / 'probe').write_bytes(b'synthetic-image')
+            try:
+                execute(['docker', 'build', '--platform', 'linux/amd64', '-t', reference, str(root)])
+                identity = json.loads(execute(['docker', 'image', 'inspect', reference]))[0]['Id']
+                content = execute(['docker', 'image', 'save', reference])
+                (root / 'images.tar.gz').write_bytes(gzip.compress(content, mtime=0))
+                release = {'version': 1, 'revision': revision, 'images': {'server': identity}, 'images_sha256': sha_file(root / 'images.tar.gz'), 'layout': {path: 'a' * 64 for path in LAYOUT}, 'runtime_fingerprint': 'b' * 64, 'schema': 'none'}
+                with zipfile.ZipFile(root / 'artifact.zip', 'w') as archive:
+                    archive.writestr('release.json', canonical(release))
+                    archive.write(root / 'images.tar.gz', 'images.tar.gz')
+                destination = root / 'verify'
+                destination.mkdir()
+                self.assertEqual(read_release(root / 'artifact.zip', destination, revision)['images']['server'], identity)
+            finally:
+                subprocess.run(['docker', 'image', 'rm', reference], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

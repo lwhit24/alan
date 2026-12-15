@@ -1,0 +1,31 @@
+{
+  "tagOwners": {
+    "tag:alan-production": ["autogroup:admin"],
+    "tag:alan-ops-inspect": ["autogroup:admin"],
+    "tag:alan-ops-deploy": ["autogroup:admin"]
+  },
+  "grants": [
+    {
+      "src": ["tag:alan-ops-inspect", "tag:alan-ops-deploy"],
+      "dst": ["tag:alan-production"],
+      "ip": ["tcp:22"]
+    }
+  ],
+  "ssh": [],
+  "tests": [
+    {
+      "src": "tag:alan-ops-inspect",
+      "accept": ["tag:alan-production:22"],
+      "deny": ["tag:alan-production:4310", "tag:alan-production:5432", "tag:alan-production:2375"]
+    },
+    {
+      "src": "tag:alan-ops-deploy",
+      "accept": ["tag:alan-production:22"],
+      "deny": ["tag:alan-production:5432"]
+    },
+    {
+      "src": "autogroup:member",
+      "deny": ["tag:alan-production:22"]
+    }
+  ]
+}

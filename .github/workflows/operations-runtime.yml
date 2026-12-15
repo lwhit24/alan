@@ -1,0 +1,133 @@
+name: Alan operations controller
+on:
+  workflow_call:
+    inputs:
+      operation:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+      artifact_id:
+        type: string
+        default: '1'
+      artifact_sha256:
+        type: string
+        default: '0000000000000000000000000000000000000000000000000000000000000000'
+      qualification_run_id:
+        type: string
+        default: '1'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: alan-production-operations
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main' && github.actor_id == '167648926' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production-inspect
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      revision: ${{ steps.inspect.outputs.revision }}
+    steps:
+      - id: controller
+        run: |
+          python3 - <<'PYCONTROLLER'
+          import base64, json, os, re, urllib.request
+          request = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=alan-controller-checkout', headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              token = json.load(response)['value']
+          part = token.split('.')[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+          revision = claims['job_workflow_sha']
+          assert re.fullmatch('[a-f0-9]{40}', revision)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('revision=' + revision + '\n')
+          PYCONTROLLER
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.controller.outputs.revision }}
+          persist-credentials: false
+      - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: tag:alan-ops-inspect
+          version: '1.104.5'
+          use-cache: 'false'
+          log-mode: quiet
+          ping: ${{ vars.ALAN_TAILSCALE_IP }}
+      - id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALAN_SSH_KEY: ${{ secrets.ALAN_SSH_KEY }}
+          ALAN_KNOWN_HOSTS: ${{ vars.ALAN_KNOWN_HOSTS }}
+          ALAN_TAILSCALE_IP: ${{ vars.ALAN_TAILSCALE_IP }}
+          ALAN_PUBLIC_IP: ${{ vars.ALAN_PUBLIC_IP }}
+          ALAN_CHECK_PUBLIC_SSH: 'true'
+          ALAN_OPERATION: preflight
+          ALAN_INTENT: ${{ inputs.operation }}
+          ALAN_REVISION: ${{ inputs.revision }}
+          ALAN_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ALAN_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
+          ALAN_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+        run: python3 deployment/operations/client.py
+  operate:
+    needs: inspect
+    if: inputs.operation != 'preflight'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ (inputs.operation == 'deploy' || inputs.operation == 'rollback') && 'production' || 'production-inspect' }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - id: controller
+        run: |
+          python3 - <<'PYCONTROLLER'
+          import base64, json, os, re, urllib.request
+          request = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=alan-controller-checkout', headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              token = json.load(response)['value']
+          part = token.split('.')[1]
+          claims = json.loads(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+          revision = claims['job_workflow_sha']
+          assert re.fullmatch('[a-f0-9]{40}', revision)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('revision=' + revision + '\n')
+          PYCONTROLLER
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.controller.outputs.revision }}
+          persist-credentials: false
+      - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
+        with:
+          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
+          audience: ${{ vars.TS_AUDIENCE }}
+          tags: ${{ (inputs.operation == 'deploy' || inputs.operation == 'rollback') && 'tag:alan-ops-deploy' || 'tag:alan-ops-inspect' }}
+          version: '1.104.5'
+          use-cache: 'false'
+          log-mode: quiet
+          ping: ${{ vars.ALAN_TAILSCALE_IP }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ALAN_SSH_KEY: ${{ secrets.ALAN_SSH_KEY }}
+          ALAN_KNOWN_HOSTS: ${{ vars.ALAN_KNOWN_HOSTS }}
+          ALAN_TAILSCALE_IP: ${{ vars.ALAN_TAILSCALE_IP }}
+          ALAN_PUBLIC_IP: ${{ vars.ALAN_PUBLIC_IP }}
+          ALAN_CHECK_PUBLIC_SSH: 'true'
+          ALAN_OPERATION: ${{ inputs.operation }}
+          ALAN_INTENT: ${{ inputs.operation }}
+          ALAN_REVISION: ${{ inputs.revision }}
+          ALAN_EXPECTED_CURRENT: ${{ needs.inspect.outputs.revision }}
+          ALAN_ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ALAN_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
+          ALAN_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+        run: python3 deployment/operations/client.py
