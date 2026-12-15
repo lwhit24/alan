@@ -246,7 +246,7 @@ class EngineFixture(Engine):
 
     def sql(self, statement):
         if 'count(*) FROM turns' in statement:
-            return '1' if self.failure == 'active' else '0'
+            return '1' if self.failure == 'active' or self.failure == 'late-active' and self.stopped else '0'
         if 'usage_records' in statement:
             return '{"dispatches":19,"usage_records":19,"background_dispatches":2,"auxiliary_dispatches":0,"task_dispatches":3,"recall_dispatches":2,"cache_warm_dispatches":0,"latest_owner_turn_dispatches":2}'
         raise AssertionError(statement)
@@ -552,3 +552,18 @@ class GitHubGateTests(unittest.TestCase):
             api.values[path][key] = value
             with self.subTest(path=path, key=key), self.assertRaises(Refused):
                 settings.check(api)
+
+
+class IntakeRaceTests(unittest.TestCase):
+    snapshot_fixture = DeploymentTests.snapshot_fixture
+    def test_work_started_during_preparation_prevents_snapshot_and_resumes_services(self):
+        temporary, root, engine = self.snapshot_fixture('late-active')
+        with temporary:
+            source = root / 'source'
+            source.mkdir()
+            package(source)
+            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()), self.assertRaises(Refused):
+                engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+            self.assertFalse(engine.changed)
+            self.assertEqual(engine.stopped, [])
+            self.assertFalse(any('pg_dump' in command for command in engine.calls))

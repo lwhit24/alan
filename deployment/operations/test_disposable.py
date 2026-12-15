@@ -31,7 +31,7 @@ class RealSnapshotTests(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 self.assertEqual(ready.returncode, 0)
-                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "CREATE TABLE fixture(value text);INSERT INTO fixture VALUES ('synthetic-preserved-secret');"])
+                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "CREATE TABLE turns(status text);CREATE TABLE approvals(status text);CREATE TABLE channel_outbox(state text);CREATE TABLE fixture(value text);INSERT INTO fixture VALUES ('synthetic-preserved-secret');"])
                 for volume in volumes:
                     execute(['docker', 'volume', 'create', volume])
                     execute(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,src={volume},dst=/data', '--entrypoint', 'sh', IMAGE, '-c', 'printf synthetic-volume-state > /data/state'])

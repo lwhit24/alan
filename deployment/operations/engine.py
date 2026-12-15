@@ -204,11 +204,13 @@ class Engine:
         shutil.copyfile(self.env, backup / '.env')
         os.chmod(backup / '.env', 0o600)
         atomic(backup / 'inventory.json', before)
-        atomic(backup / 'schema.json', self.schema())
+        self.quiet()
         for service in ['server', 'browser', 'workspace', 'https']:
             if service in before['containers'] and before['containers'][service]['running']:
                 self.stopped.append(service)
                 self.compose('stop', service)
+        self.quiet()
+        atomic(backup / 'schema.json', self.schema())
         with (backup / 'postgres.dump').open('xb') as output:
             self.compose('exec', '-T', 'postgres', 'pg_dump', '-U', 'nod', '-d', 'nod', '--format=custom', output=output)
         for option in ['--list', '--file=/dev/null']:
