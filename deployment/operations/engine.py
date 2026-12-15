@@ -373,6 +373,7 @@ class Engine:
             require(release['runtime_fingerprint'] == before['current']['runtime_fingerprint'] or set(release['images']) == {'server', 'browser', 'workspace'}, 'runtime_artifacts_required')
             self.call('git', '-c', 'core.hooksPath=/dev/null', '-C', str(self.active), 'fetch', '--no-tags', 'https://github.com/' + self.policy['repository'] + '.git', request['revision'])
             self.call('git', '-C', str(self.active), 'merge-base', '--is-ancestor', before['revision'], request['revision'])
+            require(self.call('git', '-C', str(self.active), 'ls-tree', '--name-only', request['revision'], '--', 'deployment/self-host/.env').strip() == b'', 'candidate_environment_tracked')
             for path, expected in self.policy['layout'].items():
                 entry = self.call('git', '-C', str(self.active), 'ls-tree', request['revision'], '--', path).decode()
                 require(re.fullmatch(r'100644 blob [a-f0-9]{40}\t' + re.escape(path) + r'\n', entry), 'candidate_layout_mode')

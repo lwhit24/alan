@@ -277,6 +277,8 @@ class EngineFixture(Engine):
         if argv[:3] == ('git', '-C', str(self.active)) and argv[3:5] == ('rev-parse', 'HEAD'):
             return self.revision.encode()
         if argv[:3] == ('git', '-C', str(self.active)) and argv[3] == 'ls-tree':
+            if '--name-only' in argv:
+                return b'deployment/self-host/.env\n' if self.failure == 'tracked-environment' else b''
             return ('100644 blob ' + 'a' * 40 + '\t' + argv[-1] + '\n').encode()
         if argv[:3] == ('git', '-C', str(self.active)) and argv[3] == 'show':
             return b'untrusted-host-configuration' if self.failure == 'forged-layout' else b'trusted-layout'
@@ -615,7 +617,11 @@ class HostConfigurationTests(unittest.TestCase):
     snapshot_fixture = DeploymentTests.snapshot_fixture
 
     def test_forged_manifest_cannot_authorize_candidate_host_configuration(self):
-        temporary, root, engine = self.snapshot_fixture('forged-layout')
+        for failure in ['forged-layout', 'tracked-environment']:
+            self.check_candidate(failure)
+
+    def check_candidate(self, failure):
+        temporary, root, engine = self.snapshot_fixture(failure)
         with temporary:
             source = root / 'source'
             source.mkdir()
