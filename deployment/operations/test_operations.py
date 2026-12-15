@@ -567,3 +567,41 @@ class IntakeRaceTests(unittest.TestCase):
             self.assertFalse(engine.changed)
             self.assertEqual(engine.stopped, [])
             self.assertFalse(any('pg_dump' in command for command in engine.calls))
+
+
+class RecoveryBoundaryTests(unittest.TestCase):
+    snapshot_fixture = DeploymentTests.snapshot_fixture
+
+    def test_schema_changed_after_qualification_refuses_rollback_before_replacement(self):
+        temporary, root, engine = self.snapshot_fixture()
+        with temporary:
+            source = root / 'source'
+            source.mkdir()
+            package(source)
+            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()):
+                engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+            engine.observed_schema = {'column:old.value': ['changed']}
+            current = json.loads((root / 'current.json').read_bytes())
+            snapshot = Path(current['snapshot'])
+            stored = {'column:old.value': ['original']}
+            atomic(snapshot / 'schema.json', stored)
+            checksums = json.loads((snapshot / 'checksums.json').read_bytes())
+            checksums['schema.json'] = sha_file(snapshot / 'schema.json')
+            atomic(snapshot / 'checksums.json', checksums)
+            before_calls = len(engine.calls)
+            with self.assertRaises(Refused):
+                engine.operate({**REQUEST, 'operation': 'rollback', 'revision': BASE, 'expected_current': REVISION, 'run_id': 16}, root / 'unused', None)
+            self.assertFalse(any('checkout' in command for command in engine.calls[before_calls:]))
+
+    def test_recovery_does_not_offer_failed_revision_as_a_forward_rollback(self):
+        temporary, root, engine = self.snapshot_fixture('health')
+        with temporary:
+            source = root / 'source'
+            source.mkdir()
+            package(source)
+            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()), self.assertRaises(Refused):
+                engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+            engine.failure = None
+            engine.stopped = []
+            engine.operate({**REQUEST, 'operation': 'rollback', 'revision': BASE, 'expected_current': REVISION, 'run_id': 16}, root / 'unused', None)
+            self.assertNotIn('previous', json.loads((root / 'current.json').read_bytes()))

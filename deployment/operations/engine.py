@@ -355,7 +355,9 @@ class Engine:
         if operation == 'rollback':
             previous = before['current'].get('previous')
             require(previous and previous['revision'] == request['revision'] and before['current'].get('rollback_safe') is True, 'rollback_not_qualified')
-            self.verify_snapshot(Path(before['current']['snapshot']))
+            previous_snapshot = Path(before['current']['snapshot'])
+            self.verify_snapshot(previous_snapshot)
+            require(compatible_schema(json.loads((previous_snapshot / 'schema.json').read_bytes()), self.schema()), 'rollback_schema_changed')
             images = previous['images'] if any(previous['images'][service] != before['containers'][service]['image'] for service in ['browser', 'workspace']) else {'server': previous['images']['server']}
             release = {'schema': 'additive', 'runtime_fingerprint': previous['runtime_fingerprint']}
         else:
@@ -384,6 +386,8 @@ class Engine:
             safe = compatible_schema(old_schema, new_schema)
             require(safe and (release['schema'] == 'additive' or old_schema == new_schema), 'migration_contract')
             current = {'revision': request['revision'], 'images': {service: info['image'] for service, info in after.items() if service in {'server', 'browser', 'workspace'}}, 'runtime_fingerprint': release['runtime_fingerprint'], 'snapshot': str(backup), 'rollback_safe': safe, 'previous': {key: before['current'][key] for key in ['revision', 'images', 'runtime_fingerprint']}}
+            if before['current'].get('degraded'):
+                current.pop('previous', None)
             atomic(self.root / 'current.json', current)
             return {'ok': True, 'revision': request['revision'], 'previous_revision': before['revision'], 'snapshot_verified': True, 'configuration_preserved': True, 'volumes_preserved': True, 'healthy': True, 'schema_additions': len(new_schema) - len(old_schema), 'rollback_safe': safe}
         except BaseException:
