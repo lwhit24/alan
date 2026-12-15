@@ -31,7 +31,7 @@ class RealSnapshotTests(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 self.assertEqual(ready.returncode, 0)
-                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "CREATE TABLE turns(status text);CREATE TABLE approvals(status text);CREATE TABLE channel_outbox(state text);CREATE TABLE fixture(value text);INSERT INTO fixture VALUES ('synthetic-preserved-secret');"])
+                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "CREATE TABLE turns(id uuid,owner_id text,status text,source text,background boolean,task_id uuid,created_at timestamptz DEFAULT now());CREATE TABLE model_usage(owner_id text,turn_id uuid,details jsonb,created_at timestamptz DEFAULT now());CREATE TABLE approvals(status text);CREATE TABLE channel_outbox(state text);CREATE TABLE fixture(value text);INSERT INTO fixture VALUES ('synthetic-preserved-secret');"])
                 for volume in volumes:
                     execute(['docker', 'volume', 'create', volume])
                     execute(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,src={volume},dst=/data', '--entrypoint', 'sh', IMAGE, '-c', 'printf synthetic-volume-state > /data/state'])
@@ -47,6 +47,14 @@ class RealSnapshotTests(unittest.TestCase):
                         return engine.call('docker', 'exec', '-i', name, *argv[3:], **kwargs)
                     raise AssertionError(argv)
                 engine.compose = compose
+                atomic(root / 'current.json', {'revision': 'a' * 40})
+                execute(['docker', 'exec', name, 'psql', '-X', '-U', 'nod', '-d', 'nod', '-v', 'ON_ERROR_STOP=1', '-c', "INSERT INTO turns(id,owner_id,status,source,background) VALUES ('00000000-0000-0000-0000-000000000001','local-development','completed','user',false);INSERT INTO model_usage(owner_id,turn_id,details) VALUES ('local-development','00000000-0000-0000-0000-000000000001','{\"dispatchedRequests\":1}'),('local-development',null,'{\"dispatchedRequests\":1,\"requestPurpose\":\"recall\"}'),('local-development','00000000-0000-0000-0000-000000000001','{\"status\":\"succeeded\"}'),('another-owner',null,'{\"dispatchedRequests\":50}');"])
+                counts = engine.operate({'operation': 'counts'}, root / 'unused', None)
+                self.assertEqual(counts['dispatches'], 2)
+                self.assertEqual(counts['usage_records'], 1)
+                self.assertEqual(counts['auxiliary_dispatches'], 1)
+                self.assertEqual(counts['recall_dispatches'], 1)
+                self.assertEqual(counts['latest_owner_turn_dispatches'], 1)
                 before = {'revision': 'a' * 40, 'containers': {'server': {'running': True, 'image': IMAGE, 'mounts': {'/var/lib/nod': volumes[0]}}, 'workspace': {'running': True, 'image': IMAGE, 'mounts': {'/workspace': volumes[1], '/home/node': volumes[2]}}, 'browser': {'running': True, 'image': IMAGE, 'mounts': {'/data': volumes[3]}}, 'postgres': {'running': True, 'image': IMAGE, 'mounts': {'/var/lib/postgresql/data': name + '-database'}}}}
                 backup = engine.snapshot(root / 'backup', before)
                 self.assertEqual(set(stopped), {'server', 'browser', 'workspace'})
