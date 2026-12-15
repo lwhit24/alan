@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 
@@ -36,25 +37,24 @@ class SSHBoundaryTests(unittest.TestCase):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             cls.port = listener.getsockname()[1]
+        from bootstrap import ssh_configuration
         config = f'''Port {cls.port}
 ListenAddress {cls.addresses[0]}
 HostKey {cls.root}/host
 PidFile {cls.root}/pid
 AuthorizedKeysFile none
-AuthorizedKeysCommand {cls.root}/authorize %C %t %k
-AuthorizedKeysCommandUser root
 UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-AuthenticationMethods publickey
 PermitRootLogin prohibit-password
-PermitTTY no
-PermitUserRC no
-DisableForwarding yes
 AllowUsers {cls.user}
-ForceCommand {cls.root}/transport
 LogLevel VERBOSE
 '''
+        (cls.root / 'config').write_text(config)
+        cls.unrelated = {}
+        for user in ['root', 'nobody']:
+            cls.unrelated[user] = subprocess.check_output([shutil.which('sshd'), '-T', '-f', str(cls.root / 'config'), '-C', 'user=' + user + ',host=fixture,addr=' + cls.addresses[1]])
+        config += ssh_configuration(cls.user, str(cls.root / 'authorize'), str(cls.root / 'transport'))
         (cls.root / 'config').write_text(config)
         cls.log = (cls.root / 'sshd.log').open('wb')
         cls.server = subprocess.Popen([shutil.which('sshd'), '-D', '-e', '-f', str(cls.root / 'config')], stdout=cls.log, stderr=cls.log)
@@ -108,12 +108,56 @@ LogLevel VERBOSE
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b'')
 
+    def test_existing_owner_and_other_users_keep_their_ssh_policy(self):
+        for user, expected in self.unrelated.items():
+            actual = subprocess.check_output([shutil.which('sshd'), '-T', '-f', str(self.root / 'config'), '-C', 'user=' + user + ',host=fixture,addr=' + self.addresses[1]])
+            self.assertEqual(actual, expected)
+
     def test_forwarding_and_tty_rejected(self):
         result = self.ssh([], options=['-o', 'ExitOnForwardFailure=yes', '-R', '0:127.0.0.1:4310', '-N'])
         self.assertNotEqual(result.returncode, 0)
         result = self.ssh([], options=['-tt'])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'PTY allocation request failed', result.stderr)
+
+
+@unittest.skipUnless(os.environ.get('NOD_TEST_OPS_SSH') == '1' and os.getuid() == 0, 'requires disposable service manager')
+class ServicePersistenceTests(unittest.TestCase):
+    def test_enabled_service_retains_private_identity_state_after_restart(self):
+        from bootstrap import tailscale_service
+        name = 'alan-ops-service-test-' + uuid.uuid4().hex + '.service'
+        with tempfile.TemporaryDirectory(prefix='alan-service-test-', dir='/usr/local/libexec') as temporary:
+            root = Path(temporary)
+            executable = root / 'daemon'
+            state = root / 'identity-state'
+            executable.write_text("#!/usr/bin/python3\nimport os,signal,sys\nfrom pathlib import Path\np=Path(next(a.split('=',1)[1] for a in sys.argv if a.startswith('--state=')))\nn=int(p.read_text())+1 if p.exists() else 1\nwith p.open('w') as s: s.write(str(n)); s.flush(); os.fsync(s.fileno())\nsignal.signal(signal.SIGTERM,lambda *a:sys.exit(0))\nwhile True: signal.pause()\n")
+            executable.chmod(0o755)
+            unit = root / name
+            content = tailscale_service().replace('/usr/local/lib/alan-operations/tailscaled', str(executable)).replace('/var/lib/alan-operations/tailscaled.state', str(state)).replace('/run/alan-tailscaled.sock', str(root / 'private.sock'))
+            unit.write_text(content)
+            try:
+                subprocess.run(['systemd-analyze', 'verify', str(unit)], check=True, capture_output=True)
+                subprocess.run(['systemctl', 'enable', '--now', str(unit)], check=True, capture_output=True)
+                for attempt in range(50):
+                    if state.exists() and state.read_text() == '1': break
+                    time.sleep(0.1)
+                self.assertEqual(state.read_text(), '1')
+                self.assertEqual(state.stat().st_mode & 0o077, 0)
+                self.assertEqual(subprocess.check_output(['systemctl', 'is-enabled', name]).strip(), b'enabled')
+                subprocess.run(['systemctl', 'restart', name], check=True, capture_output=True)
+                for attempt in range(50):
+                    if state.read_text() == '2': break
+                    time.sleep(0.1)
+                self.assertEqual(state.read_text(), '2')
+                subprocess.run(['systemctl', 'kill', '--signal=SIGKILL', name], check=True, capture_output=True)
+                for attempt in range(100):
+                    if state.read_text() == '3': break
+                    time.sleep(0.1)
+                self.assertEqual(state.read_text(), '3')
+                self.assertEqual(state.stat().st_mode & 0o077, 0)
+            finally:
+                subprocess.run(['systemctl', 'disable', '--now', name], capture_output=True)
+                subprocess.run(['systemctl', 'daemon-reload'], capture_output=True)
 
 
 if __name__ == '__main__':

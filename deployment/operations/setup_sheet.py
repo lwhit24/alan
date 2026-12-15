@@ -24,9 +24,10 @@ def render(revision, archive_sha256, bootstrap_sha256, controller):
         '', 'Inspection federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production-inspect'), 'Scope: auth_keys write; tag:alan-ops-inspect only.',
         '', 'Deployment federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production'), 'Scope: auth_keys write; tag:alan-ops-deploy only.',
         '', 'Create one non-reusable, short-expiry VPS enrolment key with tag:alan-production. Never paste that key into chat.',
-        'Create an expiring GitHub fine-grained token for lwhit24/alan only: Administration, Environments, Actions and Variables write; Contents read. Revoke after successful bootstrap. Never paste it into chat.',
+        'Create an expiring GitHub fine-grained token for lwhit24/alan only: Administration, Environments and Actions write; Contents read. Environments write covers encrypted environment configuration. Revoke after successful bootstrap. Never paste it into chat.',
         '', 'After explicit activation approval, run as root in the Hostinger HTTPS web console:', '', '```sh', command, '```',
         '', 'The command asks for client IDs/audiences and hidden one-time credentials. SSH keys are generated only on ephemeral runners, and no private SSH key is stored in GitHub. Do not relay one-time keys or raw output through chat.',
+        '', 'Failure recovery only, after review:', '```sh', 'python3 /var/lib/alan-operations/bootstrap-source.py --recover-local', '```', 'After successful recorded cleanup and an explicitly approved retry:', '```sh', f'python3 /var/lib/alan-operations/bootstrap-source.py --source-revision {revision} --archive-sha256 {archive_sha256} --retry-after-cleanup', '```', 'GitHub protections are retained after local recovery. The original settings snapshot remains private; no automatic weakening or blind retry is performed.',
         'After installation, Codex dispatches a read-only preflight and retrieves its Actions report. A deploy/rollback still requires the owner production approval gate.',
     ]) + '\n'
 

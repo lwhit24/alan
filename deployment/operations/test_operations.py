@@ -544,16 +544,17 @@ class GitHubGateTests(unittest.TestCase):
         class Configuration:
             def __init__(self):
                 self.values = {
-                    '/branches/main/protection': {'enforce_admins': {'enabled': True}, 'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}, 'required_status_checks': {'contexts': settings.CHECKS}, 'required_pull_request_reviews': {}},
+                    '/branches/main/protection': {'enforce_admins': {'enabled': True}, 'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}, 'required_status_checks': {'contexts': settings.CHECKS, 'strict': True}, 'required_pull_request_reviews': {}},
                     '/actions/oidc/customization/sub': {'use_default': False, 'include_claim_keys': settings.SUBJECT_KEYS},
+                    '/actions/permissions/workflow': {'default_workflow_permissions': 'read', 'can_approve_pull_request_reviews': False},
                 }
                 for name in ['production', 'production-inspect']:
-                    self.values['/environments/' + name] = {'can_admins_bypass': False, 'deployment_branch_policy': {'protected_branches': False, 'custom_branch_policies': True}, 'protection_rules': [{'type': 'required_reviewers', 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}]}
+                    self.values['/environments/' + name] = {'can_admins_bypass': False, 'deployment_branch_policy': {'protected_branches': False, 'custom_branch_policies': True}, 'protection_rules': [{'type': 'required_reviewers', 'prevent_self_review': False, 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}]}
                     self.values['/environments/' + name + '/deployment-branch-policies'] = {'branch_policies': [{'name': 'main'}]}
             def api(self, method, path):
                 return self.values[path]
         self.assertTrue(settings.check(Configuration()))
-        for path, key, value in [('/environments/production', 'can_admins_bypass', True), ('/environments/production', 'protection_rules', []), ('/environments/production/deployment-branch-policies', 'branch_policies', [{'name': 'main'}, {'name': 'feature'}]), ('/branches/main/protection', 'enforce_admins', {'enabled': False})]:
+        for path, key, value in [('/environments/production', 'can_admins_bypass', True), ('/environments/production', 'protection_rules', []), ('/environments/production/deployment-branch-policies', 'branch_policies', [{'name': 'main'}, {'name': 'feature'}]), ('/branches/main/protection', 'enforce_admins', {'enabled': False}), ('/actions/permissions/workflow', 'default_workflow_permissions', 'write'), ('/environments/production', 'protection_rules', [{'type': 'required_reviewers', 'prevent_self_review': True, 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}])]:
             api = Configuration()
             api.values[path][key] = value
             with self.subTest(path=path, key=key), self.assertRaises(Refused):
@@ -638,3 +639,138 @@ class HostConfigurationTests(unittest.TestCase):
             engine = Engine({'active': directory, 'layout': {'compose.yaml': digest(b'trusted-config')}}, root, None)
             with self.assertRaises(Refused):
                 engine.compose('up', '-d')
+
+
+class BootstrapRecoveryTests(unittest.TestCase):
+    def fixture(self, root):
+        from bootstrap import Installation
+        calls = []
+        account = [None]
+        def command(argv, **kwargs):
+            calls.append(argv)
+            if argv[0] == 'sshd' and '-T' in argv:
+                return b'synthetic-existing-owner-ssh-policy'
+            if argv[0] == 'userdel':
+                account[0] = None
+            return b''
+        def lookup(name):
+            if account[0] is None:
+                raise KeyError(name)
+            return account[0]
+        transaction = Installation(root / 'state', root / 'modules', root / 'configuration', root / 'system', command, lookup)
+        return transaction, calls, account
+
+    def test_partial_setup_recovery_preserves_app_and_github_settings(self):
+        from types import SimpleNamespace
+        for phase in ['private_network_setup', 'restricted_access_setup', 'github_configuration', 'transport_activation']:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                application = root / 'application.env'
+                application.write_bytes(b'synthetic-owner-credential=unchanged')
+                transaction, calls, account = self.fixture(root)
+                transaction.begin(REVISION, 'a' * 64)
+                transaction.phase(phase, ssh_before=transaction.unrelated_ssh())
+                for path in [transaction.service, transaction.ssh, transaction.sudo, *transaction.executables]:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'new-installation-only')
+                unrelated = transaction.ssh.parent / '10-existing-owner.conf'
+                unrelated.write_bytes(b'existing-owner-settings')
+                for path in [transaction.destination, transaction.configuration, transaction.home]:
+                    path.mkdir(parents=True)
+                account[0] = SimpleNamespace(pw_dir=str(transaction.home), pw_shell='/bin/sh', pw_uid=999)
+                class GitHubSettings:
+                    def api(self, method, path, **kwargs):
+                        self_test.assertEqual(method, 'GET')
+                        return {'synthetic_original_setting': True}
+                self_test = self
+                if phase in {'github_configuration', 'transport_activation'}:
+                    transaction.snapshot_github(GitHubSettings())
+                result = transaction.recover()
+                self.assertTrue(result['local_access_removed'])
+                self.assertEqual(result['github_protections_retained'], phase in {'github_configuration', 'transport_activation'})
+                self.assertEqual(application.read_bytes(), b'synthetic-owner-credential=unchanged')
+                self.assertEqual(unrelated.read_bytes(), b'existing-owner-settings')
+                self.assertFalse(transaction.ssh.exists())
+                self.assertFalse(transaction.sudo.exists())
+                self.assertFalse(transaction.service.exists())
+                self.assertFalse(transaction.destination.exists())
+                self.assertIn(['systemctl', 'disable', '--now', 'alan-tailscaled.service'], calls)
+                self.assertFalse(json.loads((transaction.state / 'bootstrap.json').read_bytes())['ready'])
+                self.assertNotIn('credential', json.dumps(result))
+                with self.assertRaises(RuntimeError):
+                    transaction.begin(REVISION, 'a' * 64)
+                transaction.begin(REVISION, 'a' * 64, retry=True)
+                self.assertEqual(json.loads(transaction.record.read_bytes())['status'], 'installing')
+
+    def test_abrupt_interruption_uses_persisted_recovery_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            transaction, calls, account = self.fixture(root)
+            transaction.begin(REVISION, 'a' * 64)
+            transaction.configuration.mkdir()
+            recovered, _, _ = self.fixture(root)
+            self.assertTrue(recovered.recover()['local_access_removed'])
+            self.assertFalse(transaction.configuration.exists())
+            self.assertEqual(json.loads(transaction.record.read_bytes())['status'], 'rolled_back')
+
+    def test_completed_installation_cannot_be_removed_by_failure_recovery(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            transaction, calls, account = self.fixture(Path(temporary))
+            transaction.begin(REVISION, 'a' * 64)
+            transaction.phase('complete', status='complete')
+            with self.assertRaises(RuntimeError):
+                transaction.recover()
+            self.assertEqual(calls, [])
+
+    def test_dispatcher_refuses_incomplete_or_mismatched_installation(self):
+        from dispatcher import installation_ready
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            atomic(root / 'bootstrap.json', {'ready': True, 'controller_revision': CONTROLLER, 'source_revision': REVISION})
+            transaction = {'version': 1, 'status': 'installing', 'phase': 'transport_activation', 'source_revision': REVISION}
+            atomic(root / 'bootstrap-transaction.json', transaction)
+            with self.assertRaises(Refused):
+                installation_ready(root, POLICY)
+            transaction.update(status='complete', phase='complete')
+            atomic(root / 'bootstrap-transaction.json', transaction)
+            installation_ready(root, POLICY)
+            transaction['source_revision'] = BASE
+            atomic(root / 'bootstrap-transaction.json', transaction)
+            with self.assertRaises(Refused):
+                installation_ready(root, POLICY)
+
+    def test_connection_metadata_is_sent_to_masked_storage_without_argv_exposure(self):
+        from configure_github import Administration
+        from types import SimpleNamespace
+        metadata = 'synthetic-private-connection-value'
+        with patch('configure_github.subprocess.run', return_value=SimpleNamespace(returncode=0)) as invoked:
+            Administration('synthetic-one-time-token').secret('ALAN_KNOWN_HOSTS', metadata, 'production')
+        arguments, options = invoked.call_args
+        self.assertEqual(arguments[0][:3], ['gh', 'secret', 'set'])
+        self.assertNotIn(metadata, repr(arguments))
+        self.assertEqual(options['input'], metadata.encode())
+        self.assertTrue(options['capture_output'])
+
+
+class NetworkLogBoundaryTests(unittest.TestCase):
+    def test_vendor_stdout_stderr_and_workflow_commands_never_reach_public_output(self):
+        import contextlib
+        import network
+        private = 'synthetic-private-owner@example.test'
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / 'vendor.py'
+            script.write_text('import sys\nprint(' + repr('::notice::' + private) + ')\nprint(' + repr('invalid_client ' + private) + ',file=sys.stderr)\nsys.exit(1)\n')
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), self.assertRaises(Refused) as failure:
+                network.quiet([sys.executable, str(script)])
+            self.assertEqual(failure.exception.code, 'private_network_invalid_client')
+            self.assertEqual(output.getvalue(), '')
+
+    def test_vendor_failure_report_exposes_only_fixed_reason(self):
+        import contextlib
+        import network
+        output = io.StringIO()
+        with patch.dict(os.environ, {'ALAN_NETWORK_OPERATION': 'connect'}), patch.object(network, 'connect', side_effect=Refused('private_network_invalid_client')), patch.object(network, 'logout') as logout, contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+            network.main()
+        self.assertEqual(json.loads(output.getvalue()), {'ok': False, 'code': 'private_network_invalid_client'})
+        logout.assert_called_once()

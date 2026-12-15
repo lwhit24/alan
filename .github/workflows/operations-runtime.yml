@@ -58,21 +58,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 deployment/operations/budget.py
-      - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
-          audience: ${{ vars.TS_AUDIENCE }}
-          tags: tag:alan-ops-inspect
-          version: '1.104.5'
-          use-cache: 'false'
-          log-mode: quiet
-          ping: ${{ vars.ALAN_TAILSCALE_IP }}
+          repository: tailscale/github-action
+          ref: 15aab698c4bc2ba4baecf36031adbc296b594f36
+          path: .alan-network-action
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - id: connect
+        name: Connect private network with bounded output
+        env:
+          TS_CLIENT_ID: ${{ secrets.TS_CLIENT_ID }}
+          TS_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+          ALAN_NETWORK_TAG: tag:alan-ops-inspect
+          ALAN_NETWORK_OPERATION: connect
+        run: python3 deployment/operations/network.py
       - id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
-          ALAN_KNOWN_HOSTS: ${{ vars.ALAN_KNOWN_HOSTS }}
-          ALAN_TAILSCALE_IP: ${{ vars.ALAN_TAILSCALE_IP }}
-          ALAN_PUBLIC_IP: ${{ vars.ALAN_PUBLIC_IP }}
+          ALAN_KNOWN_HOSTS: ${{ secrets.ALAN_KNOWN_HOSTS }}
+          ALAN_TAILSCALE_IP: ${{ secrets.ALAN_TAILSCALE_IP }}
+          ALAN_PUBLIC_IP: ${{ secrets.ALAN_PUBLIC_IP }}
           ALAN_CHECK_PUBLIC_SSH: 'true'
           ALAN_OPERATION: preflight
           ALAN_INTENT: ${{ inputs.operation }}
@@ -81,6 +89,11 @@ jobs:
           ALAN_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
           ALAN_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
         run: python3 deployment/operations/client.py
+      - name: Disconnect private network with bounded output
+        if: ${{ always() && (steps.connect.outcome == 'success' || steps.connect.outcome == 'failure' || steps.connect.outcome == 'cancelled') }}
+        env:
+          ALAN_NETWORK_OPERATION: logout
+        run: python3 deployment/operations/network.py
   operate:
     needs: inspect
     if: inputs.operation != 'preflight'
@@ -114,20 +127,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 deployment/operations/budget.py
-      - uses: tailscale/github-action@15aab698c4bc2ba4baecf36031adbc296b594f36
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          oauth-client-id: ${{ vars.TS_CLIENT_ID }}
-          audience: ${{ vars.TS_AUDIENCE }}
-          tags: ${{ (inputs.operation == 'deploy' || inputs.operation == 'rollback') && 'tag:alan-ops-deploy' || 'tag:alan-ops-inspect' }}
-          version: '1.104.5'
-          use-cache: 'false'
-          log-mode: quiet
-          ping: ${{ vars.ALAN_TAILSCALE_IP }}
+          repository: tailscale/github-action
+          ref: 15aab698c4bc2ba4baecf36031adbc296b594f36
+          path: .alan-network-action
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - id: connect
+        name: Connect private network with bounded output
+        env:
+          TS_CLIENT_ID: ${{ secrets.TS_CLIENT_ID }}
+          TS_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+          ALAN_NETWORK_TAG: ${{ (inputs.operation == 'deploy' || inputs.operation == 'rollback') && 'tag:alan-ops-deploy' || 'tag:alan-ops-inspect' }}
+          ALAN_NETWORK_OPERATION: connect
+        run: python3 deployment/operations/network.py
       - env:
           GH_TOKEN: ${{ github.token }}
-          ALAN_KNOWN_HOSTS: ${{ vars.ALAN_KNOWN_HOSTS }}
-          ALAN_TAILSCALE_IP: ${{ vars.ALAN_TAILSCALE_IP }}
-          ALAN_PUBLIC_IP: ${{ vars.ALAN_PUBLIC_IP }}
+          ALAN_KNOWN_HOSTS: ${{ secrets.ALAN_KNOWN_HOSTS }}
+          ALAN_TAILSCALE_IP: ${{ secrets.ALAN_TAILSCALE_IP }}
+          ALAN_PUBLIC_IP: ${{ secrets.ALAN_PUBLIC_IP }}
           ALAN_CHECK_PUBLIC_SSH: 'true'
           ALAN_OPERATION: ${{ inputs.operation }}
           ALAN_INTENT: ${{ inputs.operation }}
@@ -137,3 +158,8 @@ jobs:
           ALAN_ARTIFACT_SHA256: ${{ inputs.artifact_sha256 }}
           ALAN_QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
         run: python3 deployment/operations/client.py
+      - name: Disconnect private network with bounded output
+        if: ${{ always() && (steps.connect.outcome == 'success' || steps.connect.outcome == 'failure' || steps.connect.outcome == 'cancelled') }}
+        env:
+          ALAN_NETWORK_OPERATION: logout
+        run: python3 deployment/operations/network.py

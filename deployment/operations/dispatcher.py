@@ -54,6 +54,12 @@ def execute(envelope, policy, state, network=None, keys=None, commands=None):
         raise
 
 
+def installation_ready(state, policy):
+    marker = json.loads((state / 'bootstrap.json').read_bytes())
+    transaction = json.loads((state / 'bootstrap-transaction.json').read_bytes())
+    require(marker.get('ready') is True and marker.get('controller_revision') == policy['controller_revision'] and marker.get('source_revision') == transaction.get('source_revision') and transaction.get('version') == 1 and transaction.get('status') == 'complete' and transaction.get('phase') == 'complete', 'installation_not_ready')
+
+
 def main():
     os.umask(0o077)
     require(os.getuid() == 0 and len(sys.argv) == 1, 'root_dispatcher_only')
@@ -62,6 +68,9 @@ def main():
     for path in [CONFIG, *Path('/usr/local/lib/alan-operations').glob('*.py')]:
         trusted(path)
     policy = json.loads(CONFIG.read_bytes())
+    for path in [STATE / 'bootstrap.json', STATE / 'bootstrap-transaction.json']:
+        trusted(path)
+    installation_ready(STATE, policy)
     for directory in ['journal', 'releases', 'snapshots']:
         (STATE / directory).mkdir(mode=0o700, exist_ok=True)
         trusted(STATE / directory, True)

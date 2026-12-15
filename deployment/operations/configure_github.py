@@ -16,26 +16,35 @@ class Administration:
     def __init__(self, token):
         self.environment = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GH_TOKEN': token, 'HOME': os.environ.get('HOME', '/root')}
 
-    def api(self, method, suffix, body=None):
+    def api(self, method, suffix, body=None, allow_missing=False):
         argv = ['gh', 'api', '--method', method, 'repos/' + REPOSITORY + suffix]
         data = None
         if body is not None:
             argv += ['--input', '-']
             data = json.dumps(body).encode()
         result = subprocess.run(argv, input=data, capture_output=True, env=self.environment, check=False, timeout=30)
+        if result.returncode and allow_missing and b'HTTP 404' in result.stderr:
+            return None
         require(result.returncode == 0, 'github_administration_failed')
         return json.loads(result.stdout or b'{}')
 
-    def variable(self, name, value, environment):
-        result = subprocess.run(['gh', 'variable', 'set', name, '--repo', REPOSITORY, '--env', environment, '--body', value], capture_output=True, env=self.environment, check=False, timeout=30)
-        require(result.returncode == 0, 'github_variable_failed')
+    def secret(self, name, value, environment):
+        require(name in {'TS_CLIENT_ID', 'TS_AUDIENCE', 'ALAN_KNOWN_HOSTS', 'ALAN_TAILSCALE_IP', 'ALAN_PUBLIC_IP'} and environment in {'production', 'production-inspect'}, 'environment_metadata_slot')
+        result = subprocess.run(['gh', 'secret', 'set', name, '--repo', REPOSITORY, '--env', environment], input=value.encode(), capture_output=True, env=self.environment, check=False, timeout=30)
+        require(result.returncode == 0, 'github_environment_metadata_failed')
+
 
 
 def configure(api):
     repository = api.api('GET', '')
     require(repository.get('id') == 1485124314 and repository.get('private') is False and repository.get('owner', {}).get('id') == OWNER, 'public_repository_required')
+    previous = api.api('GET', '/branches/main/protection', allow_missing=True) or {}
+    require(not previous.get('restrictions') and not previous.get('required_linear_history', {}).get('enabled') and not any(item.get('app_id') not in (None, -1) for item in (previous.get('required_status_checks') or {}).get('checks', [])), 'existing_branch_policy_requires_review')
+    reviews = previous.get('required_pull_request_reviews') or {}
+    require(not any(reviews.get(key) for key in ['required_approving_review_count', 'require_code_owner_reviews', 'require_last_push_approval']), 'existing_review_policy_requires_review')
+    contexts = sorted(set(CHECKS) | set((previous.get('required_status_checks') or {}).get('contexts', [])))
     api.api('PUT', '/branches/main/protection', {
-        'required_status_checks': {'strict': True, 'contexts': CHECKS},
+        'required_status_checks': {'strict': True, 'contexts': contexts},
         'enforce_admins': True,
         'required_pull_request_reviews': {'dismiss_stale_reviews': True, 'require_code_owner_reviews': False, 'required_approving_review_count': 0, 'require_last_push_approval': False},
         'restrictions': None, 'required_conversation_resolution': True,
@@ -58,6 +67,9 @@ def configure(api):
 def check(api):
     protection = api.api('GET', '/branches/main/protection')
     require(protection.get('enforce_admins', {}).get('enabled') is True and protection.get('allow_force_pushes', {}).get('enabled') is False and protection.get('allow_deletions', {}).get('enabled') is False, 'main_protection')
+    require(protection.get('required_status_checks', {}).get('strict') is True, 'stale_required_checks')
+    workflow = api.api('GET', '/actions/permissions/workflow')
+    require(workflow.get('default_workflow_permissions') == 'read' and workflow.get('can_approve_pull_request_reviews') is False, 'workflow_permissions')
     require(set(CHECKS) <= set(protection.get('required_status_checks', {}).get('contexts', [])) and protection.get('required_pull_request_reviews') is not None, 'required_checks')
     oidc = api.api('GET', '/actions/oidc/customization/sub')
     require(oidc.get('use_default') is False and oidc.get('include_claim_keys') == SUBJECT_KEYS, 'oidc_template')
@@ -69,7 +81,7 @@ def check(api):
         if environment == 'production':
             require(value.get('can_admins_bypass') is False, 'approval_bypass')
             reviewers = [rule for rule in value.get('protection_rules', []) if rule['type'] == 'required_reviewers']
-            require(len(reviewers) == 1 and len(reviewers[0]['reviewers']) == 1 and reviewers[0]['reviewers'][0]['reviewer']['id'] == OWNER, 'owner_gate')
+            require(len(reviewers) == 1 and reviewers[0].get('prevent_self_review') is False and len(reviewers[0]['reviewers']) == 1 and reviewers[0]['reviewers'][0]['reviewer']['id'] == OWNER, 'owner_gate')
     return True
 
 
