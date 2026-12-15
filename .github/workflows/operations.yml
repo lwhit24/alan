@@ -1,0 +1,35 @@
+name: Alan operations
+run-name: ${{ inputs.operation }} ${{ inputs.revision }} artifact ${{ inputs.artifact_id || '1' }} sha256 ${{ inputs.artifact_sha256 || '0000000000000000000000000000000000000000000000000000000000000000' }}
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        required: true
+        options: [preflight, deploy, verify, diagnostics, counts, rollback, status]
+      revision:
+        type: string
+        required: true
+      artifact_id:
+        type: string
+        default: '1'
+      artifact_sha256:
+        type: string
+        default: '0000000000000000000000000000000000000000000000000000000000000000'
+      qualification_run_id:
+        type: string
+        default: '1'
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+jobs:
+  operations:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main' && github.actor_id == '167648926' && github.run_attempt == 1
+    uses: lwhit24/alan/.github/workflows/operations-runtime.yml@6fc5d41498d3490641a9c9b9b01a6f13d6b4269e
+    with:
+      operation: ${{ inputs.operation }}
+      revision: ${{ inputs.revision }}
+      artifact_id: ${{ inputs.artifact_id }}
+      artifact_sha256: ${{ inputs.artifact_sha256 }}
+      qualification_run_id: ${{ inputs.qualification_run_id }}

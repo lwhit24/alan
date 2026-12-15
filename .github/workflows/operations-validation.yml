@@ -1,0 +1,71 @@
+name: Operations validation
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ops-tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  oidc:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/operations-oidc-check.yml
+  security-tests:
+    name: Operations security tests
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test signatures, approvals, artifacts, persistence and refusal paths
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deployment/operations -p test_operations.py -v
+      - name: Test real SSH credential, command and forwarding boundaries
+        run: |
+          sudo mkdir -p /run/sshd
+          sudo env NOD_TEST_OPS_SSH=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s deployment/operations -p test_transport.py -v
+      - name: Test actual PostgreSQL and volume backup restoration
+        env:
+          NOD_TEST_OPS_DOCKER: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -v
+      - name: Check shell syntax and bytecode
+        run: |
+          sh -n deployment/operations/ssh-transport.sh
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/alan-bytecode" python3 -m py_compile deployment/operations/*.py
+  plan-evidence:
+    name: Free-plan capability evidence
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify published free-plan capability documentation
+        run: |
+          python3 - <<'PY'
+          import html, json, re, urllib.request
+          from html.parser import HTMLParser
+          class Text(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.parts=[]; self.skip=0
+              def handle_starttag(self, tag, attrs):
+                  if tag in ('script','style'): self.skip+=1
+              def handle_endtag(self, tag):
+                  if tag in ('script','style'): self.skip=max(0,self.skip-1)
+              def handle_data(self, data):
+                  if not self.skip and data.strip(): self.parts.append(data.strip())
+          for url in ['https://tailscale.com/pricing','https://tailscale.com/kb/1581/workload-identity-federation','https://tailscale.com/docs/reference/grants-vs-acls']:
+              with urllib.request.urlopen(url, timeout=30) as response: content=response.read(4*1024*1024).decode()
+              parser=Text(); parser.feed(content)
+              text=' '.join(parser.parts)
+              excerpts=[]
+              for pattern in ['Personal', 'Free', 'all plans', 'available on', 'federat', 'trust credential', 'access control', 'Workload identity', 'OpenID', '1,000', 'ephemeral', 'overage', 'exceed', 'payment']:
+                  found=list(re.finditer(re.escape(pattern),text,re.I))[:3]
+                  excerpts += [text[max(0,m.start()-80):m.start()+220] for m in found]
+              print(json.dumps({'source':url,'excerpts':excerpts}))
+          PY
