@@ -178,11 +178,7 @@ def main(arguments):
         engine.preflight()
         tailscale = install_tailscale(DESTINATION)
         socket = [] if not tailscale.startswith(str(DESTINATION)) else ['--socket=/run/alan-tailscaled.sock']
-        keyfile = Path(temporary) / 'tailscale-key'
-        keyfile.write_text(authkey)
-        keyfile.chmod(0o600)
-        run([tailscale, *socket, 'up', '--auth-key=file:' + str(keyfile), '--advertise-tags=tag:alan-production', '--hostname=vps-01', '--ssh=false', '--accept-routes=false'])
-        keyfile.unlink()
+        run([tailscale, *socket, 'up', '--auth-key=file:/dev/stdin', '--advertise-tags=tag:alan-production', '--hostname=vps-01', '--ssh=false', '--accept-routes=false'], data=authkey.encode())
         policy['tailscale_binary'] = tailscale
         policy['tailscale_socket'] = socket
         atomic(CONFIGURATION / 'policy.json', policy)
