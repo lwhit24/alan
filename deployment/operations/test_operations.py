@@ -685,8 +685,10 @@ class BootstrapRecoveryTests(unittest.TestCase):
                 self_test = self
                 if phase in {'github_configuration', 'transport_activation'}:
                     transaction.snapshot_github(GitHubSettings())
+                    transaction.phase(phase)
                 result = transaction.recover()
                 self.assertTrue(result['local_access_removed'])
+                self.assertEqual(json.loads(transaction.record.read_bytes())['failed_phase'], phase)
                 self.assertEqual(result['github_protections_retained'], phase in {'github_configuration', 'transport_activation'})
                 self.assertEqual(application.read_bytes(), b'synthetic-owner-credential=unchanged')
                 self.assertEqual(unrelated.read_bytes(), b'existing-owner-settings')

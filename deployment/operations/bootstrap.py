@@ -115,7 +115,7 @@ class Installation:
         self.details = json.loads(self.record.read_bytes())
         if self.details.get('version') != 1 or self.details.get('status') == 'complete':
             raise RuntimeError('completed_installation_requires_separate_review')
-        self.phase('cleanup', status='recovering')
+        self.phase('cleanup', status='recovering', failed_phase=self.details.get('failed_phase', self.details.get('phase')))
         write_private(self.state / 'bootstrap.json', {'ready': False})
         errors = []
         def attempt(name, callback):
@@ -394,13 +394,14 @@ def locked_main(arguments):
         install(arguments, transaction)
     except BaseException as error:
         phase = transaction.details.get('phase', 'preflight')
+        code = str(error) if re.fullmatch('[a-z_]{1,100}', str(error)) else 'bootstrap_unexpected_failure'
         cleanup = {'local_access_removed': True, 'github_protections_retained': False}
         if transaction.started:
             try:
+                transaction.phase(phase, failure_code=code)
                 cleanup = transaction.recover()
             except BaseException:
                 cleanup = {'local_access_removed': False, 'manual_recovery_required': True}
-        code = str(error) if re.fullmatch('[a-z_]{1,100}', str(error)) else 'bootstrap_unexpected_failure'
         print(json.dumps({'ok': False, 'code': code, 'phase': phase, **cleanup}))
         raise SystemExit(1)
 
