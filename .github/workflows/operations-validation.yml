@@ -38,7 +38,7 @@ jobs:
       - name: Check shell syntax and bytecode
         run: |
           sh -n deployment/operations/ssh-transport.sh
-          python3 -m py_compile deployment/operations/*.py
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/alan-bytecode" python3 -m py_compile deployment/operations/*.py
   plan-evidence:
     name: Free-plan capability evidence
     if: github.event.repository.private == false
