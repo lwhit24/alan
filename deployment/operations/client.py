@@ -23,13 +23,13 @@ def invoke(request):
     host = os.environ['ALAN_TAILSCALE_IP']
     address = ipaddress.ip_address(host)
     require(address in ipaddress.ip_network('100.64.0.0/10') if address.version == 4 else address in ipaddress.ip_network('fd7a:115c:a1e0::/48'), 'private_network_required')
-    key = os.environ['ALAN_SSH_KEY']
     known = os.environ['ALAN_KNOWN_HOSTS']
-    require(len(key) < 32768 and len(known) < 32768, 'ssh_configuration')
+    require(len(known) < 32768, 'ssh_configuration')
     envelope = {'request': request, 'token': request_token('alan-operations:' + digest(canonical(request))), 'github_token': os.environ['GH_TOKEN']}
     with tempfile.TemporaryDirectory(prefix='alan-ssh-') as directory:
         directory = Path(directory)
-        for name, value in [('identity', key), ('known_hosts', known)]:
+        subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(directory / 'identity')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
+        for name, value in [('known_hosts', known)]:
             path = directory / name
             path.write_text(value + '\n')
             path.chmod(0o600)

@@ -402,5 +402,25 @@ class DeploymentTests(unittest.TestCase):
             self.assertTrue(Path(current['snapshot']).exists())
 
 
+class PrivatePeerTests(unittest.TestCase):
+    def test_network_identity_and_ephemeral_key_required(self):
+        import struct
+        from authorize_key import authorize_key
+        value = base64.b64encode(struct.pack('>I', 11) + b'ssh-ed25519' + struct.pack('>I', 32) + b'x' * 32).decode()
+        arguments = ['100.101.1.2', '12345', '100.101.1.1', '22', 'ssh-ed25519', value]
+        peer = lambda remote, port: {'Node': {'Tags': ['tag:alan-ops-inspect']}}
+        self.assertEqual(authorize_key(arguments, peer), 'restrict ssh-ed25519 ' + value)
+        for tags in [[], ['tag:untrusted'], ['tag:alan-production'], ['tag:alan-ops-deploy', 'tag:alan-production']]:
+            with self.subTest(tags=tags), self.assertRaises(Refused):
+                authorize_key(arguments, lambda remote, port: {'Node': {'Tags': tags}})
+        for index, changed in [(0, '203.0.113.5'), (2, '198.51.100.3'), (4, 'ssh-rsa'), (5, 'invalid'), (1, '22;id')]:
+            with self.subTest(index=index), self.assertRaises((Refused, ValueError)):
+                changed_arguments = list(arguments)
+                changed_arguments[index] = changed
+                authorize_key(changed_arguments, peer)
+        with self.assertRaises(Refused):
+            authorize_key(arguments, lambda remote, port: {'Node': {'Tags': ['tag:alan-ops-deploy'], 'Expired': True}})
+
+
 if __name__ == '__main__':
     unittest.main()

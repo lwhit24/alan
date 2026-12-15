@@ -24,9 +24,9 @@ def render(revision, archive_sha256, bootstrap_sha256, controller):
         '', 'Inspection federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production-inspect'), 'Scope: auth_keys write; tag:alan-ops-inspect only.',
         '', 'Deployment federated credential:', 'Issuer: https://token.actions.githubusercontent.com', 'Subject: ' + subject(policy, 'production'), 'Scope: auth_keys write; tag:alan-ops-deploy only.',
         '', 'Create one non-reusable, short-expiry VPS enrolment key with tag:alan-production. Never paste that key into chat.',
-        'Create an expiring GitHub fine-grained token for lwhit24/alan only: Administration, Environments, Actions, Secrets and Variables write; Contents read. Revoke after successful bootstrap. Never paste it into chat.',
+        'Create an expiring GitHub fine-grained token for lwhit24/alan only: Administration, Environments, Actions and Variables write; Contents read. Revoke after successful bootstrap. Never paste it into chat.',
         '', 'After explicit activation approval, run as root in the Hostinger HTTPS web console:', '', '```sh', command, '```',
-        '', 'The command asks for client IDs/audiences and hidden one-time credentials. It uploads the generated restricted SSH key directly into the protected GitHub environments; do not relay keys or raw output through chat.',
+        '', 'The command asks for client IDs/audiences and hidden one-time credentials. SSH keys are generated only on ephemeral runners, and no private SSH key is stored in GitHub. Do not relay one-time keys or raw output through chat.',
         'After installation, Codex dispatches a read-only preflight and retrieves its Actions report. A deploy/rollback still requires the owner production approval gate.',
     ]) + '\n'
 

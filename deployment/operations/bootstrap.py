@@ -183,6 +183,9 @@ def main(arguments):
         keyfile.chmod(0o600)
         run([tailscale, *socket, 'up', '--auth-key=file:' + str(keyfile), '--advertise-tags=tag:alan-production', '--hostname=vps-01', '--ssh=false', '--accept-routes=false'])
         keyfile.unlink()
+        policy['tailscale_binary'] = tailscale
+        policy['tailscale_socket'] = socket
+        atomic(CONFIGURATION / 'policy.json', policy)
         ip = run([tailscale, *socket, 'ip', '-4']).decode().strip()
         if ipaddress.ip_address(ip) not in ipaddress.ip_network('100.64.0.0/10'):
             raise RuntimeError('tailnet_address')
@@ -192,33 +195,29 @@ def main(arguments):
             raise RuntimeError('public_address_requires_review')
         hostkey = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().split()
         known = ip + ' ' + ' '.join(hostkey[:2])
-        run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(Path(temporary) / 'identity'), '-C', 'alan-operations'])
-        private = (Path(temporary) / 'identity').read_bytes()
-        public_key = (Path(temporary) / 'identity.pub').read_text().strip()
         for environment in ['production-inspect', 'production']:
-            admin.secret('ALAN_SSH_KEY', private, environment)
             for name, value in {'TS_CLIENT_ID': client_ids[environment], 'TS_AUDIENCE': audiences[environment], 'ALAN_TAILSCALE_IP': ip, 'ALAN_KNOWN_HOSTS': known, 'ALAN_PUBLIC_IP': public[0]}.items():
                 admin.variable(name, value, environment)
         run(['useradd', '--system', '--create-home', '--home-dir', '/var/empty/alan-deploy', '--shell', '/bin/sh', '--password', 'x', '--user-group', 'alan-deploy'])
         if run(['id', '-Gn', 'alan-deploy']).decode().strip() != 'alan-deploy':
             raise RuntimeError('deployment_group_membership')
-        (CONFIGURATION / 'authorized_keys').write_text('restrict ' + public_key + '\n')
-        (CONFIGURATION / 'authorized_keys').chmod(0o644)
         shutil.copyfile(source / 'deployment/operations/ssh-transport.sh', '/usr/local/libexec/alan-ssh-transport')
         Path('/usr/local/libexec/alan-ssh-transport').chmod(0o755)
         dispatcher = Path('/usr/local/libexec/alan-dispatch')
         dispatcher.symlink_to(DESTINATION / 'dispatcher.py')
+        Path('/usr/local/libexec/alan-authorize-key').symlink_to(DESTINATION / 'authorize_key.py')
+        (DESTINATION / 'authorize_key.py').chmod(0o755)
         (DESTINATION / 'dispatcher.py').chmod(0o755)
         sudo = Path('/etc/sudoers.d/alan-operations')
         sudo.write_text('Defaults:alan-deploy env_reset, !setenv\nalan-deploy ALL=(root) NOPASSWD: /usr/local/libexec/alan-dispatch ""\n')
         sudo.chmod(0o440)
         run(['visudo', '-cf', str(sudo)])
         ssh = Path('/etc/ssh/sshd_config.d/80-alan-operations.conf')
-        ssh.write_text('Match User alan-deploy\n    AuthorizedKeysFile /etc/alan-operations/authorized_keys\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    PermitTTY no\n    PermitUserRC no\n    DisableForwarding yes\n    PermitTunnel no\n    AllowUsers alan-deploy@100.64.0.0/10 alan-deploy@fd7a:115c:a1e0::/48\n    ForceCommand /usr/local/libexec/alan-ssh-transport\nMatch all\n')
+        ssh.write_text('Match User alan-deploy\n    AuthorizedKeysFile none\n    AuthorizedKeysCommand /usr/local/libexec/alan-authorize-key %C %t %k\n    AuthorizedKeysCommandUser root\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    PermitTTY no\n    PermitUserRC no\n    DisableForwarding yes\n    PermitTunnel no\n    AllowUsers alan-deploy@100.64.0.0/10 alan-deploy@fd7a:115c:a1e0::/48\n    ForceCommand /usr/local/libexec/alan-ssh-transport\nMatch all\n')
         ssh.chmod(0o644)
         run(['sshd', '-t'])
         effective = run(['sshd', '-T', '-C', 'user=alan-deploy,host=vps-01,addr=' + ip]).decode()
-        for setting in ['permittty no', 'passwordauthentication no', 'disableforwarding yes', 'permituserrc no', 'permittunnel no', 'authenticationmethods publickey', 'authorizedkeysfile /etc/alan-operations/authorized_keys', 'allowusers alan-deploy@100.64.0.0/10 alan-deploy@fd7a:115c:a1e0::/48', 'forcecommand /usr/local/libexec/alan-ssh-transport']:
+        for setting in ['permittty no', 'passwordauthentication no', 'disableforwarding yes', 'permituserrc no', 'permittunnel no', 'authenticationmethods publickey', 'authorizedkeysfile none', 'authorizedkeyscommand /usr/local/libexec/alan-authorize-key %C %t %k', 'authorizedkeyscommanduser root', 'allowusers alan-deploy@100.64.0.0/10 alan-deploy@fd7a:115c:a1e0::/48', 'forcecommand /usr/local/libexec/alan-ssh-transport']:
             if setting not in effective:
                 raise RuntimeError('ssh_restriction_verification')
         run(['systemctl', 'reload', 'ssh'])

@@ -26,10 +26,6 @@ class Administration:
         require(result.returncode == 0, 'github_administration_failed')
         return json.loads(result.stdout or b'{}')
 
-    def secret(self, name, value, environment):
-        result = subprocess.run(['gh', 'secret', 'set', name, '--repo', REPOSITORY, '--env', environment], input=value, capture_output=True, env=self.environment, check=False, timeout=30)
-        require(result.returncode == 0, 'github_secret_failed')
-
     def variable(self, name, value, environment):
         result = subprocess.run(['gh', 'variable', 'set', name, '--repo', REPOSITORY, '--env', environment, '--body', value], capture_output=True, env=self.environment, check=False, timeout=30)
         require(result.returncode == 0, 'github_variable_failed')

@@ -14,12 +14,10 @@ from pathlib import Path
 class SSHBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.directory = tempfile.TemporaryDirectory(prefix='alan-ssh-boundary-')
+        cls.directory = tempfile.TemporaryDirectory(prefix='alan-ssh-boundary-', dir='/run')
         cls.root = Path(cls.directory.name)
         for name in ['host', 'client', 'unauthorized']:
-            subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(cls.root / name)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        (cls.root / 'authorized_keys').write_text('restrict ' + (cls.root / 'client.pub').read_text())
-        (cls.root / 'authorized_keys').chmod(0o600)
+            subprocess.run(['ssh-keygen', '-t', 'ecdsa' if name == 'unauthorized' else 'ed25519', '-N', '', '-f', str(cls.root / name)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         source = (Path(__file__).parent / 'ssh-transport.sh').read_text()
         source = source.replace('exec /usr/bin/sudo -n /usr/local/libexec/alan-dispatch', '''exec /usr/bin/python3 -c 'import json,sys; json.load(sys.stdin); print(json.dumps({"ok":True,"transport":"restricted"}))' ''')
         (cls.root / 'transport').write_text(source)
@@ -27,15 +25,23 @@ class SSHBoundaryTests(unittest.TestCase):
         cls.user = 'alan-test-' + str(os.getpid())
         subprocess.run(['useradd', '--no-create-home', '--shell', '/bin/sh', '--password', 'x', cls.user], check=True)
         cls.root.chmod(0o755)
-        (cls.root / 'authorized_keys').chmod(0o644)
+        cls.addresses = ['100.127.' + str(os.getpid() % 200 + 1) + '.' + str(index) for index in [1, 2, 3]]
+        for address in cls.addresses:
+            subprocess.run(['ip', 'address', 'add', address + '/32', 'dev', 'lo'], check=True)
+        module = str(Path(__file__).parent.resolve())
+        authorize = '#!/usr/bin/python3\nimport sys\nsys.path.insert(0,' + repr(module) + ')\nfrom authorize_key import authorize_key\nfrom protocol import Refused\ntry:\n print(authorize_key(sys.argv[1:],lambda remote,port: {"Node":{"Tags":["tag:alan-ops-inspect"] if remote==' + repr(cls.addresses[1]) + ' else ["tag:untrusted"]}}))\nexcept BaseException: sys.exit(1)\n'
+        (cls.root / 'authorize').write_text(authorize)
+        (cls.root / 'authorize').chmod(0o755)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             cls.port = listener.getsockname()[1]
         config = f'''Port {cls.port}
-ListenAddress 127.0.0.1
+ListenAddress {cls.addresses[0]}
 HostKey {cls.root}/host
 PidFile {cls.root}/pid
-AuthorizedKeysFile {cls.root}/authorized_keys
+AuthorizedKeysFile none
+AuthorizedKeysCommand {cls.root}/authorize %C %t %k
+AuthorizedKeysCommandUser root
 UsePAM no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -56,7 +62,7 @@ LogLevel ERROR
             if cls.server.poll() is not None:
                 raise RuntimeError('fixture_sshd_failed')
             try:
-                with socket.create_connection(('127.0.0.1', cls.port), timeout=0.2):
+                with socket.create_connection((cls.addresses[0], cls.port), timeout=0.2):
                     ready = True
                     break
             except OSError:
@@ -64,7 +70,7 @@ LogLevel ERROR
         if not ready:
             raise RuntimeError('fixture_sshd_not_ready')
         public = (cls.root / 'host.pub').read_text().split()
-        (cls.root / 'known').write_text(f'[127.0.0.1]:{cls.port} ' + ' '.join(public[:2]) + '\n')
+        (cls.root / 'known').write_text(f'[{cls.addresses[0]}]:{cls.port} ' + ' '.join(public[:2]) + '\n')
 
     @classmethod
     def tearDownClass(cls):
@@ -72,10 +78,12 @@ LogLevel ERROR
         cls.server.wait(timeout=10)
         cls.log.close()
         subprocess.run(['userdel', cls.user], check=True)
+        for address in cls.addresses:
+            subprocess.run(['ip', 'address', 'del', address + '/32', 'dev', 'lo'], check=True)
         cls.directory.cleanup()
 
-    def ssh(self, command, key='client', options=()):
-        return subprocess.run(['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.root / 'known'), '-o', 'ConnectTimeout=3', '-i', str(self.root / key), '-p', str(self.port), *options, self.user + '@127.0.0.1', *command], input=b'{"synthetic":true}', capture_output=True, timeout=10, check=False)
+    def ssh(self, command, key='client', options=(), peer=1):
+        return subprocess.run(['ssh', '-b', self.addresses[peer], '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.root / 'known'), '-o', 'ConnectTimeout=3', '-i', str(self.root / key), '-p', str(self.port), *options, self.user + '@' + self.addresses[0], *command], input=b'{"synthetic":true}', capture_output=True, timeout=10, check=False)
 
     def test_authorized_transport_reaches_only_dispatch_boundary(self):
         result = self.ssh(['alan-operations'])
@@ -89,7 +97,12 @@ LogLevel ERROR
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(json.loads(result.stdout)['code'], 'ssh_command_refused')
 
-    def test_unapproved_key_cannot_authenticate(self):
+    def test_unapproved_peer_cannot_authenticate(self):
+        result = self.ssh(['alan-operations'], peer=2)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+
+    def test_unapproved_key_type_cannot_authenticate(self):
         result = self.ssh(['alan-operations'], key='unauthorized')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b'')

@@ -71,10 +71,6 @@ class RealSnapshotTests(unittest.TestCase):
                     subprocess.run(['docker', 'volume', 'rm', volume], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 @unittest.skipUnless(os.environ.get('NOD_TEST_OPS_DOCKER') == '1', 'requires disposable Docker fixture')
 class RealImageTests(unittest.TestCase):
     def test_actual_docker_archive_identity_graph(self):
@@ -103,3 +99,7 @@ class RealImageTests(unittest.TestCase):
                 self.assertEqual(read_release(root / 'artifact.zip', destination, revision)['images']['server'], identity)
             finally:
                 subprocess.run(['docker', 'image', 'rm', reference], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    unittest.main()
