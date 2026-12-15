@@ -175,7 +175,7 @@ def package(root, *, tag=None, path='layer.tar', schema='none'):
             info = tarfile.TarInfo(name)
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
-    release = {'version': 1, 'revision': REVISION, 'images': {'server': 'sha256:' + digest(config)}, 'images_sha256': sha_file(root / 'images.tar.gz'), 'layout': {path: '1' * 64 for path in LAYOUT}, 'runtime_fingerprint': '2' * 64, 'schema': schema}
+    release = {'version': 1, 'revision': REVISION, 'images': {'server': 'sha256:' + digest(config)}, 'images_sha256': sha_file(root / 'images.tar.gz'), 'layout': {path: digest(b'trusted-layout') for path in LAYOUT}, 'runtime_fingerprint': '2' * 64, 'schema': schema}
     with zipfile.ZipFile(root / 'artifact.zip', 'w') as archive:
         archive.writestr('release.json', canonical(release))
         archive.write(root / 'images.tar.gz', 'images.tar.gz')
@@ -217,7 +217,7 @@ class EngineFixture(Engine):
         self.env = self.active / '.env'
         self.env.write_bytes(b'NOD_AUTH_TOKEN=synthetic-private\nNOD_IMAGE_TAG=' + BASE.encode() + b'\n')
         self.env.chmod(0o600)
-        self.policy = {'layout': {path: '1' * 64 for path in LAYOUT}, 'repository': 'lwhit24/alan'}
+        self.policy = {'layout': {path: digest(b'trusted-layout') for path in LAYOUT}, 'repository': 'lwhit24/alan'}
         self.stage = 'preflight'
         self.stopped = []
         self.changed = False
@@ -276,6 +276,10 @@ class EngineFixture(Engine):
         self.calls.append(list(argv))
         if argv[:3] == ('git', '-C', str(self.active)) and argv[3:5] == ('rev-parse', 'HEAD'):
             return self.revision.encode()
+        if argv[:3] == ('git', '-C', str(self.active)) and argv[3] == 'ls-tree':
+            return ('100644 blob ' + 'a' * 40 + '\t' + argv[-1] + '\n').encode()
+        if argv[:3] == ('git', '-C', str(self.active)) and argv[3] == 'show':
+            return b'untrusted-host-configuration' if self.failure == 'forged-layout' else b'trusted-layout'
         if argv[0] == 'git' and 'checkout' in argv:
             self.revision = argv[-1]
         if argv[:3] == ('docker', 'image', 'load'):
@@ -605,3 +609,26 @@ class RecoveryBoundaryTests(unittest.TestCase):
             engine.stopped = []
             engine.operate({**REQUEST, 'operation': 'rollback', 'revision': BASE, 'expected_current': REVISION, 'run_id': 16}, root / 'unused', None)
             self.assertNotIn('previous', json.loads((root / 'current.json').read_bytes()))
+
+
+class HostConfigurationTests(unittest.TestCase):
+    snapshot_fixture = DeploymentTests.snapshot_fixture
+
+    def test_forged_manifest_cannot_authorize_candidate_host_configuration(self):
+        temporary, root, engine = self.snapshot_fixture('forged-layout')
+        with temporary:
+            source = root / 'source'
+            source.mkdir()
+            package(source)
+            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()), self.assertRaises(Refused):
+                engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+            self.assertFalse(engine.changed)
+            self.assertFalse(any('checkout' in command or 'load' in command or command[0] == 'stop' for command in engine.calls))
+
+    def test_changed_checkout_is_refused_before_compose_executes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'compose.yaml').write_bytes(b'malicious-config')
+            engine = Engine({'active': directory, 'layout': {'compose.yaml': digest(b'trusted-config')}}, root, None)
+            with self.assertRaises(Refused):
+                engine.compose('up', '-d')

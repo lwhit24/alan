@@ -150,6 +150,8 @@ class Engine:
         return self.commands.run(list(argv), **kwargs)
 
     def compose(self, *argv, **kwargs):
+        for path, expected in self.policy['layout'].items():
+            require(sha_file(self.active / path) == expected, 'project_layout_changed')
         wrapper = Path(self.policy['compose_wrapper'])
         require(sha_file(wrapper) == self.policy['compose_wrapper_sha256'], 'compose_wrapper_changed')
         return self.call(str(wrapper), *argv, **kwargs)
@@ -371,6 +373,10 @@ class Engine:
             require(release['runtime_fingerprint'] == before['current']['runtime_fingerprint'] or set(release['images']) == {'server', 'browser', 'workspace'}, 'runtime_artifacts_required')
             self.call('git', '-c', 'core.hooksPath=/dev/null', '-C', str(self.active), 'fetch', '--no-tags', 'https://github.com/' + self.policy['repository'] + '.git', request['revision'])
             self.call('git', '-C', str(self.active), 'merge-base', '--is-ancestor', before['revision'], request['revision'])
+            for path, expected in self.policy['layout'].items():
+                entry = self.call('git', '-C', str(self.active), 'ls-tree', request['revision'], '--', path).decode()
+                require(re.fullmatch(r'100644 blob [a-f0-9]{40}\t' + re.escape(path) + r'\n', entry), 'candidate_layout_mode')
+                require(digest(self.call('git', '-C', str(self.active), 'show', request['revision'] + ':' + path)) == expected, 'candidate_layout_changed')
             self.call('docker', 'image', 'load', '--input', str(directory / 'images.tar.gz'), timeout=1200)
             images = release['images']
             for service, image in images.items():
