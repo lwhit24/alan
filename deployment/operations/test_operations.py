@@ -1401,3 +1401,26 @@ class ImmutableSubjectUpgradeTests(unittest.TestCase):
                     upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=True)
                 self.assertEqual(config.read_bytes(), before)
                 self.assertEqual(foreign.read_bytes(), b'synthetic-private-foreign-data')
+
+
+    def test_failed_backup_or_code_readback_never_publishes_mismatched_ready_state(self):
+        import oidc_subject_upgrade as upgrade
+        for target in ['backup', 'code']:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                config, state, library, entry, code, writer = self.fixture(Path(temporary))
+                before = config.read_bytes()
+                def corrupt(path, value, mode=0o600):
+                    if target == 'backup' and path.name == 'oidc-subject-before.json':
+                        value = {'synthetic-corrupted-backup': True}
+                    elif target == 'code' and path == library / 'network.py':
+                        value = b'synthetic-corrupted-code'
+                    writer(path, value, mode)
+                with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_(backup|code)_readback$'):
+                    upgrade.upgrade(config, state, library, entry, code, REVISION, corrupt)
+                if target == 'backup':
+                    self.assertEqual(config.read_bytes(), before)
+                else:
+                    from dispatcher import installation_ready
+                    self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+                    with self.assertRaises(Refused):
+                        installation_ready(state, json.loads(config.read_bytes()))

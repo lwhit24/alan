@@ -136,6 +136,9 @@ def upgrade(config, state, library, entry, code, revision, writer, restore=False
         writer(record, saved)
     if not backup.exists():
         writer(backup, original)
+    trusted(backup, private=True)
+    trusted(record, private=True)
+    require(snapshot_digest(json.loads(backup.read_bytes())) == saved['backup_sha256'] and json.loads(record.read_bytes()) == saved, 'backup_readback')
     target = original_policy if restore else expected
     target_marker = original_marker if restore else expected_marker
     target_code = old_code if restore else code
@@ -144,6 +147,7 @@ def upgrade(config, state, library, entry, code, revision, writer, restore=False
         for name in PINS:
             writer(library / Path(name).name, target_code[name], modes[name])
         writer(config, target)
+        require(all((library / Path(name).name).read_bytes() == target_code[name] and stat.S_IMODE((library / Path(name).name).stat().st_mode) == modes[name] for name in PINS) and json.loads(config.read_bytes()) == target, 'code_readback')
         writer(marker_path, target_marker)
     require(all((library / Path(name).name).read_bytes() == target_code[name] and stat.S_IMODE((library / Path(name).name).stat().st_mode) == modes[name] for name in PINS) and json.loads(config.read_bytes()) == target and json.loads(marker_path.read_bytes()) == target_marker, 'readback')
     saved['stage'] = 'restored' if restore else 'complete'
