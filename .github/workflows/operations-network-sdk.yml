@@ -14,7 +14,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: lwhit24/alan/.github/workflows/operations-oidc-subject-probe.yml@14b25b5a9a7fb375e55bd3d92de1c1562c6f196e
+    uses: lwhit24/alan/.github/workflows/operations-oidc-subject-probe.yml@ee9ceeb6b47b199e5599b2d47055e1bdea012fd1
   qualify:
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04
