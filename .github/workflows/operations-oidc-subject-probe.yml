@@ -18,7 +18,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           python3 - <<'PYPROBE'
-          import json, os, re, sys, urllib.request
+          import json, os, re, sys, urllib.parse, urllib.request
           sys.path.insert(0, 'deployment/operations')
           from protocol import verify_jwt, jwks
           request = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=alan-oidc-shape-test', headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
@@ -31,6 +31,12 @@ jobs:
           matched = environment_matched and claims.get('sub') == expected and sha_matched
           known = ['repo', 'environment', 'context', *fields]
           keys = re.findall(r'(?:^|:)(' + '|'.join(known) + r'):', claims.get('sub', ''))
+          markers = list(re.finditer(r'(?:^|:)(' + '|'.join(known) + r'):', claims.get('sub', '')))
+          observed = {item.group(1): claims['sub'][item.end():markers[index + 1].start() if index + 1 < len(markers) else len(claims['sub'])] for index, item in enumerate(markers)}
+          values = {'repo': claims['repository'], 'environment': 'alan-oidc-contract-test', **{key: str(claims.get(key, '')) for key in fields}}
+          comparisons = {key: 'equal' if observed.get(key) == value else 'decoded_equal' if urllib.parse.unquote(observed.get(key, '')) == value else 'different' for key, value in values.items()}
+          value_sources = {key: [name for name, value in values.items() if observed.get(key) == value] for key in values}
+          print(json.dumps({'subject_component_comparisons': comparisons, 'subject_component_value_sources': value_sources, 'claim_fields_present': {key: key in claims for key in fields}}))
           print(json.dumps({'oidc_environment_subject_verified': matched, 'environment_claim_matches': environment_matched, 'workflow_ref_matches_commit': sha_matched, 'observed_subject_keys': keys, 'production_access': False}))
           assert matched
           PYPROBE
