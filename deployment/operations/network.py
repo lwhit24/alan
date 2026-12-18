@@ -1,8 +1,10 @@
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from protocol import Refused, require
@@ -44,7 +46,14 @@ def connect():
     inputs = {'oauth-client-id': os.environ['TS_CLIENT_ID'], 'audience': os.environ['TS_AUDIENCE'], 'tags': tag, 'version': '1.104.5', 'use-cache': 'false', 'log-mode': 'quiet', 'retry': '1', 'timeout': '60s', 'args': '--accept-routes=false --accept-dns=false'}
     for name, value in inputs.items():
         environment['INPUT_' + name.upper()] = value
-    quiet(['node', str(root / 'dist/index.js')], environment)
+    bundle = (root / 'dist/index.js').read_bytes()
+    require(hashlib.sha256(bundle).hexdigest() == '212f69087325ccc5f706ec72fba1027b12a696dd092f6ee4461a78dfd28094e7', 'network_bundle_changed')
+    redundant = b'        "--accept-routes",\n'
+    require(bundle.count(redundant) == 1, 'network_route_default_changed')
+    with tempfile.NamedTemporaryFile(prefix='.alan-network-', suffix='.js', dir=root / 'dist') as script:
+        script.write(bundle.replace(redundant, b'', 1))
+        script.flush()
+        quiet(['node', script.name], environment)
 
 
 def main():

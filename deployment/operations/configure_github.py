@@ -51,7 +51,7 @@ def configure(api):
         'allow_force_pushes': False, 'allow_deletions': False,
     })
     api.api('PUT', '/actions/permissions/workflow', {'default_workflow_permissions': 'read', 'can_approve_pull_request_reviews': False})
-    api.api('PUT', '/actions/oidc/customization/sub', {'use_default': False, 'include_claim_keys': SUBJECT_KEYS})
+    api.api('PUT', '/actions/oidc/customization/sub', {'use_default': False, 'use_immutable_subject': True, 'include_claim_keys': SUBJECT_KEYS})
     for environment in ['production-inspect', 'production']:
         body = {'wait_timer': 0, 'prevent_self_review': False, 'reviewers': [{'type': 'User', 'id': OWNER}] if environment == 'production' else [], 'deployment_branch_policy': {'protected_branches': False, 'custom_branch_policies': True}}
         if environment == 'production':
@@ -72,7 +72,7 @@ def check(api):
     require(workflow.get('default_workflow_permissions') == 'read' and workflow.get('can_approve_pull_request_reviews') is False, 'workflow_permissions')
     require(set(CHECKS) <= set(protection.get('required_status_checks', {}).get('contexts', [])) and protection.get('required_pull_request_reviews') is not None, 'required_checks')
     oidc = api.api('GET', '/actions/oidc/customization/sub')
-    require(oidc.get('use_default') is False and oidc.get('include_claim_keys') == SUBJECT_KEYS, 'oidc_template')
+    require(oidc.get('use_default') is False and oidc.get('use_immutable_subject') is True and oidc.get('include_claim_keys') == SUBJECT_KEYS, 'oidc_template')
     for environment in ['production-inspect', 'production']:
         value = api.api('GET', '/environments/' + environment)
         require(value.get('deployment_branch_policy') == {'protected_branches': False, 'custom_branch_policies': True}, 'environment_branches')

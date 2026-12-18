@@ -1,0 +1,38 @@
+name: Pinned network SDK qualification
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: network-sdk-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  oidc-subject:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+      id-token: write
+    uses: lwhit24/alan/.github/workflows/operations-oidc-subject-probe.yml@4d1b0bd13d5a2dee2b9f2f0fab3b32ad26545992
+  qualify:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: tailscale/github-action
+          ref: 15aab698c4bc2ba4baecf36031adbc296b594f36
+          path: .alan-network-action
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+      - name: Verify the real pinned SDK up to the unauthenticated boundary
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 deployment/operations/test_network_sdk.py
