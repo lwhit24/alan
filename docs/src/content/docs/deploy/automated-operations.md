@@ -98,7 +98,7 @@ A new **rollback** dispatch requires production approval and must name the immed
 
 Do not prune the current or previous image IDs, snapshots or root journal during acceptance. No unattended data restore, arbitrary maintenance shell, paid API fallback or general CI runner is installed. Keep the private snapshot and raw logs on the VPS; they are not Actions artifacts.
 
-The **Pinned network SDK qualification** workflow exercises the exact official action and binary versions on a disposable GitHub runner with synthetic client inputs and all Actions authentication variables removed. It must reach the missing-OIDC boundary after installation and daemon startup, without joining any tailnet. Only fixed failure categories and stage names are published; raw vendor output is never uploaded.
+The **Pinned network SDK qualification** workflow exercises the exact official action and binary versions on a disposable GitHub runner with synthetic client inputs and all Actions authentication variables removed. It must reach the missing-OIDC boundary after installation and daemon startup, without joining any tailnet. It also checks the exact CLI flags against a nonexistent local socket, before any authentication request. A separately pinned reusable probe verifies the signed environment-subject shape with a non-production GitHub environment and no Tailscale access. Only fixed failure categories, subject-key names and booleans are published; raw vendor output and tokens are never uploaded.
 
 ## Validation boundary
 

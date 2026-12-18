@@ -9,6 +9,12 @@ concurrency:
   group: network-sdk-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  oidc-subject:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/operations-oidc-subject-probe.yml
   qualify:
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04

@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,9 +33,23 @@ def check_vendor(argv, environment=None, timeout=240):
     groups = re.findall(r'::group::([^\r\n]+)', output)
     stage = next((stages[group] for group in reversed(groups) if group in stages), 'inputs')
     print(json.dumps({'pinned_sdk_reason': reason, 'stage': stage, 'exit_code': result.returncode, 'production_credentials_used': False}))
-    if result.returncode != 0 and reason == 'oidc_boundary':
+    if result.returncode != 0 and reason == 'oidc_boundary' and stage == 'authentication':
         return b''
     raise RuntimeError('pinned_sdk_compatibility_failed')
+
+
+def check_cli_arguments():
+    with tempfile.TemporaryDirectory(prefix='alan-sdk-cli-', dir=os.environ['GITHUB_WORKSPACE']) as temporary:
+        socket = Path(temporary) / 'absent.sock'
+        arguments = ['/usr/local/bin/tailscale', '--socket=' + str(socket), 'up', '--advertise-tags=tag:alan-ops-inspect', '--hostname=alan-sdk-test', '--accept-routes', '--accept-routes=false', '--accept-dns=false', '--client-id=alan-synthetic-sdk-client?preauthorized=true&ephemeral=true', '--id-token=alan-synthetic-id-token']
+        environment = {key: value for key, value in os.environ.items() if not key.startswith('ACTIONS_') and key not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
+        result = subprocess.run(arguments, capture_output=True, env=environment, timeout=15, check=False)
+        output = (result.stdout + result.stderr).decode(errors='replace')
+        expected = result.returncode != 0 and str(socket) in output and bool(re.search(r'no such file|cannot connect|does not exist', output, re.I))
+        reason = 'local_socket_boundary' if expected else 'cli_arguments_rejected' if re.search(r'flag provided but not defined|flag.*repeated|flag.*twice', output, re.I) else 'unexpected_cli_boundary'
+        print(json.dumps({'pinned_cli_reason': reason, 'production_credentials_used': False}))
+        if not expected:
+            raise RuntimeError('pinned_cli_compatibility_failed')
 
 
 def main():
@@ -43,6 +58,7 @@ def main():
     try:
         with patch.dict(os.environ, environment), patch.object(network, 'quiet', side_effect=check_vendor):
             network.connect()
+        check_cli_arguments()
     finally:
         executable = Path('/usr/local/bin/tailscale')
         if executable.is_file():
