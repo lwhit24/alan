@@ -11,7 +11,7 @@ import network
 
 
 def check_vendor(argv, environment=None, timeout=240):
-    if len(argv) != 2 or argv[0] != 'node' or not argv[1].endswith('/dist/index.js'):
+    if len(argv) != 2 or argv[0] != 'node' or not (Path(argv[1]).name.startswith('.alan-network-') and Path(argv[1]).suffix == '.js'):
         return network.quiet_original(argv, environment, timeout)
     environment = {key: value for key, value in environment.items() if not key.startswith('ACTIONS_') and key not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
     environment['INPUT_LOG-MODE'] = 'grouped'
@@ -41,7 +41,7 @@ def check_vendor(argv, environment=None, timeout=240):
 def check_cli_arguments():
     with tempfile.TemporaryDirectory(prefix='alan-sdk-cli-', dir=os.environ['GITHUB_WORKSPACE']) as temporary:
         socket = Path(temporary) / 'absent.sock'
-        arguments = ['sudo', '-n', '/usr/local/bin/tailscale', '--socket=' + str(socket), 'up', '--advertise-tags=tag:alan-ops-inspect', '--hostname=alan-sdk-test', '--accept-routes', '--accept-routes=false', '--accept-dns=false', '--client-id=alan-synthetic-sdk-client?preauthorized=true&ephemeral=true', '--id-token=alan-synthetic-id-token']
+        arguments = ['sudo', '-n', '/usr/local/bin/tailscale', '--socket=' + str(socket), 'up', '--advertise-tags=tag:alan-ops-inspect', '--hostname=alan-sdk-test', '--accept-routes=false', '--accept-dns=false', '--client-id=alan-synthetic-sdk-client?preauthorized=true&ephemeral=true', '--id-token=alan-synthetic-id-token']
         environment = {key: value for key, value in os.environ.items() if not key.startswith('ACTIONS_') and key not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
         status = subprocess.run(['/usr/local/bin/tailscale', 'status', '--json'], capture_output=True, env=environment, timeout=15, check=False)
         if json.loads(status.stdout).get('BackendState') != 'NeedsLogin':
@@ -49,7 +49,7 @@ def check_cli_arguments():
         result = subprocess.run(arguments, capture_output=True, env=environment, timeout=15, check=False)
         output = (result.stdout + result.stderr).decode(errors='replace')
         expected = result.returncode != 0 and bool(re.search(r'failed to connect to local tailscaled|dial unix .*no such file|connect: no such file', output, re.I))
-        reason = 'local_socket_boundary' if expected else 'cli_arguments_rejected' if re.search(r'flag provided but not defined|flag.*repeated|flag.*twice', output, re.I) else 'unexpected_cli_boundary'
+        reason = 'local_socket_boundary' if expected else 'cli_arguments_rejected' if re.search(r'flag provided but not defined|flag.*repeated|flag.*twice|flag provided multiple times', output, re.I) else 'unexpected_cli_boundary'
         words = set(re.findall(r'[a-z]+', output.lower()))
         allowed = {'root', 'sudo', 'permission', 'denied', 'socket', 'connect', 'connection', 'tailscaled', 'not', 'running', 'failed', 'refused', 'argument', 'arguments', 'flag', 'flags', 'unknown', 'invalid', 'boolean', 'access', 'login', 'token', 'client', 'requires', 'required', 'once', 'twice', 'set', 'dial', 'unix', 'unable', 'file', 'directory', 'exist', 'such', 'deadline', 'exceeded', 'timeout', 'no', 'found', 'key', 'redefined', 'unrecognized', 'error', 'up', 'auth', 'unexpected', 'must', 'too', 'many', 'non', 'only', 'cannot'}
         print(json.dumps({'pinned_cli_reason': reason, 'fixed_error_terms': sorted(words & allowed), 'production_credentials_used': False}))
