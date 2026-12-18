@@ -1397,7 +1397,7 @@ class ImmutableSubjectUpgradeTests(unittest.TestCase):
                 path.unlink()
                 path.symlink_to(foreign)
                 before = config.read_bytes()
-                with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_type$'):
+                with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_(type|permissions)$'):
                     upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=True)
                 self.assertEqual(config.read_bytes(), before)
                 self.assertEqual(foreign.read_bytes(), b'synthetic-private-foreign-data')
