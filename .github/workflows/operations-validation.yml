@@ -17,11 +17,10 @@ jobs:
     uses: ./.github/workflows/operations-oidc-check.yml
   secret-contract:
     if: github.event.repository.private == false
-    permissions:
-      contents: read
+    permissions: {}
     uses: ./.github/workflows/operations-secret-probe.yml
     secrets:
-      canary: ${{ github.token }}
+      canary: alan-synthetic-forwarding-check-v1
   security-tests:
     needs: secret-contract
     name: Operations security tests
