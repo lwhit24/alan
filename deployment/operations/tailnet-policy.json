@@ -24,7 +24,7 @@
       "deny": ["tag:alan-production:5432"]
     },
     {
-      "src": "autogroup:member",
+      "src": "lwhit24@github",
       "deny": ["tag:alan-production:22"]
     }
   ]

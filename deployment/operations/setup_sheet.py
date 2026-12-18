@@ -12,6 +12,7 @@ from protocol import subject
 def render(revision, archive_sha256, bootstrap_sha256, controller):
     policy = {'repository': 'lwhit24/alan', 'repository_id': 1485124314, 'owner_id': 167648926, 'controller_revision': controller}
     command = f'''(set -e; t=$(mktemp); trap 'rm -f "$t"' EXIT; curl -fsSL https://raw.githubusercontent.com/lwhit24/alan/{revision}/deployment/operations/bootstrap.py -o "$t"; echo "{bootstrap_sha256}  $t" | sha256sum -c -; python3 "$t" --source-revision {revision} --archive-sha256 {archive_sha256})'''
+    retry_command = command[:-1] + ' --retry-after-cleanup)'
     return '\n'.join([
         'Milestone 5 setup sheet — requires PR review, merge and separate activation approval before use.',
         '', 'No VPS command below has been executed by preparing this sheet.',
@@ -27,7 +28,7 @@ def render(revision, archive_sha256, bootstrap_sha256, controller):
         'Create an expiring GitHub fine-grained token for lwhit24/alan only: Administration, Environments and Actions write; Contents read. Environments write covers encrypted environment configuration. Revoke after successful bootstrap. Never paste it into chat.',
         '', 'After explicit activation approval, run as root in the Hostinger HTTPS web console:', '', '```sh', command, '```',
         '', 'The command asks for client IDs/audiences and hidden one-time credentials. SSH keys are generated only on ephemeral runners, and no private SSH key is stored in GitHub. Do not relay one-time keys or raw output through chat.',
-        '', 'Failure recovery only, after review:', '```sh', 'python3 /var/lib/alan-operations/bootstrap-source.py --recover-local', '```', 'After successful recorded cleanup and an explicitly approved retry:', '```sh', f'python3 /var/lib/alan-operations/bootstrap-source.py --source-revision {revision} --archive-sha256 {archive_sha256} --retry-after-cleanup', '```', 'GitHub protections are retained after local recovery. The original settings snapshot remains private; no automatic weakening or blind retry is performed.',
+        '', 'Failure recovery only, after review:', '```sh', 'python3 /var/lib/alan-operations/bootstrap-source.py --recover-local', '```', 'After successful recorded cleanup and an explicitly approved retry:', '```sh', retry_command, '```', 'GitHub protections are retained after local recovery. The original settings snapshot remains private; no automatic weakening or blind retry is performed.',
         'After installation, Codex dispatches a read-only preflight and retrieves its Actions report. A deploy/rollback still requires the owner production approval gate.',
     ]) + '\n'
 
