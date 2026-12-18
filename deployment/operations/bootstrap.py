@@ -191,6 +191,26 @@ def ssh_configuration(user='alan-deploy', authorizer='/usr/local/libexec/alan-au
     return f'Match User {user}\n    AuthorizedKeysFile none\n    AuthorizedKeysCommand {authorizer} %C %t %k\n    AuthorizedKeysCommandUser root\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    PermitTTY no\n    PermitUserRC no\n    DisableForwarding yes\n    PermitTunnel no\n    AllowUsers {user}@100.64.0.0/10 {user}@fd7a:115c:a1e0::/48\n    ForceCommand {transport}\nMatch all\n'
 
 
+def verify_ssh_restrictions(effective, user='alan-deploy', authorizer='/usr/local/libexec/alan-authorize-key', transport='/usr/local/libexec/alan-ssh-transport'):
+    settings = {}
+    for line in effective.splitlines():
+        fields = line.split()
+        if fields:
+            settings.setdefault(fields[0], []).extend(fields[1:])
+    expected = {'permittty': 'no', 'passwordauthentication': 'no', 'kbdinteractiveauthentication': 'no', 'pubkeyauthentication': 'yes', 'disableforwarding': 'yes', 'permituserrc': 'no', 'permittunnel': 'no', 'authenticationmethods': 'publickey', 'authorizedkeysfile': 'none', 'authorizedkeyscommand': authorizer + ' %C %t %k', 'authorizedkeyscommanduser': 'root', 'forcecommand': transport}
+    if any(settings.get(name) != value.split() for name, value in expected.items()):
+        raise RuntimeError('ssh_restriction_verification')
+    if sorted(settings.get('allowusers', [])) != sorted([user + '@100.64.0.0/10', user + '@fd7a:115c:a1e0::/48']):
+        raise RuntimeError('ssh_restriction_verification')
+
+
+def read_secret(prompt):
+    value = getpass.getpass(prompt)
+    if not value or any(ord(character) < 33 or ord(character) > 126 for character in value):
+        raise RuntimeError('credential_input_invalid')
+    return value
+
+
 def tailscale_service():
     return '[Unit]\nDescription=Alan private deployment network\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=60\nStartLimitBurst=3\n[Service]\nExecStart=/usr/local/lib/alan-operations/tailscaled --state=/var/lib/alan-operations/tailscaled.state --socket=/run/alan-tailscaled.sock\nRestart=on-failure\nRestartSec=5s\nUMask=0077\n[Install]\nWantedBy=multi-user.target\n'
 
@@ -256,13 +276,13 @@ def install(arguments, transaction):
         pass
     else:
         raise RuntimeError('deployment_account_already_exists')
-    token = getpass.getpass('One-time GitHub fine-grained repository administration token (not stored): ')
+    token = read_secret('One-time GitHub fine-grained repository administration token (not stored): ')
     client_ids = {}
     audiences = {}
     for name in ['production-inspect', 'production']:
         client_ids[name] = input(name + ' Tailscale federated credential client ID: ').strip()
         audiences[name] = input(name + ' Tailscale federated credential audience: ').strip()
-    authkey = getpass.getpass('One-time non-reusable Tailscale key for tag:alan-production (not stored): ')
+    authkey = read_secret('One-time non-reusable Tailscale key for tag:alan-production (not stored): ')
     with tempfile.TemporaryDirectory(prefix='alan-bootstrap-') as temporary:
         source = source_bundle(arguments.source_revision, arguments.archive_sha256, Path(temporary))
         entry = (source / '.github/workflows/operations.yml').read_bytes()
@@ -353,9 +373,7 @@ def install(arguments, transaction):
         write_private(ssh, ssh_candidate.read_bytes(), 0o644)
         run(['sshd', '-t'])
         effective = run(['sshd', '-T', '-C', 'user=alan-deploy,host=vps-01,addr=' + ip]).decode()
-        for setting in ['permittty no', 'passwordauthentication no', 'disableforwarding yes', 'permituserrc no', 'permittunnel no', 'authenticationmethods publickey', 'authorizedkeysfile none', 'authorizedkeyscommand /usr/local/libexec/alan-authorize-key %C %t %k', 'authorizedkeyscommanduser root', 'allowusers alan-deploy@100.64.0.0/10 alan-deploy@fd7a:115c:a1e0::/48', 'forcecommand /usr/local/libexec/alan-ssh-transport']:
-            if setting not in effective:
-                raise RuntimeError('ssh_restriction_verification')
+        verify_ssh_restrictions(effective)
         transaction.verify_unrelated_ssh()
         transaction.snapshot_github(admin)
         for environment in ['production-inspect', 'production']:
@@ -402,7 +420,7 @@ def locked_main(arguments):
                 cleanup = transaction.recover()
             except BaseException:
                 cleanup = {'local_access_removed': False, 'manual_recovery_required': True}
-        print(json.dumps({'ok': False, 'code': code, 'phase': phase, **cleanup}))
+        print(json.dumps({**cleanup, 'ok': False, 'code': code, 'phase': phase}))
         raise SystemExit(1)
 
 

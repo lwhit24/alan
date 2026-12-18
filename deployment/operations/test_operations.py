@@ -509,6 +509,72 @@ if __name__ == '__main__':
 
 
 class BootstrapTests(unittest.TestCase):
+    def ssh_settings(self):
+        return """pubkeyauthentication yes
+passwordauthentication no
+kbdinteractiveauthentication no
+permittty no
+permituserrc no
+disableforwarding yes
+forcecommand /usr/local/libexec/alan-ssh-transport
+authorizedkeyscommand /usr/local/libexec/alan-authorize-key %C %t %k
+authorizedkeyscommanduser root
+authorizedkeysfile none
+allowusers alan-deploy@100.64.0.0/10
+allowusers alan-deploy@fd7a:115c:a1e0::/48
+authenticationmethods publickey
+permittunnel no
+"""
+
+    def test_effective_ssh_output_accepts_repeated_and_combined_allowusers(self):
+        from bootstrap import verify_ssh_restrictions
+        repeated = self.ssh_settings()
+        combined = repeated.replace('\nallowusers alan-deploy@fd7a:', ' alan-deploy@fd7a:')
+        verify_ssh_restrictions(repeated)
+        verify_ssh_restrictions(combined)
+
+    def test_effective_ssh_output_rejects_every_weakened_restriction(self):
+        from bootstrap import verify_ssh_restrictions
+        value = self.ssh_settings()
+        for line in value.splitlines():
+            with self.subTest(missing=line), self.assertRaisesRegex(RuntimeError, '^ssh_restriction_verification$'):
+                verify_ssh_restrictions(value.replace(line + '\n', ''))
+            name = line.split()[0]
+            with self.subTest(changed=name), self.assertRaisesRegex(RuntimeError, '^ssh_restriction_verification$'):
+                verify_ssh_restrictions(value.replace(line, name + ' unrestricted'))
+        for extra in ['allowusers *', 'allowusers alan-deploy@0.0.0.0/0', 'allowusers root', 'permittty yes', 'authorizedkeysfile /tmp/untrusted', 'authorizedkeyscommand /bin/sh']:
+            with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, '^ssh_restriction_verification$'):
+                verify_ssh_restrictions(value + extra + '\n')
+
+    def test_hidden_credentials_reject_escape_sequences_before_setup_without_echo(self):
+        from bootstrap import read_secret
+        for value in ['', 'synthetic-private-token\x1b[C', 'synthetic-private-token\r', 'synthetic private token']:
+            with self.subTest(control_input=not bool(value)), patch('bootstrap.getpass.getpass', return_value=value), self.assertRaisesRegex(RuntimeError, '^credential_input_invalid$'):
+                read_secret('hidden prompt')
+        with patch('bootstrap.getpass.getpass', return_value='synthetic-private-token'):
+            self.assertEqual(read_secret('hidden prompt'), 'synthetic-private-token')
+
+    def test_generated_retry_executes_only_checksum_verified_selected_bootstrap(self):
+        from setup_sheet import render
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / 'payload.py'
+            payload.write_text("import argparse,json\np=argparse.ArgumentParser();p.add_argument('--source-revision');p.add_argument('--archive-sha256');p.add_argument('--retry-after-cleanup',action='store_true');a=p.parse_args();print(json.dumps(vars(a)))\n")
+            curl = root / 'curl'
+            curl.write_text("#!/usr/bin/python3\nimport os,shutil,sys\nassert sys.argv[2]==os.environ['EXPECTED_URL']\nshutil.copyfile(os.environ['PAYLOAD_FILE'],sys.argv[4])\n")
+            curl.chmod(0o755)
+            environment = {'PATH': str(root) + os.pathsep + os.defpath, 'EXPECTED_URL': 'https://raw.githubusercontent.com/lwhit24/alan/' + REVISION + '/deployment/operations/bootstrap.py', 'PAYLOAD_FILE': str(payload)}
+            for checksum, valid in [(sha_file(payload), True), ('0' * 64, False)]:
+                sheet = render(REVISION, 'a' * 64, checksum, CONTROLLER)
+                retry = re.findall(r'```sh\n(.*?)\n```', sheet, re.S)[-1]
+                result = subprocess.run(['bash', '-c', retry], env=environment, capture_output=True, text=True)
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout.splitlines()[-1]), {'source_revision': REVISION, 'archive_sha256': 'a' * 64, 'retry_after_cleanup': True})
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('retry_after_cleanup', result.stdout)
+
     def test_pinned_archive_includes_validation_workflow_dependencies(self):
         import bootstrap
         content = io.BytesIO()
@@ -723,6 +789,27 @@ class BootstrapRecoveryTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 transaction.recover()
             self.assertEqual(calls, [])
+
+    def test_failed_bootstrap_reports_failure_after_successful_local_cleanup(self):
+        import bootstrap
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            transaction, calls, account = self.fixture(Path(temporary))
+            transaction.begin(REVISION, 'a' * 64)
+            transaction.phase('restricted_access_setup', ssh_before=transaction.unrelated_ssh())
+            output = io.StringIO()
+            with patch.object(bootstrap, 'Installation', return_value=transaction), patch.object(bootstrap, 'install', side_effect=RuntimeError('ssh_restriction_verification')), redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+                bootstrap.locked_main(SimpleNamespace(recover_local=False))
+            self.assertEqual(stopped.exception.code, 1)
+            report = json.loads(output.getvalue())
+            self.assertIs(report['ok'], False)
+            self.assertIs(report['local_access_removed'], True)
+            self.assertEqual(report['code'], 'ssh_restriction_verification')
+            self.assertEqual(report['phase'], 'restricted_access_setup')
+            self.assertIs(report['github_protections_retained'], False)
+            transaction.begin(BASE, 'b' * 64, retry=True)
+            self.assertEqual(transaction.details['source_revision'], BASE)
 
     def test_dispatcher_refuses_incomplete_or_mismatched_installation(self):
         from dispatcher import installation_ready

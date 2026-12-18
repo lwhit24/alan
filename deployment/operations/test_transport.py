@@ -86,6 +86,11 @@ LogLevel VERBOSE
     def ssh(self, command, key='client', options=(), peer=1):
         return subprocess.run(['ssh', '-b', self.addresses[peer], '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.root / 'known'), '-o', 'ConnectTimeout=3', '-i', str(self.root / key), '-p', str(self.port), *options, self.user + '@' + self.addresses[0], *command], input=b'{"synthetic":true}', capture_output=True, timeout=10, check=False)
 
+    def test_actual_effective_settings_pass_bootstrap_verifier(self):
+        from bootstrap import verify_ssh_restrictions
+        effective = subprocess.check_output([shutil.which('sshd'), '-T', '-f', str(self.root / 'config'), '-C', 'user=' + self.user + ',host=fixture,addr=' + self.addresses[1]], text=True)
+        verify_ssh_restrictions(effective, self.user, str(self.root / 'authorize'), str(self.root / 'transport'))
+
     def test_authorized_transport_reaches_only_dispatch_boundary(self):
         result = self.ssh(['alan-operations'])
         self.assertEqual(result.returncode, 0, result.stderr.decode() + (self.root / 'sshd.log').read_text())
