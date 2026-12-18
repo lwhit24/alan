@@ -641,6 +641,138 @@ permittunnel no
             bootstrap.source_bundle(REVISION, digest(data), Path(directory))
 
 
+class ActivationRepairTests(unittest.TestCase):
+    def fixture(self, root):
+        from activation_repair import CONTROLLER, INSTALLED_SOURCE, OLD_ENTRY
+        from bootstrap import write_private
+        state = root / 'state'
+        state.mkdir(mode=0o700)
+        config = root / 'policy.json'
+        policy = {'repository': 'lwhit24/alan', 'repository_id': 1485124314, 'owner_id': 167648926, 'controller_revision': CONTROLLER, 'entry_sha256': OLD_ENTRY, 'preserved': {'synthetic-private-state': 'unchanged'}}
+        write_private(config, policy)
+        write_private(state / 'bootstrap.json', {'ready': True, 'controller_revision': CONTROLLER, 'source_revision': INSTALLED_SOURCE})
+        write_private(state / 'bootstrap-transaction.json', {'version': 1, 'status': 'complete', 'phase': 'complete', 'source_revision': INSTALLED_SOURCE})
+        (state / 'tailscaled.state').write_bytes(b'synthetic-private-device-identity')
+        entry = (Path(__file__).parents[2] / '.github/workflows/operations.yml').read_bytes()
+        return config, state, policy, entry, write_private
+
+    def test_repair_is_narrow_idempotent_and_reversible_without_touching_identity(self):
+        from activation_repair import repair
+        with tempfile.TemporaryDirectory() as temporary:
+            config, state, policy, entry, writer = self.fixture(Path(temporary))
+            identity = (state / 'tailscaled.state').read_bytes()
+            for attempt in range(2):
+                report = repair(config, state, entry, REVISION, writer)
+                self.assertTrue(report['ok'])
+                self.assertNotIn('synthetic', json.dumps(report))
+                self.assertEqual(json.loads(config.read_bytes()), {**policy, 'entry_sha256': digest(entry)})
+            self.assertEqual((state / 'tailscaled.state').read_bytes(), identity)
+            repair(config, state, entry, REVISION, writer, restore=True)
+            self.assertEqual(json.loads(config.read_bytes()), policy)
+            self.assertEqual((state / 'tailscaled.state').read_bytes(), identity)
+            self.assertEqual((state / 'activation-entry-policy-before.json').stat().st_mode & 0o077, 0)
+
+    def test_arbitrary_caller_changes_or_controller_pins_are_rejected_before_writes(self):
+        from activation_repair import repair
+        with tempfile.TemporaryDirectory() as temporary:
+            config, state, policy, entry, writer = self.fixture(Path(temporary))
+            for changed in [entry.replace(b"github.actor_id == '167648926'", b'true'), entry.replace(b"github.ref == 'refs/heads/main'", b'true'), entry.replace(b'@6e54e9fbb715d4c477d9199901bbc2b0455bb199', b'@main'), entry + b'  unapproved-job:\n    runs-on: ubuntu-latest\n', entry.replace(b'    secrets: inherit\n', b'')]:
+                with self.subTest(changed_sha=digest(changed)), self.assertRaisesRegex(RuntimeError, '^activation_repair_entry$'):
+                    repair(config, state, changed, REVISION, writer)
+                self.assertEqual(json.loads(config.read_bytes()), policy)
+                self.assertFalse((state / 'activation-entry-policy-before.json').exists())
+
+    def test_incomplete_or_foreign_installation_cannot_change_trust(self):
+        from activation_repair import repair
+        with tempfile.TemporaryDirectory() as temporary:
+            config, state, policy, entry, writer = self.fixture(Path(temporary))
+            marker = json.loads((state / 'bootstrap.json').read_bytes())
+            for changed in [{**marker, 'ready': False}, {**marker, 'controller_revision': BASE}, {**marker, 'source_revision': BASE}]:
+                writer(state / 'bootstrap.json', changed)
+                with self.assertRaisesRegex(RuntimeError, '^activation_repair_not_ready$'):
+                    repair(config, state, entry, REVISION, writer)
+                self.assertEqual(json.loads(config.read_bytes()), policy)
+
+    def test_each_interrupted_write_resumes_from_bound_private_backup(self):
+        from activation_repair import repair
+        for stop_after in [1, 2, 3, 4]:
+            with self.subTest(stop_after=stop_after), tempfile.TemporaryDirectory() as temporary:
+                config, state, policy, entry, writer = self.fixture(Path(temporary))
+                calls = []
+                def interrupted(path, value):
+                    writer(path, value)
+                    calls.append(path)
+                    if len(calls) == stop_after:
+                        raise OSError('synthetic-private-error')
+                with self.assertRaises(OSError):
+                    repair(config, state, entry, REVISION, interrupted)
+                repair(config, state, entry, REVISION, writer)
+                self.assertEqual(json.loads(config.read_bytes()), {**policy, 'entry_sha256': digest(entry)})
+                self.assertEqual(json.loads((state / 'activation-entry-policy-before.json').read_bytes()), policy)
+
+    def test_changed_policy_or_backup_is_not_overwritten_on_retry_or_restore(self):
+        from activation_repair import repair
+        for target in ['policy', 'backup']:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                config, state, policy, entry, writer = self.fixture(Path(temporary))
+                repair(config, state, entry, REVISION, writer)
+                path = config if target == 'policy' else state / 'activation-entry-policy-before.json'
+                altered = json.loads(path.read_bytes())
+                altered['preserved']['synthetic-private-state'] = 'changed-by-owner'
+                writer(path, altered)
+                before = config.read_bytes()
+                for restore in [False, True]:
+                    with self.assertRaisesRegex(RuntimeError, '^activation_repair_(policy|backup)_changed$'):
+                        repair(config, state, entry, REVISION, writer, restore=restore)
+                    self.assertEqual(config.read_bytes(), before)
+
+    def test_unprivileged_execution_or_unsafe_private_files_cannot_change_trust(self):
+        from activation_repair import main, repair
+        from types import SimpleNamespace
+        with patch('activation_repair.os.getuid', return_value=1000), self.assertRaisesRegex(RuntimeError, '^root_activation_repair_required$'):
+            main(SimpleNamespace())
+        for kind in ['state-public', 'policy-writable', 'backup-symlink', 'wrong-owner']:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config, state, policy, entry, writer = self.fixture(root)
+                foreign = root / 'unrelated-private-file'
+                foreign.write_bytes(b'synthetic-private-foreign-data')
+                if kind == 'state-public':
+                    state.chmod(0o755)
+                elif kind == 'policy-writable':
+                    config.chmod(0o666)
+                elif kind == 'backup-symlink':
+                    repair(config, state, entry, REVISION, writer)
+                    backup = state / 'activation-entry-policy-before.json'
+                    backup.unlink()
+                    backup.symlink_to(foreign)
+                before = config.read_bytes()
+                with patch('activation_repair.os.getuid', return_value=os.getuid() + (1 if kind == 'wrong-owner' else 0)), self.assertRaisesRegex(RuntimeError, '^activation_repair_(permissions|type)$'):
+                    repair(config, state, entry, REVISION, writer)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual(foreign.read_bytes(), b'synthetic-private-foreign-data')
+
+    def test_source_and_installed_controller_tampering_are_refused(self):
+        from activation_repair import validate_source
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            module = source / 'deployment/operations/protocol.py'
+            module.parent.mkdir(parents=True)
+            installed = root / 'installed'
+            installed.mkdir()
+            local = installed / 'protocol.py'
+            policy = {'control_files': {'deployment/operations/protocol.py': digest(b'trusted-controller')}, 'release_files': {}}
+            module.write_bytes(b'trusted-controller')
+            local.write_bytes(b'trusted-controller')
+            validate_source(policy, source, installed)
+            for path in [module, local]:
+                path.write_bytes(b'unapproved-controller')
+                with self.assertRaisesRegex(RuntimeError, '^activation_repair_(controller|installed)_changed$'):
+                    validate_source(policy, source, installed)
+                path.write_bytes(b'trusted-controller')
+
+
 class GitHubGateTests(unittest.TestCase):
     def test_readback_rejects_bypass_wrong_owner_and_extra_branches(self):
         import configure_github as settings
