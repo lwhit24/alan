@@ -59,7 +59,7 @@ class Installation:
         self.ssh = system_root / 'etc/ssh/sshd_config.d/80-alan-operations.conf'
         self.sudo = system_root / 'etc/sudoers.d/alan-operations'
         self.home = system_root / 'var/empty/alan-deploy'
-        self.executables = [system_root / 'usr/local/libexec' / name for name in ['alan-ssh-transport', 'alan-dispatch', 'alan-authorize-key']]
+        self.executables = [system_root / 'usr/local/bin/alan-ssh-transport', *[system_root / 'usr/local/libexec' / name for name in ['alan-dispatch', 'alan-authorize-key']]]
         self.record = state / 'bootstrap-transaction.json'
         self.started = False
         self.details = {}
@@ -200,11 +200,22 @@ def source_bundle(revision, checksum, directory):
     return directory
 
 
-def ssh_configuration(user='alan-deploy', authorizer='/usr/local/libexec/alan-authorize-key', transport='/usr/local/libexec/alan-ssh-transport'):
+def install_transport(source, destination=Path('/usr/local/bin/alan-ssh-transport')):
+    parent = destination.parent
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or not info.st_mode & 0o001:
+        raise RuntimeError('transport_directory_permissions')
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError('existing_transport_requires_review')
+    shutil.copyfile(source, destination)
+    destination.chmod(0o755)
+
+
+def ssh_configuration(user='alan-deploy', authorizer='/usr/local/libexec/alan-authorize-key', transport='/usr/local/bin/alan-ssh-transport'):
     return f'Match User {user}\n    AuthorizedKeysFile none\n    AuthorizedKeysCommand {authorizer} %C %t %k\n    AuthorizedKeysCommandUser root\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    PermitTTY no\n    PermitUserRC no\n    DisableForwarding yes\n    PermitTunnel no\n    AllowUsers {user}@100.64.0.0/10 {user}@fd7a:115c:a1e0::/48\n    ForceCommand {transport}\nMatch all\n'
 
 
-def verify_ssh_restrictions(effective, user='alan-deploy', authorizer='/usr/local/libexec/alan-authorize-key', transport='/usr/local/libexec/alan-ssh-transport'):
+def verify_ssh_restrictions(effective, user='alan-deploy', authorizer='/usr/local/libexec/alan-authorize-key', transport='/usr/local/bin/alan-ssh-transport'):
     settings = {}
     for line in effective.splitlines():
         fields = line.split()
@@ -361,8 +372,8 @@ def install(arguments, transaction):
         libexec.mkdir(mode=0o755, exist_ok=True)
         if libexec.is_symlink() or libexec.stat().st_uid != 0 or libexec.stat().st_mode & 0o022:
             raise RuntimeError('libexec_ownership')
-        shutil.copyfile(source / 'deployment/operations/ssh-transport.sh', '/usr/local/libexec/alan-ssh-transport')
-        Path('/usr/local/libexec/alan-ssh-transport').chmod(0o755)
+        install_transport(source / 'deployment/operations/ssh-transport.sh')
+        run(['sudo', '-n', '-u', 'alan-deploy', '--', '/usr/bin/test', '-x', '/usr/local/bin/alan-ssh-transport'])
         dispatcher = Path('/usr/local/libexec/alan-dispatch')
         dispatcher.symlink_to(DESTINATION / 'dispatcher.py')
         Path('/usr/local/libexec/alan-authorize-key').symlink_to(DESTINATION / 'authorize_key.py')

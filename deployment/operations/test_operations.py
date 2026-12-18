@@ -516,7 +516,7 @@ kbdinteractiveauthentication no
 permittty no
 permituserrc no
 disableforwarding yes
-forcecommand /usr/local/libexec/alan-ssh-transport
+forcecommand /usr/local/bin/alan-ssh-transport
 authorizedkeyscommand /usr/local/libexec/alan-authorize-key %C %t %k
 authorizedkeyscommanduser root
 authorizedkeysfile none
@@ -574,6 +574,43 @@ permittunnel no
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn('retry_after_cleanup', result.stdout)
+
+    def test_transport_installation_rejects_nontraversable_or_writable_parents(self):
+        from bootstrap import install_transport
+        for kind in ['private', 'writable', 'symlink', 'wrong-owner']:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source = root / 'transport-source'
+                source.write_bytes(b'synthetic-transport')
+                directory = root / 'bin'
+                if kind == 'symlink':
+                    directory.symlink_to(root, target_is_directory=True)
+                else:
+                    directory.mkdir(mode=0o755)
+                    directory.chmod(0o700 if kind == 'private' else 0o777 if kind == 'writable' else 0o755)
+                with patch('bootstrap.os.getuid', return_value=os.getuid() + (1 if kind == 'wrong-owner' else 0)), self.assertRaisesRegex(RuntimeError, '^transport_directory_permissions$'):
+                    install_transport(source, directory / 'transport')
+                self.assertFalse((directory / 'transport').exists())
+
+    def test_transport_installation_preserves_existing_entries_and_symlink_targets(self):
+        from bootstrap import install_transport
+        for kind in ['existing', 'symlink']:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                root.chmod(0o755)
+                source = root / 'source'
+                source.write_bytes(b'new-transport')
+                protected = root / 'protected'
+                protected.write_bytes(b'synthetic-existing-private-state')
+                destination = root / 'transport'
+                if kind == 'symlink':
+                    destination.symlink_to(protected)
+                else:
+                    destination.write_bytes(b'synthetic-existing-private-state')
+                with self.assertRaisesRegex(RuntimeError, '^existing_transport_requires_review$'):
+                    install_transport(source, destination)
+                self.assertEqual(protected.read_bytes(), b'synthetic-existing-private-state')
+                self.assertEqual(destination.read_bytes(), b'synthetic-existing-private-state')
 
     def test_pinned_archive_includes_validation_workflow_dependencies(self):
         import bootstrap
