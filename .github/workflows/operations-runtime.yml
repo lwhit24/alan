@@ -1,6 +1,17 @@
 name: Alan operations controller
 on:
   workflow_call:
+    secrets:
+      TS_CLIENT_ID:
+        required: true
+      TS_AUDIENCE:
+        required: true
+      ALAN_KNOWN_HOSTS:
+        required: true
+      ALAN_TAILSCALE_IP:
+        required: true
+      ALAN_PUBLIC_IP:
+        required: true
     inputs:
       operation:
         type: string

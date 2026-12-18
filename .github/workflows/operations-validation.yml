@@ -15,7 +15,15 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/operations-oidc-check.yml
+  secret-contract:
+    if: github.event.repository.private == false
+    permissions:
+      contents: read
+    uses: ./.github/workflows/operations-secret-probe.yml
+    secrets:
+      canary: ${{ github.token }}
   security-tests:
+    needs: secret-contract
     name: Operations security tests
     if: github.event.repository.private == false
     runs-on: ubuntu-24.04
