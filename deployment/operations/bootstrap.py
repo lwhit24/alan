@@ -87,6 +87,19 @@ class Installation:
         write_private(self.state / 'bootstrap-source.py', Path(__file__).read_bytes())
         write_private(self.state / 'bootstrap.json', {'ready': False})
 
+    def prepare_directories(self):
+        self.destination.mkdir(mode=0o755)
+        self.configuration.mkdir(mode=0o755)
+        for name in ['journal', 'releases', 'snapshots']:
+            path = self.state / name
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError('bootstrap_state_directory_permissions')
+
     def snapshot_github(self, admin):
         snapshot = {}
         for path in ['/branches/main/protection', '/actions/permissions/workflow', '/actions/oidc/customization/sub', '/environments/production', '/environments/production-inspect']:
@@ -299,11 +312,7 @@ def install(arguments, transaction):
         run(['sshd', '-t'])
         transaction.begin(arguments.source_revision, arguments.archive_sha256, arguments.retry_after_cleanup)
         transaction.phase('local_setup', ssh_before=transaction.unrelated_ssh())
-        DESTINATION.mkdir(mode=0o755)
-        CONFIGURATION.mkdir(mode=0o755)
-        STATE.mkdir(mode=0o700, exist_ok=True)
-        for name in ['journal', 'releases', 'snapshots']:
-            (STATE / name).mkdir(mode=0o700)
+        transaction.prepare_directories()
         for path in (source / 'deployment/operations').glob('*.py'):
             if path.name.startswith('test_'):
                 continue
@@ -412,7 +421,11 @@ def locked_main(arguments):
         install(arguments, transaction)
     except BaseException as error:
         phase = transaction.details.get('phase', 'preflight')
-        code = str(error) if re.fullmatch('[a-z_]{1,100}', str(error)) else 'bootstrap_unexpected_failure'
+        refusal = getattr(sys.modules.get('protocol'), 'Refused', RuntimeError)
+        code = str(error) if isinstance(error, (RuntimeError, refusal)) and re.fullmatch('[a-z_]{1,100}', str(error)) else 'bootstrap_unexpected_failure'
+        error_class = type(error).__name__
+        if error_class not in {'RuntimeError', 'Refused', 'FileExistsError', 'FileNotFoundError', 'PermissionError', 'OSError', 'ValueError', 'TypeError', 'KeyError', 'HTTPError', 'URLError', 'TimeoutError'}:
+            error_class = 'UnexpectedError'
         cleanup = {'local_access_removed': True, 'github_protections_retained': False}
         if transaction.started:
             try:
@@ -420,7 +433,7 @@ def locked_main(arguments):
                 cleanup = transaction.recover()
             except BaseException:
                 cleanup = {'local_access_removed': False, 'manual_recovery_required': True}
-        print(json.dumps({**cleanup, 'ok': False, 'code': code, 'phase': phase}))
+        print(json.dumps({**cleanup, 'ok': False, 'code': code, 'phase': phase, 'error_class': error_class}))
         raise SystemExit(1)
 
 

@@ -726,6 +726,93 @@ class BootstrapRecoveryTests(unittest.TestCase):
         transaction = Installation(root / 'state', root / 'modules', root / 'configuration', root / 'system', command, lookup)
         return transaction, calls, account
 
+    def test_recorded_retries_preserve_and_reuse_private_state_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            transaction, calls, account = self.fixture(Path(temporary))
+            retained = {}
+            directory_inodes = {}
+            for attempt in range(3):
+                transaction.begin(REVISION if attempt == 0 else BASE, 'a' * 64, retry=attempt > 0)
+                transaction.prepare_directories()
+                for name in ['journal', 'releases', 'snapshots']:
+                    directory = transaction.state / name
+                    if name in directory_inodes:
+                        self.assertEqual(directory.stat().st_ino, directory_inodes[name])
+                    directory_inodes[name] = directory.stat().st_ino
+                    path = directory / 'retained-state'
+                    if not path.exists():
+                        path.write_bytes(b'synthetic-private-persistent-state')
+                    retained[path] = path.read_bytes()
+                for name in ['tailscaled.state', 'github-before-bootstrap.json']:
+                    path = transaction.state / name
+                    if not path.exists():
+                        path.write_bytes(b'{"synthetic_private_state":true}')
+                    retained[path] = path.read_bytes()
+                transaction.phase('restricted_access_setup', ssh_before=transaction.unrelated_ssh())
+                result = transaction.recover()
+                self.assertTrue(result['local_access_removed'])
+                self.assertFalse(transaction.destination.exists())
+                self.assertFalse(transaction.configuration.exists())
+                for path, expected in retained.items():
+                    self.assertEqual(path.read_bytes(), expected)
+
+    def test_retained_state_paths_reject_symlinks_files_and_unsafe_permissions(self):
+        for name in ['journal', 'releases', 'snapshots']:
+            for kind in ['symlink', 'dangling-symlink', 'file', 'public', 'wrong-owner']:
+                with self.subTest(name=name, kind=kind), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    transaction, calls, account = self.fixture(root)
+                    transaction.begin(REVISION, 'a' * 64)
+                    foreign = root / 'unrelated-owner-data'
+                    foreign.mkdir()
+                    sentinel = foreign / 'preserve'
+                    sentinel.write_bytes(b'synthetic-private-existing-data')
+                    path = transaction.state / name
+                    if kind == 'symlink':
+                        path.symlink_to(foreign, target_is_directory=True)
+                    elif kind == 'dangling-symlink':
+                        path.symlink_to(root / 'missing', target_is_directory=True)
+                    elif kind == 'file':
+                        path.write_bytes(b'synthetic-private-existing-file')
+                    else:
+                        path.mkdir(mode=0o700)
+                        if kind == 'public':
+                            path.chmod(0o755)
+                    with patch('bootstrap.os.getuid', return_value=os.getuid() + (1 if kind == 'wrong-owner' else 0)), self.assertRaisesRegex(RuntimeError, '^bootstrap_state_directory_permissions$'):
+                        transaction.prepare_directories()
+                    self.assertEqual(sentinel.read_bytes(), b'synthetic-private-existing-data')
+                    self.assertEqual(list(foreign.iterdir()), [sentinel])
+                    self.assertEqual(calls, [])
+
+    def test_bootstrap_preserves_specific_trusted_refusal_code(self):
+        import bootstrap
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            transaction, calls, account = self.fixture(Path(temporary))
+            output = io.StringIO()
+            with patch.object(bootstrap, 'Installation', return_value=transaction), patch.object(bootstrap, 'install', side_effect=Refused('active_work')), redirect_stdout(output), self.assertRaises(SystemExit):
+                bootstrap.locked_main(SimpleNamespace(recover_local=False))
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['code'], 'active_work')
+            self.assertEqual(report['error_class'], 'Refused')
+
+    def test_unexpected_failure_reports_only_bounded_class_without_private_message(self):
+        import bootstrap
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        for error in [FileExistsError('synthetic-private-path'), ValueError('synthetic_private_token'), type('SyntheticPrivateType', (Exception,), {})('synthetic_private_token')]:
+            with self.subTest(error_type=type(error).__name__), tempfile.TemporaryDirectory() as temporary:
+                transaction, calls, account = self.fixture(Path(temporary))
+                output = io.StringIO()
+                with patch.object(bootstrap, 'Installation', return_value=transaction), patch.object(bootstrap, 'install', side_effect=error), redirect_stdout(output), self.assertRaises(SystemExit):
+                    bootstrap.locked_main(SimpleNamespace(recover_local=False))
+                self.assertNotIn('synthetic', output.getvalue().lower())
+                report = json.loads(output.getvalue())
+                self.assertIs(report['ok'], False)
+                self.assertEqual(report['code'], 'bootstrap_unexpected_failure')
+                self.assertIn(report['error_class'], {'FileExistsError', 'ValueError', 'UnexpectedError'})
+
     def test_partial_setup_recovery_preserves_app_and_github_settings(self):
         from types import SimpleNamespace
         for phase in ['private_network_setup', 'restricted_access_setup', 'github_configuration', 'transport_activation']:
