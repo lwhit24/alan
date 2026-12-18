@@ -63,6 +63,13 @@ class ApprovalTests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     authorize(REQUEST, value_claims, POLICY, API())
 
+    def test_legacy_or_recycled_namespace_subjects_are_rejected(self):
+        expected = 'repo:lwhit24@167648926/alan@1485124314:environment:production:ref:refs/heads/main:workflow_ref:lwhit24/alan/.github/workflows/operations.yml@refs/heads/main:job_workflow_ref:lwhit24/alan/.github/workflows/operations-runtime.yml@' + CONTROLLER + ':event_name:workflow_dispatch:runner_environment:github-hosted:repository_id:1485124314:actor_id:167648926'
+        self.assertEqual(subject(POLICY, 'production'), expected)
+        for changed in [expected.replace('lwhit24@167648926/alan@1485124314', 'lwhit24/alan'), expected.replace('lwhit24@167648926', 'lwhit24@1'), expected.replace('alan@1485124314', 'alan@1')]:
+            with self.subTest(changed_subject_digest=digest(changed.encode())), self.assertRaises(Refused):
+                authorize(REQUEST, {**claims(), 'sub': changed}, POLICY, API())
+
     def test_missing_wrong_rejected_approval(self):
         for reviews in [[], [{'state': 'approved', 'user': {'id': 2}, 'environments': [{'name': 'production'}]}], [{'state': 'rejected', 'user': {'id': POLICY['owner_id']}, 'environments': [{'name': 'production'}]}]]:
             api = API()
@@ -653,7 +660,7 @@ class ActivationRepairTests(unittest.TestCase):
         write_private(state / 'bootstrap.json', {'ready': True, 'controller_revision': OLD_CONTROLLER, 'source_revision': INSTALLED_SOURCE})
         write_private(state / 'bootstrap-transaction.json', {'version': 1, 'status': 'complete', 'phase': 'complete', 'source_revision': INSTALLED_SOURCE})
         (state / 'tailscaled.state').write_bytes(b'synthetic-private-device-identity')
-        entry = (Path(__file__).parents[2] / '.github/workflows/operations.yml').read_bytes()
+        entry = (Path(__file__).parent / 'fixtures/operations-entry-d76.yml').read_bytes()
         return config, state, policy, entry, write_private
 
     def expected(self, policy, entry):
@@ -804,7 +811,7 @@ class GitHubGateTests(unittest.TestCase):
             def __init__(self):
                 self.values = {
                     '/branches/main/protection': {'enforce_admins': {'enabled': True}, 'allow_force_pushes': {'enabled': False}, 'allow_deletions': {'enabled': False}, 'required_status_checks': {'contexts': settings.CHECKS, 'strict': True}, 'required_pull_request_reviews': {}},
-                    '/actions/oidc/customization/sub': {'use_default': False, 'include_claim_keys': settings.SUBJECT_KEYS},
+                    '/actions/oidc/customization/sub': {'use_default': False, 'use_immutable_subject': True, 'include_claim_keys': settings.SUBJECT_KEYS},
                     '/actions/permissions/workflow': {'default_workflow_permissions': 'read', 'can_approve_pull_request_reviews': False},
                 }
                 for name in ['production', 'production-inspect']:
@@ -813,7 +820,7 @@ class GitHubGateTests(unittest.TestCase):
             def api(self, method, path):
                 return self.values[path]
         self.assertTrue(settings.check(Configuration()))
-        for path, key, value in [('/environments/production', 'can_admins_bypass', True), ('/environments/production', 'protection_rules', []), ('/environments/production/deployment-branch-policies', 'branch_policies', [{'name': 'main'}, {'name': 'feature'}]), ('/branches/main/protection', 'enforce_admins', {'enabled': False}), ('/actions/permissions/workflow', 'default_workflow_permissions', 'write'), ('/environments/production', 'protection_rules', [{'type': 'required_reviewers', 'prevent_self_review': True, 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}])]:
+        for path, key, value in [('/environments/production', 'can_admins_bypass', True), ('/environments/production', 'protection_rules', []), ('/environments/production/deployment-branch-policies', 'branch_policies', [{'name': 'main'}, {'name': 'feature'}]), ('/branches/main/protection', 'enforce_admins', {'enabled': False}), ('/actions/permissions/workflow', 'default_workflow_permissions', 'write'), ('/actions/oidc/customization/sub', 'use_immutable_subject', False), ('/environments/production', 'protection_rules', [{'type': 'required_reviewers', 'prevent_self_review': True, 'reviewers': [{'reviewer': {'id': settings.OWNER}}]}])]:
             api = Configuration()
             api.values[path][key] = value
             with self.subTest(path=path, key=key), self.assertRaises(Refused):

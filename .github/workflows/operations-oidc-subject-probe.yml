@@ -20,12 +20,13 @@ jobs:
           python3 - <<'PYPROBE'
           import json, os, re, sys, urllib.parse, urllib.request
           sys.path.insert(0, 'deployment/operations')
-          from protocol import verify_jwt, jwks
+          from protocol import verify_jwt, jwks, repository_subject
           request = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=alan-oidc-shape-test', headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
           with urllib.request.urlopen(request, timeout=30) as response: token = json.load(response)['value']
           claims = verify_jwt(token, 'alan-oidc-shape-test', jwks())
           fields = ['ref', 'workflow_ref', 'job_workflow_ref', 'event_name', 'runner_environment', 'repository_id', 'actor_id']
-          expected = 'repo:' + claims['repository'] + ':environment:alan-oidc-contract-test' + ''.join(':' + key + ':' + str(claims.get(key, '')) for key in fields)
+          immutable_repository = repository_subject({'repository': claims['repository'], 'repository_id': claims['repository_id'], 'owner_id': claims['repository_owner_id']})
+          expected = 'repo:' + immutable_repository + ':environment:alan-oidc-contract-test' + ''.join(':' + key + ':' + str(claims.get(key, '')) for key in fields)
           environment_matched = claims.get('environment') == 'alan-oidc-contract-test'
           sha_matched = claims.get('job_workflow_ref', '').endswith('@' + claims.get('job_workflow_sha', ''))
           matched = environment_matched and claims.get('sub') == expected and sha_matched
@@ -33,7 +34,7 @@ jobs:
           keys = re.findall(r'(?:^|:)(' + '|'.join(known) + r'):', claims.get('sub', ''))
           markers = list(re.finditer(r'(?:^|:)(' + '|'.join(known) + r'):', claims.get('sub', '')))
           observed = {item.group(1): claims['sub'][item.end():markers[index + 1].start() if index + 1 < len(markers) else len(claims['sub'])] for index, item in enumerate(markers)}
-          values = {'repo': claims['repository'], 'environment': 'alan-oidc-contract-test', **{key: str(claims.get(key, '')) for key in fields}}
+          values = {'repo': immutable_repository, 'environment': 'alan-oidc-contract-test', **{key: str(claims.get(key, '')) for key in fields}}
           comparisons = {key: 'equal' if observed.get(key) == value else 'decoded_equal' if urllib.parse.unquote(observed.get(key, '')) == value else 'different' for key, value in values.items()}
           value_sources = {key: [name for name, value in values.items() if observed.get(key) == value] for key in values}
           print(json.dumps({'subject_component_comparisons': comparisons, 'subject_component_value_sources': value_sources, 'claim_fields_present': {key: key in claims for key in fields}}))

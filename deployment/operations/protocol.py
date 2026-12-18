@@ -157,8 +157,13 @@ def jwks():
 SUBJECT_KEYS = ['repo', 'context', 'ref', 'workflow_ref', 'job_workflow_ref', 'event_name', 'runner_environment', 'repository_id', 'actor_id']
 
 
+def repository_subject(policy):
+    owner, repository = policy['repository'].split('/', 1)
+    return f"{owner}@{policy['owner_id']}/{repository}@{policy['repository_id']}"
+
+
 def subject(policy, environment):
-    return f"repo:{policy['repository']}:environment:{environment}:ref:refs/heads/main:workflow_ref:{policy['repository']}/.github/workflows/operations.yml@refs/heads/main:job_workflow_ref:{policy['repository']}/.github/workflows/operations-runtime.yml@{policy['controller_revision']}:event_name:workflow_dispatch:runner_environment:github-hosted:repository_id:{policy['repository_id']}:actor_id:{policy['owner_id']}"
+    return f"repo:{repository_subject(policy)}:environment:{environment}:ref:refs/heads/main:workflow_ref:{policy['repository']}/.github/workflows/operations.yml@refs/heads/main:job_workflow_ref:{policy['repository']}/.github/workflows/operations-runtime.yml@{policy['controller_revision']}:event_name:workflow_dispatch:runner_environment:github-hosted:repository_id:{policy['repository_id']}:actor_id:{policy['owner_id']}"
 
 
 def authorize(request, claims, policy, github):
