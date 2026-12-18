@@ -98,6 +98,8 @@ A new **rollback** dispatch requires production approval and must name the immed
 
 Do not prune the current or previous image IDs, snapshots or root journal during acceptance. No unattended data restore, arbitrary maintenance shell, paid API fallback or general CI runner is installed. Keep the private snapshot and raw logs on the VPS; they are not Actions artifacts.
 
+The **Pinned network SDK qualification** workflow exercises the exact official action and binary versions on a disposable GitHub runner with synthetic client inputs and all Actions authentication variables removed. It must reach the missing-OIDC boundary after installation and daemon startup, without joining any tailnet. Only fixed failure categories and stage names are published; raw vendor output is never uploaded.
+
 ## Validation boundary
 
 Repository tests use synthetic identities and temporary keys, actual OpenSSL RSA verification, disposable SSH servers, and disposable Docker/PostgreSQL volumes. Negative cases cover forks/PR refs, actor and workflow mismatch, absent/rejected approval, unprotected or stale main, changed qualification/digest, path traversal, extra image tags, replay, active work and preservation failures. SSH tests exercise arbitrary-command, key, TTY and forwarding refusal. No live account or recipient is contacted.
