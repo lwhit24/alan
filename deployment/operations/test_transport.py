@@ -22,8 +22,22 @@ class SSHBoundaryTests(unittest.TestCase):
             subprocess.run(['ssh-keygen', '-t', 'ecdsa' if name == 'unauthorized' else 'ed25519', '-N', '', '-f', str(cls.root / name)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         source = (Path(__file__).parent / 'ssh-transport.sh').read_text()
         source = source.replace('exec /usr/bin/sudo -n /usr/local/libexec/alan-dispatch', '''exec /usr/bin/python3 -c 'import json,sys; json.load(sys.stdin); print(json.dumps({"ok":True,"transport":"restricted"}))' ''')
-        (cls.root / 'transport').write_text(source)
-        (cls.root / 'transport').chmod(0o755)
+        from bootstrap import install_transport
+        private = cls.root / 'private-libexec'
+        private.mkdir(mode=0o700)
+        public = cls.root / 'bin'
+        public.mkdir(mode=0o755)
+        public.chmod(0o755)
+        original = private / 'transport-source'
+        original.write_text(source)
+        cls.transport = public / 'transport'
+        previous_mask = os.umask(0o077)
+        try:
+            install_transport(original, cls.transport)
+        finally:
+            os.umask(previous_mask)
+        cls.private_transport_directory = private
+
         cls.user = 'alan-test-' + str(os.getpid())
         subprocess.run(['useradd', '--no-create-home', '--shell', '/bin/sh', '--password', 'x', cls.user], check=True)
         cls.root.chmod(0o755)
@@ -32,8 +46,9 @@ class SSHBoundaryTests(unittest.TestCase):
             subprocess.run(['ip', 'address', 'add', address + '/32', 'dev', 'lo'], check=True)
         module = str(Path(__file__).parent.resolve())
         authorize = '#!/usr/bin/python3\nimport sys\nsys.path.insert(0,' + repr(module) + ')\nfrom authorize_key import authorize_key\nfrom protocol import Refused\ntry:\n print(authorize_key(sys.argv[1:],lambda remote,port: {"Node":{"Tags":["tag:alan-ops-inspect"] if remote==' + repr(cls.addresses[1]) + ' else ["tag:untrusted"]}}))\nexcept BaseException as error: print(type(error).__name__+":"+str(error)+":argv="+repr(sys.argv[1:]),file=sys.stderr); sys.exit(1)\n'
-        (cls.root / 'authorize').write_text(authorize)
-        (cls.root / 'authorize').chmod(0o755)
+        cls.authorizer = private / 'authorize'
+        cls.authorizer.write_text(authorize)
+        cls.authorizer.chmod(0o755)
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             cls.port = listener.getsockname()[1]
@@ -54,7 +69,7 @@ LogLevel VERBOSE
         cls.unrelated = {}
         for user in ['root', 'nobody']:
             cls.unrelated[user] = subprocess.check_output([shutil.which('sshd'), '-T', '-f', str(cls.root / 'config'), '-C', 'user=' + user + ',host=fixture,addr=' + cls.addresses[1]])
-        config += ssh_configuration(cls.user, str(cls.root / 'authorize'), str(cls.root / 'transport'))
+        config += ssh_configuration(cls.user, str(cls.authorizer), str(cls.transport))
         (cls.root / 'config').write_text(config)
         cls.log = (cls.root / 'sshd.log').open('wb')
         cls.server = subprocess.Popen([shutil.which('sshd'), '-D', '-e', '-f', str(cls.root / 'config')], stdout=cls.log, stderr=cls.log)
@@ -89,7 +104,14 @@ LogLevel VERBOSE
     def test_actual_effective_settings_pass_bootstrap_verifier(self):
         from bootstrap import verify_ssh_restrictions
         effective = subprocess.check_output([shutil.which('sshd'), '-T', '-f', str(self.root / 'config'), '-C', 'user=' + self.user + ',host=fixture,addr=' + self.addresses[1]], text=True)
-        verify_ssh_restrictions(effective, self.user, str(self.root / 'authorize'), str(self.root / 'transport'))
+        verify_ssh_restrictions(effective, self.user, str(self.authorizer), str(self.transport))
+
+    def test_private_helper_directory_stays_private_while_entry_is_executable(self):
+        self.assertEqual(self.private_transport_directory.stat().st_mode & 0o077, 0)
+        allowed = subprocess.run(['runuser', '-u', self.user, '--', 'test', '-x', str(self.transport)], capture_output=True)
+        self.assertEqual(allowed.returncode, 0)
+        denied = subprocess.run(['runuser', '-u', self.user, '--', 'test', '-x', str(self.private_transport_directory)], capture_output=True)
+        self.assertNotEqual(denied.returncode, 0)
 
     def test_authorized_transport_reaches_only_dispatch_boundary(self):
         result = self.ssh(['alan-operations'])
