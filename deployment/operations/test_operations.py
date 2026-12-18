@@ -1199,3 +1199,205 @@ class RepositoryMetadataContractTests(unittest.TestCase):
         for suffix in ['https://evil.invalid', '/unsafe\r\nHeader: value', None]:
             with self.subTest(suffix=suffix), patch('urllib.request.build_opener', side_effect=AssertionError('must refuse before HTTP')), self.assertRaises(Refused):
                 GitHub('lwhit24/alan').api(suffix)
+
+
+class ImmutableSubjectUpgradeTests(unittest.TestCase):
+    def fixture(self, root):
+        import oidc_subject_upgrade as upgrade
+        from bootstrap import write_private
+        state = root / 'state'
+        state.mkdir(mode=0o700)
+        library = root / 'library'
+        library.mkdir(mode=0o700)
+        for path in upgrade.PINS:
+            name = Path(path).stem
+            data = (Path(__file__).parent / ('fixtures/' + name + '-legacy.py.fixture')).read_bytes()
+            write_private(library / (name + '.py'), data, 0o644)
+        config = root / 'policy.json'
+        policy = {'repository': 'lwhit24/alan', 'repository_id': 1485124314, 'owner_id': 167648926, 'controller_revision': upgrade.OLD_CONTROLLER, 'entry_sha256': upgrade.OLD_ENTRY, 'control_files': {path: pins[0] for path, pins in upgrade.PINS.items()}, 'release_files': {upgrade.PROTOCOL: upgrade.OLD_PROTOCOL}, 'preserved': {'synthetic-private-state': 'unchanged'}}
+        write_private(config, policy)
+        write_private(state / 'bootstrap.json', {'ready': True, 'controller_revision': upgrade.OLD_CONTROLLER, 'source_revision': upgrade.INSTALLED_SOURCE})
+        write_private(state / 'bootstrap-transaction.json', {'version': 1, 'status': 'complete', 'phase': 'complete', 'source_revision': upgrade.INSTALLED_SOURCE})
+        write_private(state / 'activation-trust-repair.json', {'version': 1, 'stage': 'complete', 'source_revision': upgrade.PRIOR_REPAIR, 'new_controller': upgrade.OLD_CONTROLLER})
+        write_private(state / 'activation-trust-before.json', {'private-previous-backup': 'preserved'})
+        write_private(state / 'tailscaled.state', b'synthetic-private-device-identity')
+        source = Path(__file__).parents[2]
+        entry = (source / '.github/workflows/operations.yml').read_bytes()
+        code = {path: (source / path).read_bytes() for path in upgrade.PINS}
+        return config, state, library, entry, code, write_private
+
+    def test_upgrade_is_exact_idempotent_and_restores_original_code_and_permissions(self):
+        import oidc_subject_upgrade as upgrade
+        with tempfile.TemporaryDirectory() as temporary:
+            config, state, library, entry, code, writer = self.fixture(Path(temporary))
+            before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()]}
+            policy = json.loads(config.read_bytes())
+            for attempt in range(2):
+                report = upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                self.assertEqual(json.loads(config.read_bytes()), upgrade.target_policy(policy, entry))
+                self.assertFalse(report['application_updated'])
+                self.assertNotIn('synthetic', json.dumps(report))
+            upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=True)
+            for path, content in before.items():
+                self.assertEqual(path.read_bytes(), content)
+            for path in library.iterdir():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            for name in ['oidc-subject-before.json', 'oidc-subject-upgrade.json']:
+                self.assertEqual((state / name).stat().st_mode & 0o777, 0o600)
+
+    def test_every_interrupted_upgrade_write_resumes_with_dispatch_disabled_during_mixed_state(self):
+        import oidc_subject_upgrade as upgrade
+        for stop_after in range(1, 9):
+            with self.subTest(stop_after=stop_after), tempfile.TemporaryDirectory() as temporary:
+                config, state, library, entry, code, writer = self.fixture(Path(temporary))
+                policy = json.loads(config.read_bytes())
+                calls = []
+                def interrupted(path, value, mode=0o600):
+                    writer(path, value, mode)
+                    calls.append(path)
+                    if len(calls) == stop_after:
+                        raise OSError('synthetic-private-interruption')
+                with self.assertRaises(OSError):
+                    upgrade.upgrade(config, state, library, entry, code, REVISION, interrupted)
+                if stop_after in [3, 4, 5, 6]:
+                    from dispatcher import installation_ready
+                    self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+                    with self.assertRaises(Refused):
+                        installation_ready(state, json.loads(config.read_bytes()))
+                upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                self.assertEqual(json.loads(config.read_bytes()), upgrade.target_policy(policy, entry))
+                self.assertEqual({path: (library / Path(path).name).read_bytes() for path in code}, code)
+
+    def test_interrupted_restoration_is_resumable_and_preserves_intervening_private_state(self):
+        import oidc_subject_upgrade as upgrade
+        for stop_after in range(1, 7):
+            with self.subTest(stop_after=stop_after), tempfile.TemporaryDirectory() as temporary:
+                config, state, library, entry, code, writer = self.fixture(Path(temporary))
+                original = config.read_bytes()
+                upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                writer(state / 'tailscaled.state', b'synthetic-new-private-state')
+                calls = []
+                def interrupted(path, value, mode=0o600):
+                    writer(path, value, mode)
+                    calls.append(path)
+                    if len(calls) == stop_after:
+                        raise OSError('synthetic-private-interruption')
+                with self.assertRaises(OSError):
+                    upgrade.upgrade(config, state, library, entry, code, REVISION, interrupted, restore=True)
+                upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=True)
+                self.assertEqual(config.read_bytes(), original)
+                self.assertEqual((state / 'tailscaled.state').read_bytes(), b'synthetic-new-private-state')
+
+    def test_unapproved_caller_code_identity_and_installation_are_rejected_without_writes(self):
+        import oidc_subject_upgrade as upgrade
+        cases = ['caller', 'controller', 'candidate-code', 'installed-code', 'owner', 'repository', 'marker', 'transaction', 'prior-repair', 'mode', 'symlink', 'state-permissions']
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                config, state, library, entry, code, writer = self.fixture(Path(temporary))
+                policy = json.loads(config.read_bytes())
+                if case == 'caller':
+                    entry = entry.replace(b"github.actor_id == '167648926'", b'true')
+                elif case == 'controller':
+                    entry = entry.replace(upgrade.CONTROLLER.encode(), b'main')
+                elif case == 'candidate-code':
+                    code[upgrade.PROTOCOL] += b'\n'
+                elif case == 'installed-code':
+                    writer(library / 'network.py', b'synthetic-unapproved-code', 0o644)
+                elif case in ['owner', 'repository']:
+                    policy['owner_id' if case == 'owner' else 'repository_id'] += 1
+                    writer(config, policy)
+                elif case == 'marker':
+                    writer(state / 'bootstrap.json', {'ready': False})
+                elif case == 'transaction':
+                    writer(state / 'bootstrap-transaction.json', {'status': 'failed'})
+                elif case == 'prior-repair':
+                    writer(state / 'activation-trust-repair.json', {'stage': 'restored'})
+                elif case == 'mode':
+                    (library / 'protocol.py').chmod(0o666)
+                elif case == 'symlink':
+                    (library / 'protocol.py').unlink()
+                    (library / 'protocol.py').symlink_to(library / 'network.py')
+                elif case == 'state-permissions':
+                    state.chmod(0o755)
+                before = config.read_bytes()
+                with self.assertRaises(RuntimeError):
+                    upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertFalse((state / 'oidc-subject-upgrade.json').exists())
+
+    def test_changed_backups_policy_code_and_ready_mismatch_are_rejected(self):
+        import oidc_subject_upgrade as upgrade
+        for case in ['backup', 'policy', 'code', 'ready-mismatch', 'record-source']:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                config, state, library, entry, code, writer = self.fixture(Path(temporary))
+                upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                if case == 'backup':
+                    path = state / 'oidc-subject-before.json'
+                    data = json.loads(path.read_bytes())
+                    data['policy']['preserved'] = 'changed-by-owner'
+                    writer(path, data)
+                elif case == 'policy':
+                    data = json.loads(config.read_bytes())
+                    data['preserved'] = 'changed-by-owner'
+                    writer(config, data)
+                elif case == 'code':
+                    writer(library / 'protocol.py', b'synthetic-unapproved-code', 0o644)
+                elif case == 'ready-mismatch':
+                    original = json.loads((state / 'oidc-subject-before.json').read_bytes())
+                    writer(library / 'protocol.py', base64.b64decode(original['code'][upgrade.PROTOCOL]), 0o644)
+                else:
+                    path = state / 'oidc-subject-upgrade.json'
+                    data = json.loads(path.read_bytes())
+                    data['source_revision'] = BASE
+                    writer(path, data)
+                before = config.read_bytes()
+                for restore in [False, True]:
+                    with self.assertRaises(RuntimeError):
+                        upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=restore)
+                    self.assertEqual(config.read_bytes(), before)
+
+    def test_verified_source_rejects_tampering_and_unrelated_installed_changes(self):
+        import oidc_subject_upgrade as upgrade
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config, state, library, entry, code, writer = self.fixture(root)
+            policy = json.loads(config.read_bytes())
+            source = root / 'source'
+            for name, value in {**code, '.github/workflows/operations.yml': entry, 'deployment/operations/client.py': b'synthetic-fixed-client'}.items():
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(value)
+            writer(library / 'client.py', b'synthetic-fixed-client')
+            policy['control_files']['deployment/operations/client.py'] = digest(b'synthetic-fixed-client')
+            upgrade.validate_source(policy, source, library)
+            writer(library / 'client.py', b'synthetic-changed-client')
+            with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_installed_changed$'):
+                upgrade.validate_source(policy, source, library)
+            writer(library / 'client.py', b'synthetic-fixed-client')
+            (source / upgrade.NETWORK).write_bytes(b'synthetic-unapproved-source')
+            with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_source_code$'):
+                upgrade.validate_source(policy, source, library)
+
+    def test_unprivileged_entry_is_rejected_before_network_or_configuration_access(self):
+        import oidc_subject_upgrade as upgrade
+        from types import SimpleNamespace
+        with patch('oidc_subject_upgrade.os.getuid', return_value=1000), self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_root_required$'):
+            upgrade.main(SimpleNamespace())
+
+    def test_private_record_and_snapshot_symlinks_cannot_redirect_writes(self):
+        import oidc_subject_upgrade as upgrade
+        for name in ['oidc-subject-before.json', 'oidc-subject-upgrade.json']:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                config, state, library, entry, code, writer = self.fixture(root)
+                upgrade.upgrade(config, state, library, entry, code, REVISION, writer)
+                foreign = root / 'foreign'
+                foreign.write_bytes(b'synthetic-private-foreign-data')
+                path = state / name
+                path.unlink()
+                path.symlink_to(foreign)
+                before = config.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, '^oidc_upgrade_type$'):
+                    upgrade.upgrade(config, state, library, entry, code, REVISION, writer, restore=True)
+                self.assertEqual(config.read_bytes(), before)
+                self.assertEqual(foreign.read_bytes(), b'synthetic-private-foreign-data')
