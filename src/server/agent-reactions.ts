@@ -28,6 +28,7 @@ export function createAgentReactionService(dependencies: {
       throw new Error('Choose one emoji reaction.');
     let removed: string | null = null;
     let previous: string | null = null;
+    let remote = false;
     let result = await transaction(async (client): Promise<AgentReactionResult> => {
       let result: AgentReactionResult;
       const thread = await lockThread(client, dependencies.ownerId);
@@ -43,6 +44,7 @@ export function createAgentReactionService(dependencies: {
       if (!current.rowCount) throw new Error('This turn is no longer active.');
       input.signal?.throwIfAborted();
       const turn = current.rows[0];
+      remote = Boolean(turn.channel && turn.channel !== 'web');
       if (turn.source !== 'user') {
         result = { status: 'skipped', reason: 'unavailable' };
       } else {
@@ -81,31 +83,37 @@ export function createAgentReactionService(dependencies: {
       input.signal?.throwIfAborted();
       return result;
     }, dependencies.pool);
-    if (result.status === 'updated' && dependencies.deliver) {
+    if (result.status === 'updated' && (dependencies.deliver || remote)) {
       const shown = input.reaction === null ? null : reactionEmoji(input.reaction);
-      const delivered = await dependencies
-        .deliver(input.messageId, shown, input.signal)
-        .catch(() => 'failed' as const);
+      const delivered = dependencies.deliver
+        ? await dependencies
+            .deliver(input.messageId, shown, input.signal)
+            .catch(() => 'failed' as const)
+        : 'absent';
+      const unavailable = delivered === 'unsupported' || (delivered === 'absent' && remote);
       if (delivered === 'failed') {
         await dependencies.pool.query(
           "UPDATE messages SET assistant_reaction_status='uncertain',assistant_reaction=COALESCE(assistant_reaction,$3) WHERE id=$1 AND owner_id=$2",
           [input.messageId, dependencies.ownerId, previous],
         );
         result = { status: 'skipped', reason: 'delivery_failed' };
-      } else if (delivered === 'unsupported' && shown !== null) {
+      } else if (unavailable && shown !== null) {
         await dependencies.pool.query(
           `UPDATE messages SET assistant_reaction=$4,assistant_reacted_at=NULL,assistant_reaction_status='sent' WHERE id=$1 AND owner_id=$3 AND assistant_reaction=$2`,
           [input.messageId, shown, dependencies.ownerId, previous],
         );
-        result = { status: 'skipped', reason: 'unsupported' };
-      } else if (delivered === 'unsupported' && removed) {
+        result = {
+          status: 'skipped',
+          reason: delivered === 'absent' ? 'unavailable' : 'unsupported',
+        };
+      } else if (unavailable && removed) {
         await dependencies.pool.query(
           `UPDATE messages SET assistant_reaction=$2,assistant_reaction_status='sent' WHERE id=$1 AND owner_id=$3 AND assistant_reaction IS NULL`,
           [input.messageId, removed, dependencies.ownerId],
         );
         result = {
           status: 'skipped',
-          reason: 'unsupported',
+          reason: delivered === 'absent' ? 'unavailable' : 'unsupported',
         };
       }
     }

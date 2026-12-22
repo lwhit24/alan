@@ -1140,6 +1140,7 @@ export function createAgentRuntime(dependencies: {
           context.background,
           false,
           context.assistantName,
+          context.channel,
         );
       const compactInstructions = {
         systemPrompt:
@@ -1153,6 +1154,7 @@ export function createAgentRuntime(dependencies: {
             context.background,
             true,
             context.assistantName,
+            context.channel,
           ),
         ownerContext: compactOwnerContext(context),
       };

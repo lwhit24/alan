@@ -2350,6 +2350,148 @@ test(
       });
 
       await t.test(
+        'iMessage research handoffs use only confirmed current-request reactions and retain task results',
+        async (t) => {
+          const { createAgentReactionService } = await import('../src/server/agent-reactions.ts');
+          const previousObserver = inspectObserver;
+          const cases = [
+            'sent',
+            'unsupported',
+            'failed',
+            'absent',
+            'stale',
+            'sending',
+            'removed',
+            'explicit',
+            'prior',
+            'missing',
+            'web',
+          ] as const;
+          const started = new Map<string, Task>();
+          const resultText = 'The checked synthetic research result is ready.';
+          inspectObserver = async (context) => {
+            if (context.taskContext) {
+              await context.reply(resultText);
+              await context.task!({
+                action: 'finish',
+                id: context.taskContext.id,
+                status: 'done',
+                result: resultText,
+              });
+              return { status: 'succeeded' };
+            }
+            const scenario = cases.find(
+              (value) => context.prompt === `Synthetic reaction handoff ${value}`,
+            );
+            if (!scenario) return;
+            const source = (
+              await db.pool.query('SELECT message_id FROM turns WHERE id=$1', [context.turnId])
+            ).rows[0].message_id;
+            const reactions = createAgentReactionService({
+              pool: db.pool,
+              ownerId,
+              refresh() {},
+              deliver:
+                scenario === 'missing'
+                  ? undefined
+                  : async () => {
+                      if (scenario === 'failed')
+                        throw new Error('Synthetic reaction delivery failure');
+                      return scenario === 'unsupported'
+                        ? 'unsupported'
+                        : scenario === 'absent'
+                          ? 'absent'
+                          : 'sent';
+                    },
+            });
+            await reactions.react({
+              threadId: context.threadId,
+              turnId: context.turnId,
+              messageId: source,
+              reaction: '👀',
+            });
+            if (scenario === 'stale')
+              await db.pool.query(
+                "UPDATE messages SET assistant_reacted_at=now()-interval '1 day' WHERE id=$1",
+                [source],
+              );
+            if (scenario === 'sending')
+              await db.pool.query(
+                "UPDATE messages SET assistant_reaction_status='sending' WHERE id=$1",
+                [source],
+              );
+            if (scenario === 'removed')
+              await reactions.react({
+                threadId: context.threadId,
+                turnId: context.turnId,
+                messageId: source,
+                reaction: null,
+              });
+            if (scenario === 'prior')
+              await context.reply(
+                'Checking synthetic sources',
+                undefined,
+                undefined,
+                undefined,
+                true,
+              );
+            const task = await context.task!({
+              action: 'start',
+              title: 'Research synthetic club',
+              doneWhen: 'The checked research is delivered',
+              now: 'Checking synthetic sources',
+              ...(scenario === 'explicit'
+                ? { message: 'I will compare these specific sources.' }
+                : {}),
+            });
+            started.set(scenario, task as Task);
+            return { status: 'succeeded' };
+          };
+          t.after(() => {
+            inspectObserver = previousObserver;
+          });
+          for (const scenario of cases) {
+            const request = await userMessages.submit(
+              `Synthetic reaction handoff ${scenario}`,
+              [],
+              { channel: scenario === 'web' ? 'web' : 'imessage:synthetic-reaction-fixture' },
+            );
+            await waitFor(settled(request.turnId));
+            const task = started.get(scenario);
+            assert.ok(task);
+            assert.equal(task.messageId === null, scenario === 'sent');
+            const replies = (
+              await db.pool.query(
+                "SELECT text FROM messages WHERE owner_id=$1 AND turn_id=$2 AND role='assistant' AND hidden_at IS NULL ORDER BY created_at,id",
+                [ownerId, request.turnId],
+              )
+            ).rows;
+            assert.equal(replies.length, scenario === 'sent' ? 0 : 1);
+            if (scenario === 'explicit')
+              assert.equal(replies[0].text, 'I will compare these specific sources.');
+            await waitFor(
+              async () => (await tasks.read()).find((row) => row.id === task.id)?.status === 'done',
+            );
+            const child = (
+              await db.pool.query(
+                'SELECT t.source_message_id,u.message_id,u.channel FROM tasks t JOIN turns u ON u.id=t.turn_id AND u.owner_id=t.owner_id WHERE t.id=$1 AND t.owner_id=$2',
+                [task.id, ownerId],
+              )
+            ).rows[0];
+            assert.equal(child.source_message_id, child.message_id);
+            assert.equal(
+              child.channel,
+              scenario === 'web' ? 'web' : 'imessage:synthetic-reaction-fixture',
+            );
+            assert.equal(
+              (await tasks.read()).find((row) => row.id === task.id)?.result,
+              resultText,
+            );
+          }
+        },
+      );
+
+      await t.test(
         'a task start reuses an acknowledgement in the same owner request',
         async (t) => {
           const previousObserver = inspectObserver;

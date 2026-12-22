@@ -9,7 +9,7 @@ Replies favour concise conversation. Ask for detailed analysis when you need it.
 
 ## Model requests
 
-A straightforward conversation aims to use one model execution. An optional reaction and a complete reply can finish in that same execution. A reaction made alongside other work can still require tool continuations. Tool discovery, research, task execution, safety checks, compaction and background work can also require additional requests. One conversation is not necessarily one provider request.
+A straightforward conversation aims to use one model execution. An optional reaction and a complete reply can finish in that same execution. An early contextual iMessage reaction can also replace a task-start acknowledgement when a written message adds nothing. The reaction and task start can be selected in the same execution, with text retained as a fallback if the reaction cannot be delivered. A reaction made alongside other work can still require tool continuations. Tool discovery, research, task execution, safety checks, compaction and background work can also require additional requests. One conversation is not necessarily one provider request.
 
 Ordinary chat prepares relevant memory locally. Task work retains model-assisted memory selection. The assistant can still search memory and history when local matches are insufficient; memory learning and maintenance remain enabled. Maintenance processes new eligible messages rather than treating every conversation as a reason to rewrite memory. Subscription exhaustion does not advance the reflection cursor or consume malformed-response retries. Procedure learning retains a deferred job for eligible completed work.
 

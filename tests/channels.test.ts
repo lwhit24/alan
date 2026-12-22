@@ -5493,7 +5493,16 @@ test(
           messageId: nextMessage,
           reaction: '👍',
         }),
-        { status: 'updated' },
+        { status: 'skipped', reason: 'unavailable' },
+      );
+      assert.deepEqual(
+        (
+          await pool.query(
+            'SELECT assistant_reaction,assistant_reacted_at FROM messages WHERE id=$1',
+            [nextMessage],
+          )
+        ).rows[0],
+        { assistant_reaction: null, assistant_reacted_at: null },
       );
       failReaction = true;
       assert.deepEqual(await react(null), { status: 'skipped', reason: 'delivery_failed' });
@@ -6885,6 +6894,55 @@ test('Spectrum acknowledgements use read and persistent Tapbacks, with cold reac
     assert.equal(f.options()!.address, 'imessage.spectrum.photon.codes:443');
     await f.transport.close();
     await assert.rejects(f.transport.acknowledge!(message, 'read'), /configuration changed/);
+  } finally {
+    await f.transport.close();
+  }
+});
+
+test('Spectrum renders each URL once without losing labelled targets, literals or distinct references', async () => {
+  const f = await photonFixture();
+  try {
+    const message = await f.incoming();
+    const url = 'https://research.example.invalid/report?season=2026&team=home#sources';
+    const cases = [
+      [url, url],
+      [`<${url}>`, url],
+      [`[${url}](${url})`, url],
+      [`[**${url}**](${url})`, url],
+      [`[Research source](${url})`, `Research source (${url})`],
+      [`[https://different.example.invalid](${url})`, `https://different.example.invalid (${url})`],
+      [
+        `Sources:\n- ${url}\n- [Second source](https://second.example.invalid/report)`,
+        `Sources:\n\n- ${url}\n- Second source (https://second.example.invalid/report)`,
+      ],
+      [
+        `[First reference](${url}) and [second reference](${url})`,
+        `First reference (${url}) and second reference (${url})`,
+      ],
+      [`\`\`\`text\n${url} (${url})\n\`\`\``, `${url} (${url})`],
+    ];
+    for (const [input, expected] of cases) {
+      const before = f.calls.filter((call) => call.kind === 'text').length;
+      await f.transport.post({
+        channelId: 'imessage',
+        accountId: message.accountId,
+        threadId: message.threadId,
+        text: input,
+      });
+      const sent = f.calls.filter((call) => call.kind === 'text').slice(before);
+      assert.deepEqual(
+        sent.map((call) => call.args[1]),
+        [expected],
+      );
+    }
+    assert.equal(
+      f.transport.canDeliverLiteral!({
+        channelId: 'imessage',
+        text: `\`\`\`text\n${url} (${url})\n\`\`\``,
+        literal: `${url} (${url})`,
+      }),
+      true,
+    );
   } finally {
     await f.transport.close();
   }
