@@ -1598,3 +1598,35 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
                         self.assertEqual(path.read_bytes(), value)
                 else:
                     self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+
+
+    def test_unprivileged_upgrade_stops_before_filesystem_or_network_access(self):
+        import image_identity_upgrade as upgrade
+        with patch.object(upgrade.os, 'getuid', return_value=1001), patch.object(upgrade, 'trusted', side_effect=AssertionError('filesystem must not be reached')):
+            with self.assertRaisesRegex(RuntimeError, '^image_upgrade_root_required$'):
+                upgrade.main(None)
+
+    def test_source_and_unrelated_installed_changes_are_rejected_without_writes(self):
+        import image_identity_upgrade as upgrade
+        import shutil
+        for changed in ['entry', 'workflow', 'installed', 'symlink']:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config, state, library, code, writer = self.fixture(root)
+                source = root / 'source'
+                for path in [*upgrade.PINS, '.github/workflows/operations.yml']:
+                    target = source / path;target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(Path(__file__).parents[2] / path, target)
+                if changed == 'entry':
+                    (source / '.github/workflows/operations.yml').write_bytes(b'unapproved-caller')
+                elif changed == 'workflow':
+                    (source / '.github/workflows/operations-validation.yml').write_bytes(b'unapproved-validation')
+                elif changed == 'installed':
+                    (library / 'engine.py').write_bytes(b'unapproved-installed-code')
+                else:
+                    value = (library / 'engine.py').read_bytes();(library / 'engine.py').unlink();writer(library / 'other.py', value);(library / 'engine.py').symlink_to(library / 'other.py')
+                before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()] if path.is_file()}
+                with self.assertRaises(RuntimeError):
+                    upgrade.validate_source(json.loads(config.read_bytes()), source, library)
+                for path, value in before.items():
+                    self.assertEqual(path.read_bytes(), value)
