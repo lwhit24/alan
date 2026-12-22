@@ -29,7 +29,7 @@ def build_manifest(revision, previous, output):
         require(value['Os'] == 'linux' and value['Architecture'] == 'amd64' and value['Config']['Labels']['org.opencontainers.image.revision'] == revision, 'release_image')
         references.append(reference)
     with (output / 'images.tar.gz').open('xb') as archive:
-        with subprocess.Popen(['docker', 'image', 'save', *references], stdout=subprocess.PIPE) as process:
+        with subprocess.Popen(['docker', 'image', 'save', '--platform', 'linux/amd64', *references], stdout=subprocess.PIPE) as process:
             with gzip.GzipFile(fileobj=archive, mode='wb', compresslevel=1, mtime=0) as zipped:
                 while chunk := process.stdout.read(1024 * 1024):
                     zipped.write(chunk)

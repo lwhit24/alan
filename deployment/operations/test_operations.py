@@ -173,12 +173,27 @@ class CryptoTests(unittest.TestCase):
                 dispatcher.execute({'request': REQUEST, 'token': self.token(claims()), 'github_token': 'synthetic'}, POLICY, Path(directory), network=api, keys=self.keys)
 
 
-def package(root, *, tag=None, path='layer.tar', schema='none'):
+def package(root, *, tag=None, path='layer.tar', schema='none', indexed=False):
     config = canonical({'os': 'linux', 'architecture': 'amd64', 'config': {'User': 'node', 'Labels': {'org.opencontainers.image.revision': REVISION}}})
     config_name = digest(config) + '.json'
     manifest = [{'RepoTags': [tag or 'nod-server:' + REVISION], 'Config': config_name, 'Layers': [path]}]
+    entries = [(config_name, config), ('manifest.json', canonical(manifest)), (path, b'synthetic-layer')]
+    if indexed:
+        image = canonical({'schemaVersion': 2, 'config': {'digest': 'sha256:' + digest(config)}})
+        image_digest = digest(image)
+        entries.append(('blobs/sha256/' + image_digest, image))
+        target = 'sha256:' + image_digest
+        if indexed == 'mixed':
+            other = canonical({'schemaVersion': 2, 'config': {'digest': 'sha256:' + 'f' * 64}})
+            entries.append(('blobs/sha256/' + digest(other), other))
+            parent = canonical({'manifests': [{'digest': target}, {'digest': 'sha256:' + digest(other)}]})
+            target = 'sha256:' + digest(parent)
+            entries.append(('blobs/sha256/' + digest(parent), parent))
+        if indexed == 'tampered':
+            entries[-1] = (entries[-1][0], image + b' ')
+        entries.append(('index.json', canonical({'manifests': [{'digest': target, 'annotations': {'io.containerd.image.name': 'docker.io/library/' + manifest[0]['RepoTags'][0]}}]})))
     with tarfile.open(root / 'images.tar.gz', 'w:gz') as archive:
-        for name, content in [(config_name, config), ('manifest.json', canonical(manifest)), (path, b'synthetic-layer')]:
+        for name, content in entries:
             info = tarfile.TarInfo(name)
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
@@ -205,6 +220,45 @@ class ArtifactTests(unittest.TestCase):
                 destination.mkdir()
                 with self.assertRaises(Refused):
                     read_release(root / 'artifact.zip', destination, REVISION)
+
+    def test_only_archive_proven_configurations_and_descriptors_are_loadable(self):
+        from engine import loaded_image
+        for indexed in [False, True, 'mixed']:
+            with self.subTest(indexed=indexed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                release = package(root, indexed=indexed)
+                destination = root / 'verified'
+                destination.mkdir()
+                identities = {}
+                self.assertEqual(read_release(root / 'artifact.zip', destination, REVISION, identities), release)
+                expected = release['images']['server']
+                actual = {'Id': expected, 'Os': 'linux', 'Architecture': 'amd64'}
+                self.assertEqual(loaded_image(actual, identities['server']), expected)
+                unknown = {**actual, 'Id': 'sha256:' + 'e' * 64, 'Descriptor': {'digest': expected}}
+                with self.assertRaises(Refused):
+                    loaded_image(unknown, identities['server'])
+                for field, value in [('Os', 'windows'), ('Architecture', 'arm64')]:
+                    with self.assertRaises(Refused):
+                        loaded_image({**actual, field: value}, identities['server'])
+                if indexed:
+                    with tarfile.open(destination / 'images.tar.gz', 'r:gz') as archive:
+                        target = json.load(archive.extractfile('index.json'))['manifests'][0]['digest']
+                    if indexed == 'mixed':
+                        with self.assertRaises(Refused):
+                            loaded_image({**actual, 'Id': target}, identities['server'])
+                    else:
+                        self.assertEqual(loaded_image({**actual, 'Id': target}, identities['server']), target)
+
+    def test_tampered_descriptor_is_rejected_before_proof_is_returned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package(root, indexed='tampered')
+            destination = root / 'verified'
+            destination.mkdir()
+            identities = {}
+            with self.assertRaises(Refused):
+                read_release(root / 'artifact.zip', destination, REVISION, identities)
+            self.assertEqual(identities, {})
 
     def test_corrupt_or_extra_release_member(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -296,7 +350,7 @@ class EngineFixture(Engine):
                 manifest = json.load(archive.extractfile('manifest.json'))
                 for value in manifest:
                     service = value['RepoTags'][0].split(':')[0].removeprefix('nod-')
-                    self.loaded_images[service] = 'sha256:' + digest(archive.extractfile(value['Config']).read())
+                    self.loaded_images[service] = json.load(archive.extractfile('index.json'))['manifests'][0]['digest'] if self.failure == 'containerd' else 'sha256:' + digest(archive.extractfile(value['Config']).read())
             return b''
         if argv[:3] == ('docker', 'image', 'tag'):
             service = argv[-1].split(':')[0].removeprefix('nod-')
@@ -367,22 +421,23 @@ class DeploymentTests(unittest.TestCase):
                     self.assertEqual(engine.revision, BASE)
 
     def test_deployment_then_controlled_rollback_preserves_database(self):
-        temporary, root, engine = self.snapshot_fixture()
-        with temporary:
-            source = root / 'source'
-            source.mkdir()
-            release = package(source)
-            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()):
-                result = engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
-            self.assertTrue(result['configuration_preserved'])
-            self.assertTrue(result['volumes_preserved'])
-            self.assertTrue(result['snapshot_verified'])
-            self.assertEqual(engine.revision, REVISION)
-            rollback = {**REQUEST, 'run_id': 15, 'operation': 'rollback', 'intent': 'rollback', 'revision': BASE, 'expected_current': REVISION}
-            result = engine.operate(rollback, root / 'releases' / 'two', None)
-            self.assertEqual(result['revision'], BASE)
-            self.assertFalse(any('pg_restore' in command and '--list' not in command and '--file=/dev/null' not in command for command in engine.calls))
-            self.assertFalse(any('DROP' in str(command) or '--volumes' in command for command in engine.calls))
+        for store in [None, 'containerd']:
+            temporary, root, engine = self.snapshot_fixture(store)
+            with temporary:
+                source = root / 'source'
+                source.mkdir()
+                release = package(source, indexed=store == 'containerd')
+                with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()):
+                    result = engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+                self.assertTrue(result['configuration_preserved'])
+                self.assertTrue(result['volumes_preserved'])
+                self.assertTrue(result['snapshot_verified'])
+                self.assertEqual(engine.revision, REVISION)
+                rollback = {**REQUEST, 'run_id': 15, 'operation': 'rollback', 'intent': 'rollback', 'revision': BASE, 'expected_current': REVISION}
+                result = engine.operate(rollback, root / 'releases' / 'two', None)
+                self.assertEqual(result['revision'], BASE)
+                self.assertFalse(any('pg_restore' in command and '--list' not in command and '--file=/dev/null' not in command for command in engine.calls))
+                self.assertFalse(any('DROP' in str(command) or '--volumes' in command for command in engine.calls))
 
     def test_privacy_filtered_diagnostics_and_counter_records(self):
         temporary, root, engine = self.snapshot_fixture()
