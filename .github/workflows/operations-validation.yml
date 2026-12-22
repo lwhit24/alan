@@ -63,6 +63,7 @@ jobs:
           import json, os
           print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': False}}))
           PYCONFIG
+          sudo systemctl reset-failed docker.service docker.socket
           sudo systemctl start docker.service
       - name: Export and verify a real classic-store fixture
         env:
@@ -80,6 +81,7 @@ jobs:
           import json, os
           print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': True}}))
           PYCONFIG
+          sudo systemctl reset-failed docker.service docker.socket
           sudo systemctl start docker.service
       - name: Load the identical qualified archive into the real containerd store
         env:
@@ -104,6 +106,7 @@ jobs:
           import json, os
           print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': False}}))
           PYCONFIG
+          sudo systemctl reset-failed docker.service docker.socket
           sudo systemctl start docker.service
       - name: Verify the containerd-produced archive on the classic store
         env:

@@ -375,7 +375,7 @@ class Engine:
             return {'ok': True, 'revision': current['revision'], 'window_minutes': 10, 'event_counts': totals, 'timings': timings}
         before = self.preflight(require_health=operation == 'verify')
         if operation in {'preflight', 'verify'}:
-            return {'ok': True, 'revision': before['revision'], 'healthy': all(item['running'] and item['health'] in {'healthy', 'none'} for item in before['containers'].values())}
+            return {'ok': True, 'revision': before['revision'], 'healthy': all(item['running'] and item['health'] in {'healthy', 'none'} for item in before['containers'].values()), 'image_identity_contract': 2}
         require(request['expected_current'] == before['revision'], 'stale_production_revision')
         require(all(info['running'] and info['health'] in {'healthy', 'none'} for service, info in before['containers'].items() if service != 'server'), 'runtime_health')
         self.quiet()
