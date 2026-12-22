@@ -1580,7 +1580,7 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
 
     def test_corrupt_readback_and_permissions_never_publish_ready(self):
         import image_identity_upgrade as upgrade
-        for target in ['fence', 'code', 'mode', 'policy']:
+        for target in ['fence', 'code', 'mode', 'policy', 'record']:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
                 config, state, library, code, writer = self.fixture(Path(directory))
                 before = {path: path.read_bytes() for path in [config, *library.iterdir()]}
@@ -1593,10 +1593,12 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
                         mode = 0o666
                     if target == 'policy' and path == config:
                         value = {**value, 'owner_id': 1}
+                    if target == 'record' and path == state / 'image-identity-upgrade.json':
+                        value = {**value, 'source_revision': 'e' * 40}
                     writer(path, value, mode)
-                with self.assertRaisesRegex(RuntimeError, '^image_upgrade_(fence|code)_readback$'):
+                with self.assertRaisesRegex(RuntimeError, '^image_upgrade_(fence|code|backup)_readback$'):
                     upgrade.upgrade(config, state, library, code, REVISION, corrupt)
-                if target == 'fence':
+                if target in ['fence', 'record']:
                     for path, value in before.items():
                         self.assertEqual(path.read_bytes(), value)
                 else:

@@ -111,7 +111,7 @@ def upgrade(config, state, library, code, revision, writer, restore=False):
         writer(backup, original)
     trusted(backup, private=True)
     trusted(record, private=True)
-    require(snapshot_digest(json.loads(backup.read_bytes())) == saved['backup_sha256'], 'backup_readback')
+    require(snapshot_digest(json.loads(backup.read_bytes())) == saved['backup_sha256'] and json.loads(record.read_bytes()) == saved, 'backup_readback')
     target_policy = original['policy'] if restore else expected
     target_code = old_code if restore else code
     if policy != target_policy or current_code != target_code or marker_path.read_bytes() != original_marker:
