@@ -121,6 +121,15 @@ class RealImageTests(unittest.TestCase):
                     execute(['docker', 'image', 'load', '--input', str(Path(extracted) / 'images.tar.gz')])
                     actual = json.loads(execute(['docker', 'image', 'inspect', reference]))[0]
                     print(json.dumps({'store': os.environ.get('NOD_TEST_OPS_STORE', 'local'), 'config_digest': release['images']['server'], 'loaded_id': actual['Id'], 'descriptor': (actual.get('Descriptor') or {}).get('digest'), 'os': actual['Os'], 'architecture': actual['Architecture']}), flush=True)
+                    alias = 'alan-identity-alias:' + revision
+                    tagged = subprocess.run(['docker', 'image', 'tag', release['images']['server'], alias], capture_output=True, check=False)
+                    container = execute(['docker', 'create', '--network', 'none', reference, '/probe']).decode().strip()
+                    try:
+                        observed = json.loads(execute(['docker', 'inspect', container]))[0]
+                        print(json.dumps({'store': os.environ.get('NOD_TEST_OPS_STORE', 'local'), 'config_digest_tag_supported': tagged.returncode == 0, 'container_image_matches_config': observed['Image'] == release['images']['server'], 'container_image_matches_inspect': observed['Image'] == actual['Id']}), flush=True)
+                    finally:
+                        subprocess.run(['docker', 'rm', container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        subprocess.run(['docker', 'image', 'rm', alias], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     self.assertEqual(actual['Id'], release['images']['server'])
                     self.assertEqual(actual['Os'], 'linux')
                     self.assertEqual(actual['Architecture'], 'amd64')
