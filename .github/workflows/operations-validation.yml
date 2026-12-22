@@ -46,6 +46,48 @@ jobs:
         run: |
           sh -n deployment/operations/ssh-transport.sh
           PYTHONPYCACHEPREFIX="$RUNNER_TEMP/alan-bytecode" python3 -m py_compile deployment/operations/*.py
+  image-stores:
+    name: Docker image store interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Configure an isolated classic image store on this disposable runner
+        env:
+          IMAGE_TEST_ROOT: ${{ runner.temp }}/alan-classic-store
+        run: |
+          sudo systemctl stop docker.service docker.socket
+          python3 - <<'PYCONFIG' | sudo tee /etc/docker/daemon.json >/dev/null
+          import json, os
+          print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': False}}))
+          PYCONFIG
+          sudo systemctl start docker.service
+      - name: Export and verify a real classic-store fixture
+        env:
+          NOD_TEST_OPS_DOCKER: '1'
+          NOD_TEST_OPS_STORE: classic
+          NOD_TEST_OPS_IMAGE_ARCHIVE: ${{ runner.temp }}/alan-image-identity
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -k RealImageTests -v
+      - name: Configure an isolated containerd image store on this disposable runner
+        env:
+          IMAGE_TEST_ROOT: ${{ runner.temp }}/alan-containerd-store
+        run: |
+          sudo systemctl stop docker.service docker.socket
+          python3 - <<'PYCONFIG' | sudo tee /etc/docker/daemon.json >/dev/null
+          import json, os
+          print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': True}}))
+          PYCONFIG
+          sudo systemctl start docker.service
+      - name: Load the identical qualified archive into the real containerd store
+        env:
+          NOD_TEST_OPS_DOCKER: '1'
+          NOD_TEST_OPS_STORE: containerd
+          NOD_TEST_OPS_IMAGE_ARCHIVE: ${{ runner.temp }}/alan-image-identity
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -k RealImageTests -v
   plan-evidence:
     name: Free-plan capability evidence
     if: github.event.repository.private == false
