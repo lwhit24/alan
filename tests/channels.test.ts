@@ -5493,7 +5493,16 @@ test(
           messageId: nextMessage,
           reaction: '👍',
         }),
-        { status: 'updated' },
+        { status: 'skipped', reason: 'unavailable' },
+      );
+      assert.deepEqual(
+        (
+          await pool.query(
+            'SELECT assistant_reaction,assistant_reacted_at FROM messages WHERE id=$1',
+            [nextMessage],
+          )
+        ).rows[0],
+        { assistant_reaction: null, assistant_reacted_at: null },
       );
       failReaction = true;
       assert.deepEqual(await react(null), { status: 'skipped', reason: 'delivery_failed' });
