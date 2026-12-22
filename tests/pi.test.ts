@@ -111,6 +111,7 @@ test('models and routers complete tool discovery inside the endpoint context', a
   const { coreSkills } = await import('../src/runtime/prompt.ts');
   for (const { provider, id, window, limit } of [
     { provider: 'compatible', id: 'fixture-small', window: 8192, limit: 8192 },
+    { provider: 'compatible', id: 'fixture-imessage', window: 8192, limit: 8192 },
     { provider: 'compatible', id: 'fixture-memory-small', window: 8192, limit: 8192 },
     { provider: 'compatible', id: 'fixture-docs-small', window: 8192, limit: 8192 },
     { provider: 'openrouter', id: 'openrouter/free', window: 200_000, limit: 8192 },
@@ -361,6 +362,7 @@ test('models and routers complete tool discovery inside the endpoint context', a
         prompt: 'Return the text report named report.txt.',
         rules: 'Do not contact anyone.',
         ...(id === 'fixture-background' ? { background: true } : {}),
+        ...(id === 'fixture-imessage' ? { channel: 'imessage:synthetic-context' } : {}),
         reply: async (text) => void delivered.push(text),
         memory: 'Synthetic earlier memory. '.repeat(2000),
         ...(['fixture-memory-small', 'fixture-docs-small'].includes(id)
@@ -15011,6 +15013,107 @@ test('a completed reply and optional reaction share one model execution without 
       assert.equal(reactions.length, 1);
       assert.equal(executions, queued || !supported ? 2 : 1);
     });
+});
+
+test('an early contextual reaction shares the research handoff model execution and precedes task creation', async (t) => {
+  const requestCounts: number[] = [];
+  for (const withReaction of [false, true])
+    await t.test(String(withReaction), async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-research-reaction-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      let executions = 0;
+      const order: string[] = [];
+      const replies: string[] = [];
+      const runtime = createAgentRuntime({
+        agent: createPiAgent({
+          provider: 'openai',
+          apiKey: 'fixture-key',
+          sessionRoot: join(directory, 'sessions'),
+          createSession: async (options) => {
+            const result = await createAgentSession(options);
+            result.session.agent.streamFunction = () => {
+              const first = executions++ === 0;
+              const calls: AssistantMessage['content'] = [
+                ...(withReaction
+                  ? [
+                      {
+                        type: 'toolCall' as const,
+                        id: 'reaction',
+                        name: 'react_to_message',
+                        arguments: { messageId: randomUUID(), reaction: '👀' },
+                      },
+                    ]
+                  : []),
+                {
+                  type: 'toolCall',
+                  id: 'task',
+                  name: 'task',
+                  arguments: {
+                    action: 'start',
+                    title: 'Research synthetic club',
+                    doneWhen: 'A checked research summary is delivered',
+                    now: 'Checking sources',
+                  },
+                },
+              ];
+              const message = fauxAssistantMessage(
+                first ? calls : 'The task will report its checked result.',
+                { stopReason: first ? 'toolUse' : 'stop' },
+              );
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: 'start', partial: message });
+              if (first && withReaction)
+                stream.push({
+                  type: 'toolcall_end',
+                  contentIndex: 0,
+                  toolCall: calls[0] as Extract<
+                    AssistantMessage['content'][number],
+                    { type: 'toolCall' }
+                  >,
+                  partial: message,
+                });
+              stream.push({ type: 'done', reason: first ? 'toolUse' : 'stop', message });
+              return stream;
+            };
+            return result;
+          },
+        }),
+        computer: fakeComputer(),
+        workspace: fakeWorkspace(),
+      });
+      t.after(() => runtime.dispose());
+      const result = await runtime.runTurn({
+        ...context(directory),
+        channel: 'imessage:fixture',
+        turnId: randomUUID(),
+        prompt: 'Research this synthetic club.',
+        reply: async (text) => {
+          replies.push(text);
+          return undefined;
+        },
+        reactToMessage: async () => {
+          await new Promise((resolve) => globalThis.setTimeout(resolve, 10));
+          order.push('reaction');
+          return { status: 'updated' };
+        },
+        task: async () => {
+          order.push('task');
+          return {
+            id: randomUUID(),
+            messageId: withReaction ? null : randomUUID(),
+            status: 'running',
+          };
+        },
+      });
+      assert.equal(result.status, 'succeeded');
+      assert.deepEqual(order, withReaction ? ['reaction', 'task'] : ['task']);
+      assert.deepEqual(replies, []);
+      requestCounts.push(executions);
+    });
+  assert.equal(requestCounts[1], requestCounts[0]);
+  t.diagnostic(
+    JSON.stringify({ withoutReaction: requestCounts[0], withReaction: requestCounts[1] }),
+  );
 });
 
 test('subscription exhaustion dispatches once and never selects a paid curator fallback', async (t) => {

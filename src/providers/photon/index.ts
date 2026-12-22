@@ -1,7 +1,7 @@
 import { isMessageReaction } from '../../shared/emoji.ts';
 import { channelTiming } from '../../ports/failure-log.ts';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { iMessageAdapter, iMessageFormatConverter } from '@photon-ai/chat-adapter-imessage';
+import { iMessageAdapter } from '@photon-ai/chat-adapter-imessage';
 import {
   NotFoundError,
   type Message,
@@ -19,6 +19,7 @@ import {
 } from '../../ports/messaging.ts';
 import { createPhotonClient, photonCall, type PhotonClientOptions } from './client.ts';
 import { photonAccount, photonHandle, readPhotonConfiguration } from './config.ts';
+import { imessageText } from './format.ts';
 
 const nativeId = z
   .string()
@@ -141,7 +142,6 @@ export function createPhotonTransport(
     webhookSecret: config.webhookSecret,
     logger,
   });
-  const formatter = new iMessageFormatConverter();
   const verified = new WeakMap<InboundMessage, Promise<Message>>();
   let closed = false;
   function chat(threadId: string) {
@@ -465,7 +465,7 @@ export function createPhotonTransport(
       );
     },
     canDeliverLiteral({ text, literal }) {
-      return formatter.fromMarkdown(text).includes(literal);
+      return imessageText(text).includes(literal);
     },
     async post(input) {
       const target = active(input);
@@ -478,9 +478,7 @@ export function createPhotonTransport(
             input.replyToMessageId!,
           ),
         );
-      const parts = splitChannelText(formatter.fromMarkdown(input.text)).filter((part) =>
-        part.trim(),
-      );
+      const parts = splitChannelText(imessageText(input.text)).filter((part) => part.trim());
       const ids: string[] = [];
       const deliveryKey = input.idempotencyKey ?? randomUUID();
       const send = async (

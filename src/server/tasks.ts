@@ -736,26 +736,42 @@ export function createTasks(options: {
             ).rows[0]
           : undefined;
       const startMessage = request.message ?? request.now ?? request.title;
-      const messageId = current.proactive
-        ? null
-        : prior && resemblesTaskAcknowledgement(prior.text, startMessage, priorHandoff)
-          ? prior.id
-          : await insertAssistantMessage(
-              client,
-              turn,
-              startMessage,
-              [],
-              undefined,
-              sourceMessageId &&
-                (
-                  await client.query(
-                    `SELECT 1 FROM messages WHERE owner_id=$1 AND thread_id=$2 AND turn_id=$3 AND role='user' AND id<>$4`,
-                    [ownerId, turn.threadId, turn.turnId, sourceMessageId],
-                  )
-                ).rowCount
-                ? sourceMessageId
-                : undefined,
-            );
+      const reactionAcknowledged =
+        !prior &&
+        request.message === undefined &&
+        current.source === 'user' &&
+        current.channel?.startsWith('imessage:') &&
+        sourceMessageId &&
+        (
+          await client.query(
+            `SELECT 1 FROM messages m WHERE m.id=$1 AND m.owner_id=$2 AND m.thread_id=$3
+             AND m.turn_id=$4 AND m.role='user' AND m.hidden_at IS NULL
+             AND m.assistant_reaction IS NOT NULL AND m.assistant_reaction_status='sent'
+             AND m.assistant_reacted_at >= $5::timestamptz`,
+            [sourceMessageId, ownerId, turn.threadId, turn.turnId, current.created_at],
+          )
+        ).rowCount;
+      const messageId =
+        current.proactive || reactionAcknowledged
+          ? null
+          : prior && resemblesTaskAcknowledgement(prior.text, startMessage, priorHandoff)
+            ? prior.id
+            : await insertAssistantMessage(
+                client,
+                turn,
+                startMessage,
+                [],
+                undefined,
+                sourceMessageId &&
+                  (
+                    await client.query(
+                      `SELECT 1 FROM messages WHERE owner_id=$1 AND thread_id=$2 AND turn_id=$3 AND role='user' AND id<>$4`,
+                      [ownerId, turn.threadId, turn.turnId, sourceMessageId],
+                    )
+                  ).rowCount
+                  ? sourceMessageId
+                  : undefined,
+              );
       const sessionId = independent ? id : current.session_id;
       await client.query(
         `INSERT INTO tasks(id,owner_id,turn_id,session_id,source_message_id,message_id,title,done_when,brief,now_text,steps,waiting_for,next_check,applied_revision,activity_key,model)
