@@ -1549,7 +1549,7 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
 
     def test_changed_code_policy_state_backup_and_permissions_are_rejected(self):
         import image_identity_upgrade as upgrade
-        for changed in ['code', 'policy', 'application', 'marker', 'permissions', 'symlink', 'backup', 'source']:
+        for changed in ['code', 'policy', 'application', 'marker', 'permissions', 'symlink', 'record-symlink', 'backup-symlink', 'backup', 'source']:
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
                 config, state, library, code, writer = self.fixture(Path(directory))
                 if changed == 'code':
@@ -1564,6 +1564,9 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
                     (library / 'engine.py').chmod(0o666)
                 elif changed == 'symlink':
                     value = (library / 'engine.py').read_bytes();(library / 'engine.py').unlink();writer(library / 'other.py', value);(library / 'engine.py').symlink_to(library / 'other.py')
+                elif changed in ['record-symlink', 'backup-symlink']:
+                    outside = root / 'outside';writer(outside, b'synthetic-must-not-overwrite')
+                    (state / ('image-identity-upgrade.json' if changed == 'record-symlink' else 'image-identity-before.json')).symlink_to(outside)
                 elif changed in ['backup', 'source']:
                     upgrade.upgrade(config, state, library, code, REVISION, writer)
                     if changed == 'backup':
@@ -1628,5 +1631,26 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
                 before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()] if path.is_file()}
                 with self.assertRaises(RuntimeError):
                     upgrade.validate_source(json.loads(config.read_bytes()), source, library)
+                for path, value in before.items():
+                    self.assertEqual(path.read_bytes(), value)
+
+
+    def test_interrupted_restoration_resumes_without_changing_application_state(self):
+        import image_identity_upgrade as upgrade
+        for failure in range(1, 7):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                config, state, library, code, writer = self.fixture(Path(directory))
+                before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()]}
+                upgrade.upgrade(config, state, library, code, REVISION, writer)
+                calls = 0
+                def interrupted(path, value, mode=0o600):
+                    nonlocal calls
+                    writer(path, value, mode)
+                    calls += 1
+                    if calls == failure:
+                        raise OSError('synthetic-restoration-interruption')
+                with self.assertRaises(OSError):
+                    upgrade.upgrade(config, state, library, code, REVISION, interrupted, restore=True)
+                upgrade.upgrade(config, state, library, code, REVISION, writer, restore=True)
                 for path, value in before.items():
                     self.assertEqual(path.read_bytes(), value)
