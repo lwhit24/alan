@@ -115,11 +115,15 @@ def upgrade(config, state, library, code, revision, writer, restore=False):
     target_policy = original['policy'] if restore else expected
     target_code = old_code if restore else code
     if policy != target_policy or current_code != target_code or marker_path.read_bytes() != original_marker:
-        writer(marker_path, {**marker, 'ready': False})
+        fenced = {**marker, 'ready': False}
+        writer(marker_path, fenced)
+        trusted(marker_path, private=True)
+        require(json.loads(marker_path.read_bytes()) == fenced, 'fence_readback')
         for path, file in files.items():
             writer(file, target_code[path], modes[path])
         writer(config, target_policy)
-        require(all(file.read_bytes() == target_code[path] for path, file in files.items()) and json.loads(config.read_bytes()) == target_policy, 'code_readback')
+        trusted(config, private=True)
+        require(all(file.read_bytes() == target_code[path] and stat.S_IMODE(file.stat().st_mode) == modes[path] for path, file in files.items()) and json.loads(config.read_bytes()) == target_policy, 'code_readback')
         writer(marker_path, original_marker)
     require(all(file.read_bytes() == target_code[path] and stat.S_IMODE(file.stat().st_mode) == modes[path] for path, file in files.items()) and json.loads(config.read_bytes()) == target_policy and marker_path.read_bytes() == original_marker, 'readback')
     saved['stage'] = 'restored' if restore else 'complete'
