@@ -1565,7 +1565,7 @@ class ImageIdentityUpgradeTests(unittest.TestCase):
                 elif changed == 'symlink':
                     value = (library / 'engine.py').read_bytes();(library / 'engine.py').unlink();writer(library / 'other.py', value);(library / 'engine.py').symlink_to(library / 'other.py')
                 elif changed in ['record-symlink', 'backup-symlink']:
-                    outside = root / 'outside';writer(outside, b'synthetic-must-not-overwrite')
+                    outside = Path(directory) / 'outside';writer(outside, b'synthetic-must-not-overwrite')
                     (state / ('image-identity-upgrade.json' if changed == 'record-symlink' else 'image-identity-before.json')).symlink_to(outside)
                 elif changed in ['backup', 'source']:
                     upgrade.upgrade(config, state, library, code, REVISION, writer)
