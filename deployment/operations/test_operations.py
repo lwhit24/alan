@@ -173,12 +173,27 @@ class CryptoTests(unittest.TestCase):
                 dispatcher.execute({'request': REQUEST, 'token': self.token(claims()), 'github_token': 'synthetic'}, POLICY, Path(directory), network=api, keys=self.keys)
 
 
-def package(root, *, tag=None, path='layer.tar', schema='none'):
+def package(root, *, tag=None, path='layer.tar', schema='none', indexed=False):
     config = canonical({'os': 'linux', 'architecture': 'amd64', 'config': {'User': 'node', 'Labels': {'org.opencontainers.image.revision': REVISION}}})
     config_name = digest(config) + '.json'
     manifest = [{'RepoTags': [tag or 'nod-server:' + REVISION], 'Config': config_name, 'Layers': [path]}]
+    entries = [(config_name, config), ('manifest.json', canonical(manifest)), (path, b'synthetic-layer')]
+    if indexed:
+        image = canonical({'schemaVersion': 2, 'config': {'digest': 'sha256:' + digest(config)}})
+        image_digest = digest(image)
+        entries.append(('blobs/sha256/' + image_digest, image))
+        target = 'sha256:' + image_digest
+        if indexed == 'mixed':
+            other = canonical({'schemaVersion': 2, 'config': {'digest': 'sha256:' + 'f' * 64}})
+            entries.append(('blobs/sha256/' + digest(other), other))
+            parent = canonical({'manifests': [{'digest': target}, {'digest': 'sha256:' + digest(other)}]})
+            target = 'sha256:' + digest(parent)
+            entries.append(('blobs/sha256/' + digest(parent), parent))
+        if indexed == 'tampered':
+            entries[-1] = (entries[-1][0], image + b' ')
+        entries.append(('index.json', canonical({'manifests': [{'digest': target, 'annotations': {'io.containerd.image.name': 'docker.io/library/' + manifest[0]['RepoTags'][0]}}]})))
     with tarfile.open(root / 'images.tar.gz', 'w:gz') as archive:
-        for name, content in [(config_name, config), ('manifest.json', canonical(manifest)), (path, b'synthetic-layer')]:
+        for name, content in entries:
             info = tarfile.TarInfo(name)
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
@@ -205,6 +220,45 @@ class ArtifactTests(unittest.TestCase):
                 destination.mkdir()
                 with self.assertRaises(Refused):
                     read_release(root / 'artifact.zip', destination, REVISION)
+
+    def test_only_archive_proven_configurations_and_descriptors_are_loadable(self):
+        from engine import loaded_image
+        for indexed in [False, True, 'mixed']:
+            with self.subTest(indexed=indexed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                release = package(root, indexed=indexed)
+                destination = root / 'verified'
+                destination.mkdir()
+                identities = {}
+                self.assertEqual(read_release(root / 'artifact.zip', destination, REVISION, identities), release)
+                expected = release['images']['server']
+                actual = {'Id': expected, 'Os': 'linux', 'Architecture': 'amd64'}
+                self.assertEqual(loaded_image(actual, identities['server']), expected)
+                unknown = {**actual, 'Id': 'sha256:' + 'e' * 64, 'Descriptor': {'digest': expected}}
+                with self.assertRaises(Refused):
+                    loaded_image(unknown, identities['server'])
+                for field, value in [('Os', 'windows'), ('Architecture', 'arm64')]:
+                    with self.assertRaises(Refused):
+                        loaded_image({**actual, field: value}, identities['server'])
+                if indexed:
+                    with tarfile.open(destination / 'images.tar.gz', 'r:gz') as archive:
+                        target = json.load(archive.extractfile('index.json'))['manifests'][0]['digest']
+                    if indexed == 'mixed':
+                        with self.assertRaises(Refused):
+                            loaded_image({**actual, 'Id': target}, identities['server'])
+                    else:
+                        self.assertEqual(loaded_image({**actual, 'Id': target}, identities['server']), target)
+
+    def test_tampered_descriptor_is_rejected_before_proof_is_returned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package(root, indexed='tampered')
+            destination = root / 'verified'
+            destination.mkdir()
+            identities = {}
+            with self.assertRaises(Refused):
+                read_release(root / 'artifact.zip', destination, REVISION, identities)
+            self.assertEqual(identities, {})
 
     def test_corrupt_or_extra_release_member(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -296,7 +350,7 @@ class EngineFixture(Engine):
                 manifest = json.load(archive.extractfile('manifest.json'))
                 for value in manifest:
                     service = value['RepoTags'][0].split(':')[0].removeprefix('nod-')
-                    self.loaded_images[service] = 'sha256:' + digest(archive.extractfile(value['Config']).read())
+                    self.loaded_images[service] = json.load(archive.extractfile('index.json'))['manifests'][0]['digest'] if self.failure == 'containerd' else 'sha256:' + digest(archive.extractfile(value['Config']).read())
             return b''
         if argv[:3] == ('docker', 'image', 'tag'):
             service = argv[-1].split(':')[0].removeprefix('nod-')
@@ -367,22 +421,23 @@ class DeploymentTests(unittest.TestCase):
                     self.assertEqual(engine.revision, BASE)
 
     def test_deployment_then_controlled_rollback_preserves_database(self):
-        temporary, root, engine = self.snapshot_fixture()
-        with temporary:
-            source = root / 'source'
-            source.mkdir()
-            release = package(source)
-            with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()):
-                result = engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
-            self.assertTrue(result['configuration_preserved'])
-            self.assertTrue(result['volumes_preserved'])
-            self.assertTrue(result['snapshot_verified'])
-            self.assertEqual(engine.revision, REVISION)
-            rollback = {**REQUEST, 'run_id': 15, 'operation': 'rollback', 'intent': 'rollback', 'revision': BASE, 'expected_current': REVISION}
-            result = engine.operate(rollback, root / 'releases' / 'two', None)
-            self.assertEqual(result['revision'], BASE)
-            self.assertFalse(any('pg_restore' in command and '--list' not in command and '--file=/dev/null' not in command for command in engine.calls))
-            self.assertFalse(any('DROP' in str(command) or '--volumes' in command for command in engine.calls))
+        for store in [None, 'containerd']:
+            temporary, root, engine = self.snapshot_fixture(store)
+            with temporary:
+                source = root / 'source'
+                source.mkdir()
+                release = package(source, indexed=store == 'containerd')
+                with patch('engine.shutil.disk_usage', return_value=type('Disk', (), {'free': 20 * 1024**3})()):
+                    result = engine.operate(REQUEST, root / 'releases' / 'one', FixtureArtifact(source / 'artifact.zip'))
+                self.assertTrue(result['configuration_preserved'])
+                self.assertTrue(result['volumes_preserved'])
+                self.assertTrue(result['snapshot_verified'])
+                self.assertEqual(engine.revision, REVISION)
+                rollback = {**REQUEST, 'run_id': 15, 'operation': 'rollback', 'intent': 'rollback', 'revision': BASE, 'expected_current': REVISION}
+                result = engine.operate(rollback, root / 'releases' / 'two', None)
+                self.assertEqual(result['revision'], BASE)
+                self.assertFalse(any('pg_restore' in command and '--list' not in command and '--file=/dev/null' not in command for command in engine.calls))
+                self.assertFalse(any('DROP' in str(command) or '--volumes' in command for command in engine.calls))
 
     def test_privacy_filtered_diagnostics_and_counter_records(self):
         temporary, root, engine = self.snapshot_fixture()
@@ -1424,3 +1479,180 @@ class ImmutableSubjectUpgradeTests(unittest.TestCase):
                     self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
                     with self.assertRaises(Refused):
                         installation_ready(state, json.loads(config.read_bytes()))
+
+
+class ImageIdentityUpgradeTests(unittest.TestCase):
+    def fixture(self, root):
+        import image_identity_upgrade as upgrade
+        from bootstrap import write_private
+        state = root / 'state'
+        state.mkdir(mode=0o700)
+        library = root / 'library'
+        library.mkdir(mode=0o700)
+        for name in ['engine', 'release']:
+            data = (Path(__file__).parent / ('fixtures/' + name + '-image-v1.py.fixture')).read_bytes()
+            write_private(library / (name + '.py'), data, 0o644)
+        source = Path(__file__).parents[2]
+        config = root / 'policy.json'
+        policy = {'repository': 'lwhit24/alan', 'repository_id': 1485124314, 'owner_id': 167648926, 'controller_revision': upgrade.CONTROLLER, 'entry_sha256': digest((source / '.github/workflows/operations.yml').read_bytes()), 'control_files': {}, 'release_files': {path: pins[0] for path, pins in upgrade.PINS.items()}, 'preserved': {'private-configuration': 'synthetic-secret'}}
+        write_private(config, policy)
+        write_private(state / 'bootstrap.json', {'ready': True, 'controller_revision': upgrade.CONTROLLER, 'source_revision': '51973edd2e0f4cd39de2ee78a4c368d11a765034'})
+        write_private(state / 'current.json', {'revision': upgrade.BASELINE})
+        write_private(state / 'tailscaled.state', b'synthetic-private-device-identity')
+        code = {path: (source / path).read_bytes() for path in upgrade.PINS if path.startswith('deployment/')}
+        return config, state, library, code, write_private
+
+    def test_exact_upgrade_idempotence_and_restore_preserve_application_and_identity(self):
+        import image_identity_upgrade as upgrade
+        with tempfile.TemporaryDirectory() as directory:
+            config, state, library, code, writer = self.fixture(Path(directory))
+            before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()]}
+            for attempt in range(2):
+                result = upgrade.upgrade(config, state, library, code, REVISION, writer)
+                self.assertFalse(result['application_updated'])
+                self.assertEqual(result['controller_revision'], upgrade.CONTROLLER)
+            policy = json.loads(config.read_bytes())
+            self.assertEqual(policy['preserved'], json.loads(before[config])['preserved'])
+            self.assertEqual(policy['control_files'], json.loads(before[config])['control_files'])
+            self.assertEqual(policy['release_files'], {path: pins[1] for path, pins in upgrade.PINS.items()})
+            for path in [state / 'bootstrap.json', state / 'current.json', state / 'tailscaled.state']:
+                self.assertEqual(path.read_bytes(), before[path])
+            upgrade.validate_source(policy, Path(__file__).parents[2], library)
+            for attempt in range(2):
+                upgrade.upgrade(config, state, library, code, REVISION, writer, restore=True)
+            for path, value in before.items():
+                self.assertEqual(path.read_bytes(), value)
+
+    def test_failure_after_every_write_resumes_or_restores_with_dispatch_fenced(self):
+        import image_identity_upgrade as upgrade
+        for restore in [False, True]:
+            for failure in range(1, 9):
+                with self.subTest(restore=restore, failure=failure), tempfile.TemporaryDirectory() as directory:
+                    config, state, library, code, writer = self.fixture(Path(directory))
+                    before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()]}
+                    calls = 0
+                    def interrupted(path, value, mode=0o600):
+                        nonlocal calls
+                        writer(path, value, mode)
+                        calls += 1
+                        if calls == failure:
+                            raise OSError('synthetic-interruption')
+                    with self.assertRaises(OSError):
+                        upgrade.upgrade(config, state, library, code, REVISION, interrupted)
+                    if failure in range(3, 7):
+                        self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+                    upgrade.upgrade(config, state, library, code, REVISION, writer, restore=restore)
+                    self.assertTrue(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+                    if restore:
+                        for path, value in before.items():
+                            self.assertEqual(path.read_bytes(), value)
+
+    def test_changed_code_policy_state_backup_and_permissions_are_rejected(self):
+        import image_identity_upgrade as upgrade
+        for changed in ['code', 'policy', 'application', 'marker', 'permissions', 'symlink', 'record-symlink', 'backup-symlink', 'backup', 'source']:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                config, state, library, code, writer = self.fixture(Path(directory))
+                if changed == 'code':
+                    code = {**code, 'deployment/operations/engine.py': b'unapproved'}
+                elif changed == 'policy':
+                    value = json.loads(config.read_bytes());value['owner_id'] = 1;writer(config, value)
+                elif changed == 'application':
+                    writer(state / 'current.json', {'revision': REVISION})
+                elif changed == 'marker':
+                    writer(state / 'bootstrap.json', {'ready': False, 'controller_revision': upgrade.CONTROLLER})
+                elif changed == 'permissions':
+                    (library / 'engine.py').chmod(0o666)
+                elif changed == 'symlink':
+                    value = (library / 'engine.py').read_bytes();(library / 'engine.py').unlink();writer(library / 'other.py', value);(library / 'engine.py').symlink_to(library / 'other.py')
+                elif changed in ['record-symlink', 'backup-symlink']:
+                    outside = Path(directory) / 'outside';writer(outside, b'synthetic-must-not-overwrite')
+                    (state / ('image-identity-upgrade.json' if changed == 'record-symlink' else 'image-identity-before.json')).symlink_to(outside)
+                elif changed in ['backup', 'source']:
+                    upgrade.upgrade(config, state, library, code, REVISION, writer)
+                    if changed == 'backup':
+                        value = json.loads((state / 'image-identity-before.json').read_bytes());value['policy']['owner_id'] = 1;writer(state / 'image-identity-before.json', value)
+                before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()] if path.is_file()}
+                with self.assertRaises((RuntimeError, FileNotFoundError)):
+                    upgrade.upgrade(config, state, library, code, 'e' * 40 if changed == 'source' else REVISION, writer)
+                for path, value in before.items():
+                    self.assertEqual(path.read_bytes(), value)
+
+
+    def test_corrupt_readback_and_permissions_never_publish_ready(self):
+        import image_identity_upgrade as upgrade
+        for target in ['fence', 'code', 'mode', 'policy', 'record']:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                config, state, library, code, writer = self.fixture(Path(directory))
+                before = {path: path.read_bytes() for path in [config, *library.iterdir()]}
+                def corrupt(path, value, mode=0o600):
+                    if target == 'fence' and path == state / 'bootstrap.json' and isinstance(value, dict):
+                        value = {**value, 'ready': True}
+                    if target == 'code' and path == library / 'engine.py':
+                        value = b'synthetic-corrupted-code'
+                    if target == 'mode' and path == library / 'engine.py':
+                        mode = 0o666
+                    if target == 'policy' and path == config:
+                        value = {**value, 'owner_id': 1}
+                    if target == 'record' and path == state / 'image-identity-upgrade.json':
+                        value = {**value, 'source_revision': 'e' * 40}
+                    writer(path, value, mode)
+                with self.assertRaisesRegex(RuntimeError, '^image_upgrade_(fence|code|backup)_readback$'):
+                    upgrade.upgrade(config, state, library, code, REVISION, corrupt)
+                if target in ['fence', 'record']:
+                    for path, value in before.items():
+                        self.assertEqual(path.read_bytes(), value)
+                else:
+                    self.assertFalse(json.loads((state / 'bootstrap.json').read_bytes())['ready'])
+
+
+    def test_unprivileged_upgrade_stops_before_filesystem_or_network_access(self):
+        import image_identity_upgrade as upgrade
+        with patch.object(upgrade.os, 'getuid', return_value=1001), patch.object(upgrade, 'trusted', side_effect=AssertionError('filesystem must not be reached')):
+            with self.assertRaisesRegex(RuntimeError, '^image_upgrade_root_required$'):
+                upgrade.main(None)
+
+    def test_source_and_unrelated_installed_changes_are_rejected_without_writes(self):
+        import image_identity_upgrade as upgrade
+        import shutil
+        for changed in ['entry', 'workflow', 'installed', 'symlink']:
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config, state, library, code, writer = self.fixture(root)
+                source = root / 'source'
+                for path in [*upgrade.PINS, '.github/workflows/operations.yml']:
+                    target = source / path;target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(Path(__file__).parents[2] / path, target)
+                if changed == 'entry':
+                    (source / '.github/workflows/operations.yml').write_bytes(b'unapproved-caller')
+                elif changed == 'workflow':
+                    (source / '.github/workflows/operations-validation.yml').write_bytes(b'unapproved-validation')
+                elif changed == 'installed':
+                    (library / 'engine.py').write_bytes(b'unapproved-installed-code')
+                else:
+                    value = (library / 'engine.py').read_bytes();(library / 'engine.py').unlink();writer(library / 'other.py', value);(library / 'engine.py').symlink_to(library / 'other.py')
+                before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()] if path.is_file()}
+                with self.assertRaises(RuntimeError):
+                    upgrade.validate_source(json.loads(config.read_bytes()), source, library)
+                for path, value in before.items():
+                    self.assertEqual(path.read_bytes(), value)
+
+
+    def test_interrupted_restoration_resumes_without_changing_application_state(self):
+        import image_identity_upgrade as upgrade
+        for failure in range(1, 7):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                config, state, library, code, writer = self.fixture(Path(directory))
+                before = {path: path.read_bytes() for path in [config, *state.iterdir(), *library.iterdir()]}
+                upgrade.upgrade(config, state, library, code, REVISION, writer)
+                calls = 0
+                def interrupted(path, value, mode=0o600):
+                    nonlocal calls
+                    writer(path, value, mode)
+                    calls += 1
+                    if calls == failure:
+                        raise OSError('synthetic-restoration-interruption')
+                with self.assertRaises(OSError):
+                    upgrade.upgrade(config, state, library, code, REVISION, interrupted, restore=True)
+                upgrade.upgrade(config, state, library, code, REVISION, writer, restore=True)
+                for path, value in before.items():
+                    self.assertEqual(path.read_bytes(), value)

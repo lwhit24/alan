@@ -42,7 +42,7 @@ def sha_file(path):
     return value.hexdigest()
 
 
-def read_release(archive, destination, revision):
+def read_release(archive, destination, revision, identities=None):
     with zipfile.ZipFile(archive) as package:
         require(len(package.infolist()) == 2 and set(package.namelist()) == {'release.json', 'images.tar.gz'}, 'release_members')
         require(all(not item.flag_bits & 1 and item.file_size <= 7 * 1024**3 for item in package.infolist()), 'release_size')
@@ -59,8 +59,16 @@ def read_release(archive, destination, revision):
         with package.open('images.tar.gz') as source, (destination / 'images.tar.gz').open('xb') as target:
             shutil.copyfileobj(source, target, 1024 * 1024)
     require(sha_file(destination / 'images.tar.gz') == release['images_sha256'], 'image_archive_checksum')
-    expected = {f'nod-{service}:{revision}': identity for service, identity in release['images'].items()}
-    with tarfile.open(destination / 'images.tar.gz', 'r:gz') as images:
+    verified = image_identities(destination / 'images.tar.gz', revision, release['images'])
+    if identities is not None:
+        identities.update(verified)
+    return release
+
+
+def image_identities(path, revision, requested):
+    expected = {f'nod-{service}:{revision}': identity for service, identity in requested.items()}
+    verified = {}
+    with tarfile.open(path, 'r:gz') as images:
         names = set()
         for member in images:
             require(not member.name.startswith('/') and '..' not in Path(member.name).parts and (member.isfile() or member.isdir()), 'image_archive_path')
@@ -81,7 +89,10 @@ def read_release(archive, destination, revision):
             config = images.getmember(image['Config'])
             require(config.isfile() and config.size <= 1024 * 1024, 'image_config')
             content = images.extractfile(config).read()
-            require('sha256:' + digest(content) == expected[tag], 'image_config_checksum')
+            config_id = 'sha256:' + digest(content)
+            require(expected[tag] is None or config_id == expected[tag], 'image_config_checksum')
+            expected[tag] = config_id
+            verified[tag.removeprefix('nod-').rsplit(':', 1)[0]] = {'config': config_id, 'ids': {config_id}}
             details = json.loads(content)
             require(details.get('config', {}).get('User') in {'node', '1000', '1000:1000'} and not details.get('config', {}).get('Volumes'), 'image_privilege_boundary')
             require(details.get('os') == 'linux' and details.get('architecture') == 'amd64' and details.get('config', {}).get('Labels', {}).get('org.opencontainers.image.revision') == revision, 'image_platform_revision')
@@ -90,20 +101,34 @@ def read_release(archive, destination, revision):
             index = json.load(images.extractfile('index.json'))
             require(len(index['manifests']) == len(expected), 'image_index_count')
             observed_index = set()
-            def contains(checksum, config, depth=0):
+            def contains(checksum, config, accepted, depth=0):
                 require(depth <= 8 and re.fullmatch('sha256:[a-f0-9]{64}', checksum), 'image_index_depth')
                 path = 'blobs/sha256/' + checksum[7:]
                 require(path in names and images.getmember(path).size <= 1024 * 1024, 'image_index_blob')
                 content = images.extractfile(path).read()
                 require('sha256:' + digest(content) == checksum, 'image_index_checksum')
                 value = json.loads(content)
-                return value.get('config', {}).get('digest') == config or any(contains(child['digest'], config, depth + 1) for child in value.get('manifests', []))
+                if 'config' in value:
+                    matched = value['config'].get('digest') == config
+                    if matched:
+                        accepted.add(checksum)
+                    return matched
+                children = [contains(child['digest'], config, accepted, depth + 1) for child in value.get('manifests', [])]
+                if children and all(children):
+                    accepted.add(checksum)
+                return any(children)
             for target in index['manifests']:
                 reference = target.get('annotations', {}).get('io.containerd.image.name', '').removeprefix('docker.io/library/')
                 require(reference in expected and reference not in observed_index, 'image_index_reference')
                 observed_index.add(reference)
-                require(contains(target['digest'], expected[reference]), 'image_index_config')
-    return release
+                require(contains(target['digest'], expected[reference], verified[reference.removeprefix('nod-').rsplit(':', 1)[0]]['ids']), 'image_index_config')
+    return verified
+
+
+def loaded_image(actual, verified):
+    require(actual.get('Id') in verified['ids'], 'loaded_image_identity')
+    require(actual.get('Os') == 'linux' and actual.get('Architecture') == 'amd64', 'loaded_image_platform')
+    return actual['Id']
 
 
 def compatible_schema(before, after):
@@ -350,7 +375,7 @@ class Engine:
             return {'ok': True, 'revision': current['revision'], 'window_minutes': 10, 'event_counts': totals, 'timings': timings}
         before = self.preflight(require_health=operation == 'verify')
         if operation in {'preflight', 'verify'}:
-            return {'ok': True, 'revision': before['revision'], 'healthy': all(item['running'] and item['health'] in {'healthy', 'none'} for item in before['containers'].values())}
+            return {'ok': True, 'revision': before['revision'], 'healthy': all(item['running'] and item['health'] in {'healthy', 'none'} for item in before['containers'].values()), 'image_identity_contract': 2}
         require(request['expected_current'] == before['revision'], 'stale_production_revision')
         require(all(info['running'] and info['health'] in {'healthy', 'none'} for service, info in before['containers'].items() if service != 'server'), 'runtime_health')
         self.quiet()
@@ -368,7 +393,8 @@ class Engine:
             require(shutil.disk_usage(directory).free >= 12 * 1024**3, 'free_space')
             self.stage = 'artifact'
             github.artifact(request['artifact_id'], directory / 'release.zip', request['artifact_sha256'])
-            release = read_release(directory / 'release.zip', directory, request['revision'])
+            identities = {}
+            release = read_release(directory / 'release.zip', directory, request['revision'], identities)
             require(release['layout'] == self.policy['layout'], 'project_layout_changed')
             require(release['runtime_fingerprint'] == before['current']['runtime_fingerprint'] or set(release['images']) == {'server', 'browser', 'workspace'}, 'runtime_artifacts_required')
             self.call('git', '-c', 'core.hooksPath=/dev/null', '-C', str(self.active), 'fetch', '--no-tags', 'https://github.com/' + self.policy['repository'] + '.git', request['revision'])
@@ -379,10 +405,10 @@ class Engine:
                 require(re.fullmatch(r'100644 blob [a-f0-9]{40}\t' + re.escape(path) + r'\n', entry), 'candidate_layout_mode')
                 require(digest(self.call('git', '-C', str(self.active), 'show', request['revision'] + ':' + path)) == expected, 'candidate_layout_changed')
             self.call('docker', 'image', 'load', '--input', str(directory / 'images.tar.gz'), timeout=1200)
-            images = release['images']
-            for service, image in images.items():
+            images = {}
+            for service in release['images']:
                 actual = json.loads(self.call('docker', 'image', 'inspect', f"nod-{service}:{request['revision']}"))[0]
-                require(actual['Id'] == image and actual['Os'] == 'linux' and actual['Architecture'] == 'amd64', 'loaded_image_identity')
+                images[service] = loaded_image(actual, identities[service])
         snapshot_directory = self.root / 'snapshots' / str(request['run_id'])
         backup = None
         try:
