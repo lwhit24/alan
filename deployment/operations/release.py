@@ -5,7 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from engine import LAYOUT, RUNTIME, sha_file
+from engine import LAYOUT, RUNTIME, sha_file, image_identities
 from protocol import canonical, digest, require
 
 
@@ -22,20 +22,19 @@ def build_manifest(revision, previous, output):
     require(git('merge-base', '--is-ancestor', previous, revision) == b'', 'release_ancestry')
     output.mkdir(parents=True, exist_ok=False)
     services = ['server'] if fingerprint(previous) == fingerprint(revision) else ['server', 'browser', 'workspace']
-    images = {}
     references = []
     for service in services:
         reference = f'nod-{service}:{revision}'
         value = json.loads(subprocess.check_output(['docker', 'image', 'inspect', reference]))[0]
         require(value['Os'] == 'linux' and value['Architecture'] == 'amd64' and value['Config']['Labels']['org.opencontainers.image.revision'] == revision, 'release_image')
-        images[service] = value['Id']
         references.append(reference)
     with (output / 'images.tar.gz').open('xb') as archive:
-        process = subprocess.Popen(['docker', 'image', 'save', *references], stdout=subprocess.PIPE)
-        with gzip.GzipFile(fileobj=archive, mode='wb', compresslevel=1, mtime=0) as zipped:
-            while chunk := process.stdout.read(1024 * 1024):
-                zipped.write(chunk)
-        require(process.wait() == 0, 'image_export')
+        with subprocess.Popen(['docker', 'image', 'save', *references], stdout=subprocess.PIPE) as process:
+            with gzip.GzipFile(fileobj=archive, mode='wb', compresslevel=1, mtime=0) as zipped:
+                while chunk := process.stdout.read(1024 * 1024):
+                    zipped.write(chunk)
+            require(process.wait() == 0, 'image_export')
+    images = {service: identity['config'] for service, identity in image_identities(output / 'images.tar.gz', revision, {service: None for service in services}).items()}
     policy = json.loads(Path('deployment/operations/release-policy.json').read_bytes())
     require(set(policy) == {'schema'} and policy['schema'] in {'none', 'additive'}, 'schema_policy')
     release = {'version': 1, 'revision': revision, 'images': images, 'images_sha256': sha_file(output / 'images.tar.gz'), 'layout': {path: sha_file(Path(path)) for path in LAYOUT}, 'runtime_fingerprint': fingerprint(revision), 'schema': policy['schema']}

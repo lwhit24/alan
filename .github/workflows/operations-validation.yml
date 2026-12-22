@@ -88,6 +88,30 @@ jobs:
           NOD_TEST_OPS_IMAGE_ARCHIVE: ${{ runner.temp }}/alan-image-identity
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -k RealImageTests -v
+      - name: Export and verify a native containerd-store fixture
+        env:
+          NOD_TEST_OPS_DOCKER: '1'
+          NOD_TEST_OPS_STORE: containerd-producer
+          NOD_TEST_OPS_IMAGE_ARCHIVE: ${{ runner.temp }}/alan-containerd-identity
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -k RealImageTests -v
+      - name: Restore the isolated classic test store
+        env:
+          IMAGE_TEST_ROOT: ${{ runner.temp }}/alan-classic-store
+        run: |
+          sudo systemctl stop docker.service docker.socket
+          python3 - <<'PYCONFIG' | sudo tee /etc/docker/daemon.json >/dev/null
+          import json, os
+          print(json.dumps({'data-root': os.environ['IMAGE_TEST_ROOT'], 'features': {'containerd-snapshotter': False}}))
+          PYCONFIG
+          sudo systemctl start docker.service
+      - name: Verify the containerd-produced archive on the classic store
+        env:
+          NOD_TEST_OPS_DOCKER: '1'
+          NOD_TEST_OPS_STORE: classic-consumer
+          NOD_TEST_OPS_IMAGE_ARCHIVE: ${{ runner.temp }}/alan-containerd-identity
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s deployment/operations -p test_disposable.py -k RealImageTests -v
   plan-evidence:
     name: Free-plan capability evidence
     if: github.event.repository.private == false

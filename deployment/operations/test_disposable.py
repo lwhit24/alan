@@ -82,12 +82,9 @@ class RealSnapshotTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('NOD_TEST_OPS_DOCKER') == '1', 'requires disposable Docker fixture')
 class RealImageTests(unittest.TestCase):
     def test_actual_docker_archive_identity_graph(self):
-        import gzip
-        import tarfile
         import zipfile
-        from contextlib import nullcontext
-        from engine import LAYOUT, read_release, sha_file
-        from protocol import canonical, digest
+        from contextlib import nullcontext, chdir
+        from engine import LAYOUT, read_release, loaded_image
         execute = lambda argv, **kwargs: subprocess.run(argv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs).stdout
         retained = os.environ.get('NOD_TEST_OPS_IMAGE_ARCHIVE')
         temporary = nullcontext(retained) if retained else tempfile.TemporaryDirectory(prefix='alan-oci-fixture-')
@@ -95,21 +92,27 @@ class RealImageTests(unittest.TestCase):
             root = Path(directory)
             root.mkdir(parents=True, exist_ok=True)
             if not (root / 'artifact.zip').exists():
-                revision = uuid.uuid4().hex + '12345678'
+                (root / 'probe').write_text(uuid.uuid4().hex)
+                for path in LAYOUT:
+                    target = root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text('synthetic-layout')
+                (root / 'deployment/operations').mkdir(parents=True)
+                (root / 'deployment/operations/release-policy.json').write_text('{"schema":"none"}')
+                execute(['git', '-C', str(root), 'init', '--quiet'])
+                execute(['git', '-C', str(root), 'add', '.'])
+                execute(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Synthetic Fixture', '-c', 'user.email=fixture@example.invalid', '-C', str(root), 'commit', '--quiet', '-m', 'Synthetic image fixture'])
+                revision = execute(['git', '-C', str(root), 'rev-parse', 'HEAD']).decode().strip()
                 reference = 'nod-server:' + revision
                 (root / 'Dockerfile').write_text('FROM scratch\nLABEL org.opencontainers.image.revision=' + revision + '\nUSER 1000\nCOPY probe /probe\n')
-                (root / 'probe').write_bytes(b'synthetic-image')
                 try:
                     execute(['docker', 'build', '--platform', 'linux/amd64', '-t', reference, str(root)])
-                    content = execute(['docker', 'image', 'save', reference])
-                    (root / 'images.tar.gz').write_bytes(gzip.compress(content, mtime=0))
-                    with tarfile.open(root / 'images.tar.gz', 'r:gz') as images:
-                        manifest = json.load(images.extractfile('manifest.json'))[0]
-                        identity = 'sha256:' + digest(images.extractfile(manifest['Config']).read())
-                    release = {'version': 1, 'revision': revision, 'images': {'server': identity}, 'images_sha256': sha_file(root / 'images.tar.gz'), 'layout': {path: 'a' * 64 for path in LAYOUT}, 'runtime_fingerprint': 'b' * 64, 'schema': 'none'}
+                    from release import build_manifest
+                    with chdir(root):
+                        build_manifest(revision, revision, root / 'export')
                     with zipfile.ZipFile(root / 'artifact.zip', 'w') as archive:
-                        archive.writestr('release.json', canonical(release))
-                        archive.write(root / 'images.tar.gz', 'images.tar.gz')
+                        archive.write(root / 'export/release.json', 'release.json')
+                        archive.write(root / 'export/images.tar.gz', 'images.tar.gz')
                     (root / 'revision').write_text(revision)
                 finally:
                     subprocess.run(['docker', 'image', 'rm', reference], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -117,20 +120,23 @@ class RealImageTests(unittest.TestCase):
             reference = 'nod-server:' + revision
             try:
                 with tempfile.TemporaryDirectory(dir=root) as extracted:
-                    release = read_release(root / 'artifact.zip', Path(extracted), revision)
+                    identities = {}
+                    release = read_release(root / 'artifact.zip', Path(extracted), revision, identities)
                     execute(['docker', 'image', 'load', '--input', str(Path(extracted) / 'images.tar.gz')])
                     actual = json.loads(execute(['docker', 'image', 'inspect', reference]))[0]
                     print(json.dumps({'store': os.environ.get('NOD_TEST_OPS_STORE', 'local'), 'config_digest': release['images']['server'], 'loaded_id': actual['Id'], 'descriptor': (actual.get('Descriptor') or {}).get('digest'), 'os': actual['Os'], 'architecture': actual['Architecture']}), flush=True)
                     alias = 'alan-identity-alias:' + revision
-                    tagged = subprocess.run(['docker', 'image', 'tag', release['images']['server'], alias], capture_output=True, check=False)
-                    container = execute(['docker', 'create', '--network', 'none', reference, '/probe']).decode().strip()
+                    native_id = loaded_image(actual, identities['server'])
+                    execute(['docker', 'image', 'tag', native_id, alias])
+                    container = execute(['docker', 'create', '--network', 'none', alias, '/probe']).decode().strip()
                     try:
                         observed = json.loads(execute(['docker', 'inspect', container]))[0]
-                        print(json.dumps({'store': os.environ.get('NOD_TEST_OPS_STORE', 'local'), 'config_digest_tag_supported': tagged.returncode == 0, 'container_image_matches_config': observed['Image'] == release['images']['server'], 'container_image_matches_inspect': observed['Image'] == actual['Id']}), flush=True)
+                        print(json.dumps({'store': os.environ.get('NOD_TEST_OPS_STORE', 'local'), 'verified_identity': native_id == actual['Id'], 'container_image_matches_config': observed['Image'] == release['images']['server'], 'container_image_matches_inspect': observed['Image'] == actual['Id']}), flush=True)
+                        self.assertEqual(observed['Image'], native_id)
                     finally:
                         subprocess.run(['docker', 'rm', container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         subprocess.run(['docker', 'image', 'rm', alias], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    self.assertEqual(actual['Id'], release['images']['server'])
+                    self.assertEqual(native_id, actual['Id'])
                     self.assertEqual(actual['Os'], 'linux')
                     self.assertEqual(actual['Architecture'], 'amd64')
             finally:
