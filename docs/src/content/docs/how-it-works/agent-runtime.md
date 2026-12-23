@@ -23,7 +23,7 @@ Requested summaries and briefings use prose, even when they cover several news i
 
 Recurring-work offers require the owner's expressed interest in ongoing help. A repeated question or a repeatable result alone does not trigger an offer. Concise-answer requests and refusals of recurring work suppress these offers. Existing requested schedules and authorized autonomous work continue normally.
 
-When an answer and a reaction are both ready, the model can call `react_to_message` followed by `send_message` with `intent: "final"` in one response. The final delivery ends the turn without another model request. A reaction call followed by a separately generated answer still needs a continuation. Reactions remain optional; failures and unfinished work can require more requests. Synthetic SDK checks establish that the combined path works, while live dispatch counts establish whether a particular reply used it.
+When an answer and a reaction are both ready, the model can write the answer text alongside `react_to_message` in one response. The adapter skips a continuation only after a successful reaction result and a complete text answer, with no queued follow-up. Unsupported or failed reactions and queued input still need handling. A reaction call followed by a separately generated answer needs another model request. Reactions remain optional. Synthetic SDK checks establish that the combined path works, while live dispatch counts establish whether a particular reply used it.
 
 The prompt requires a search by known references for later resolution or payment evidence, including other threads, before treating work or a balance as open.
 

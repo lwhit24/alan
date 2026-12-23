@@ -610,7 +610,7 @@ export const toolDefinitions = {
   ),
   react_to_message: defineTool(
     'react_to_message',
-    'Optionally set or replace a contextual emoji on an owner message; null removes it. Choose early before work tools; on iMessage it can replace an omitted task-start message. Ordinary chat often needs none. If a text answer is complete, call send_message {intent:"final",text} in this same response, without a continuation. Never approval.',
+    'Optionally set or replace a contextual emoji on an owner message; null removes it. Choose early before work tools; on iMessage it can replace an omitted task-start message. Ordinary chat often needs none. If the answer is complete, write its text alongside this call in the same response, not after a continuation. Do not declare final delivery before knowing the reaction outcome. Never approval.',
     Type.Object({
       messageId: Type.String({ pattern: '^[0-9a-fA-F-]{36}$' }),
       reaction: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
