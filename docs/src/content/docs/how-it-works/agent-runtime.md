@@ -19,6 +19,12 @@ The prompt asks Nod to preserve source titles and identifying context in the vis
 
 The reply policy stays within the requested scope. Status checks, forecasts and causal explanations belong in answers that request them. Optional details need support from the source or the owner's words; partial or filtered results cannot establish that nothing changed. These instructions also apply when Nod resumes an existing conversation.
 
+Requested summaries and briefings use prose, even when they cover several news items. The requested length applies to the whole message, including any card. Current factual claims need dated source pages and a link beside the claim they support. A general homepage or an unrelated article does not establish a specific claim. Unsupported details are omitted or identified as unverified. These are model instructions, not a guarantee that every generated claim is correct.
+
+Recurring-work offers require the owner's expressed interest in ongoing help. A repeated question or a repeatable result alone does not trigger an offer. Concise-answer requests and refusals of recurring work suppress these offers. Existing requested schedules and authorized autonomous work continue normally.
+
+When an answer and a reaction are both ready, the model can call `react_to_message` followed by `send_message` with `intent: "final"` in one response. The final delivery ends the turn without another model request. A reaction call followed by a separately generated answer still needs a continuation. Reactions remain optional; failures and unfinished work can require more requests. Synthetic SDK checks establish that the combined path works, while live dispatch counts establish whether a particular reply used it.
+
 The prompt requires a search by known references for later resolution or payment evidence, including other threads, before treating work or a balance as open.
 
 Email drafts are saved in the matching connected mailbox and thread, including when the owner asks to see them in chat. An explicit request for text only keeps the draft in chat.

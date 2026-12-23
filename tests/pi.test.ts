@@ -446,6 +446,8 @@ test('models and routers complete tool discovery inside the endpoint context', a
           provider,
           requests,
           summaries,
+          dispatchedRequests: bodies.length,
+          rejectedRequests: rejections,
           largestRequestTokens: Math.max(...requestBudgets),
         }),
       );
@@ -15012,6 +15014,69 @@ test('a completed reply and optional reaction share one model execution without 
       assert.equal(result.status, 'succeeded');
       assert.equal(reactions.length, 1);
       assert.equal(executions, queued || !supported ? 2 : 1);
+    });
+});
+
+test('a reaction and explicit final delivery need no model continuation', async (t) => {
+  for (const combined of [false, true])
+    await t.test(String(combined), async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'nod-reaction-final-'));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      let executions = 0;
+      const order: string[] = [];
+      const runtime = createAgentRuntime({
+        agent: createPiAgent({
+          provider: 'openai',
+          apiKey: 'fixture-key',
+          sessionRoot: join(directory, 'sessions'),
+          createSession: async (options) => {
+            const result = await createAgentSession(options);
+            result.session.agent.streamFunction = () => {
+              const first = executions++ === 0;
+              const reaction = {
+                type: 'toolCall' as const,
+                id: 'reaction',
+                name: 'react_to_message',
+                arguments: { messageId: randomUUID(), reaction: '👀' },
+              };
+              const final = {
+                type: 'toolCall' as const,
+                id: 'final',
+                name: 'send_message',
+                arguments: { intent: 'final', text: 'Synthetic complete answer.' },
+              };
+              const message = fauxAssistantMessage(
+                first ? (combined ? [reaction, final] : [reaction]) : [final],
+                { stopReason: 'toolUse' },
+              );
+              const stream = createAssistantMessageEventStream();
+              stream.push({ type: 'start', partial: message });
+              stream.push({ type: 'done', reason: 'toolUse', message });
+              return stream;
+            };
+            return result;
+          },
+        }),
+        computer: fakeComputer(),
+        workspace: fakeWorkspace(),
+      });
+      t.after(() => runtime.dispose());
+      const result = await runtime.runTurn({
+        ...context(directory),
+        turnId: randomUUID(),
+        prompt: 'Synthetic request for an answer with a reaction.',
+        reactToMessage: async () => {
+          order.push('reaction');
+          return { status: 'updated' };
+        },
+        reply: async () => {
+          order.push('reply');
+        },
+      });
+      assert.equal(result.status, 'succeeded');
+      assert.deepEqual(order, ['reaction', 'reply']);
+      assert.equal(executions, combined ? 1 : 2);
+      t.diagnostic(JSON.stringify({ combined, executions }));
     });
 });
 
