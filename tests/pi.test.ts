@@ -446,6 +446,8 @@ test('models and routers complete tool discovery inside the endpoint context', a
           provider,
           requests,
           summaries,
+          dispatchedRequests: bodies.length,
+          rejectedRequests: rejections,
           largestRequestTokens: Math.max(...requestBudgets),
         }),
       );
@@ -14949,12 +14951,14 @@ test('model dispatch accounting includes transport failure and cancellation but 
 });
 
 test('a completed reply and optional reaction share one model execution without dropping queued input', async (t) => {
-  for (const [queued, supported] of [
-    [false, true],
-    [true, true],
-    [false, false],
+  for (const [queued, supported, combined] of [
+    [false, true, false],
+    [false, true, true],
+    [true, true, true],
+    [false, false, true],
+    [false, 'error', true],
   ] as const)
-    await t.test(`${queued}:${supported}`, async () => {
+    await t.test(`${queued}:${supported}:${combined}`, async () => {
       const directory = await mkdtemp(join(tmpdir(), 'nod-reaction-count-'));
       t.after(() => rm(directory, { recursive: true, force: true }));
       let executions = 0;
@@ -14971,7 +14975,9 @@ test('a completed reply and optional reaction share one model execution without 
               const message = fauxAssistantMessage(
                 first
                   ? [
-                      { type: 'text', text: 'Synthetic complete reply.' },
+                      ...(combined
+                        ? [{ type: 'text' as const, text: 'Synthetic complete reply.' }]
+                        : []),
                       {
                         type: 'toolCall',
                         id: 'reaction',
@@ -15001,6 +15007,7 @@ test('a completed reply and optional reaction share one model execution without 
         prompt: 'Synthetic conversation.',
         reactToMessage: async (...args) => {
           reactions.push(args);
+          if (supported === 'error') throw new Error('Synthetic reaction delivery failed.');
           return supported ? { status: 'updated' } : { status: 'skipped', reason: 'unsupported' };
         },
         takeMessages: async () => {
@@ -15011,7 +15018,8 @@ test('a completed reply and optional reaction share one model execution without 
       });
       assert.equal(result.status, 'succeeded');
       assert.equal(reactions.length, 1);
-      assert.equal(executions, queued || !supported ? 2 : 1);
+      assert.equal(executions, !combined || queued || supported !== true ? 2 : 1);
+      t.diagnostic(JSON.stringify({ queued, supported, combined, executions }));
     });
 });
 
