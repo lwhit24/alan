@@ -13,6 +13,8 @@ Milestone 6 covers existing connection validation, authentication, personal data
 
 Milestone 7 requires separate owner approval. Defer advanced memory evaluation, preference learning, proactive assistance, briefings, scheduling improvements, journey monitoring, financial and health insights, infrastructure alerts, Liverpool summaries, and model-efficiency optimisation. Establish source reliability first. Do not add proactive schedules during Milestone 6 validation.
 
+The owner delegates repository development to agents, including pulls, development pushes, pull requests, and merges after required checks and review. `AGENTS.md` records this standing authorization. Branch protections remain enforced. Production deployments, release publication, paid services, credential changes, and sensitive production infrastructure changes still need separate explicit approval.
+
 ## Continuity evidence
 
 Reviewed `AGENTS.md`, architecture, contribution guidance, deployment procedures, and the activation and image-identity incident records. Remote `main` and the clean initial checkout both resolved to `2a882720417f7464040e61b6e149dd006315357f` on 24 December 2026. Created local branch `codex/milestone-six` from that revision; the remote milestone branch did not exist.
