@@ -6,17 +6,18 @@ How Nod works is in the docs site, whose pages live in `docs/src/content/docs` (
 
 ## Rules
 
-- Do not push, deploy or publish without explicit authorization.
+- The owner authorizes agents to manage repository development autonomously: pull and fetch, create branches, edit and test code, commit, push development branches, open and update pull requests, and merge completed changes after required checks and review. No additional owner confirmation is needed for these actions. Follow branch protections and required checks; do not bypass them or force-push main.
+- Production deployments, release publication, paid services, credential changes and sensitive production infrastructure changes still require separate explicit owner authorization.
 - Keep keys, credentials and private user content out of Git, logs, prompts, test fixtures and client configuration.
 - No code comments or JSDoc.
 - Errors state what failed and keep the service's specific reason, status and useful details. Never replace a specific cause with a generic warning or infer a billing problem from a quota or rate limit. Remove secrets before an error is shown or stored.
 - Redact diagnostic reports and the logs behind them before they leave the owner's runtime. Send bounded technical values (fixed choices, counts, versions, error classes, status codes) in place of names, identifiers, paths, URLs and message content, and test that a private value stays out. Redaction is best effort, so the owner reviews a report before it is sent.
 - Prefer deleting to patching ceremony. Fix a class of problem once where it is shared, not one case at a time. Breaking changes are fine; keep the code small.
-- Keep prototypes, internal research, plans, review notes and validation artifacts outside the repository.
+- Keep prototypes, internal research, plans, review notes and validation artifacts outside the repository. Maintain the owner-requested milestone checklist in `docs/`, with bounded operational evidence and no private account data.
 - Use synthetic data and disposable database schemas. Never reset the normal local database, and never call a live model, connected account or real recipient from a test.
 - Analytics follow [Change analytics](docs/src/content/docs/contribute/analytics.md): bounded values and no private content.
 - Documentation lives only in `docs/`. When setup, behaviour or a safety rule changes, update the matching page in the same change and follow [Write docs](docs/src/content/docs/contribute/write-docs.mdx). Don't describe how features work in this file.
-- Desktop releases retain the build, validation, signing and update-safety requirements in [Desktop releases](docs/src/content/docs/contribute/desktop-releases.mdx). Preparing a release does not authorize a merge or publication.
+- Desktop releases retain the build, validation, signing and update-safety requirements in [Desktop releases](docs/src/content/docs/contribute/desktop-releases.mdx). Repository merges follow the development authorization above; release publication requires separate explicit owner authorization.
 
 ## Architecture
 
