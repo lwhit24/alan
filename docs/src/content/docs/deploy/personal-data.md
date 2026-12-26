@@ -1,0 +1,68 @@
+---
+title: Personal data warehouse foundation
+description: Test isolated warehouse permissions and deterministic ingestion before production onboarding.
+---
+
+The repository contains a testable personal data staging foundation. It is not installed on the VPS and does not yet provide financial or health analytics.
+
+## Database permissions
+
+`deployment/personal-data/schema.sql` initialises a new, empty personal PostgreSQL database using `psql` with `ON_ERROR_STOP=1`. It creates non-login capability roles without passwords:
+
+| Role           | Allowed                                                                   | Refused                                                         |
+| -------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `alan_ingest`  | Select, insert and update source registry, run ledger and staging records | Delete, DDL and administration                                  |
+| `alan_analyst` | Select the curated `analysis.ingestion_health` view                       | Raw staging reads, writes, schema creation and temporary tables |
+
+The bootstrap revokes public access to the target database and public schema. It is one-time: existing roles or schemas make the transaction fail. Do not apply it to Nod's database. Use a separate PostgreSQL instance pending capacity review, so an analytical login cannot discover Nod's internal databases. Database creation, scoped logins, private credential entry, backups and server/network configuration remain deployment work requiring approval.
+
+The staging table uses a composite source/type/record key. It keeps source revision, source refresh, retrieval and ingestion timestamps separately. Payloads remain private. The parameterised upsert accepts repeated or revised records and refuses older revisions or retrievals. Unknown source refresh remains null. Where a provider has no reliable revision timestamp, establish its reconciliation contract before ingestion.
+
+The run ledger stores bounded failure classes. A later failure preserves the last successful retrieval. The health view exposes no payloads, account labels, endpoints or credentials. It includes oldest/latest available source refresh and a count of records with unknown freshness. A source's newest record cannot establish full coverage.
+
+## Disposable verification
+
+Run from the repository root with the local Docker socket and `postgres:17-alpine` already available:
+
+```sh
+node --test deployment/personal-data/warehouse.test.mjs
+```
+
+The test creates disposable PostgreSQL with synthetic records and capability-specific logins, then removes the container and its data. Temporary trust authentication uses a randomly assigned loopback port. Never deploy that authentication mode. Tests do not touch the normal database, call providers or consume model allowance.
+
+Tests verify actual denials for writes, raw reads, DDL, temporary tables, role escalation and program execution. They exercise idempotency, corrections, stale revisions, unknown freshness, failed-sync accounting, query limits, timeout, stacked-command refusal and recovery after errors.
+
+## n8n scaffold
+
+Generate an inactive subworkflow export outside the checkout:
+
+```sh
+node deployment/personal-data/n8n-workflow.mjs > /private/path/warehouse-workflow.json
+```
+
+It accepts validated records from another workflow and uses the existing Postgres node with parameters and transaction batching. It contains no model calls, schedules, provider endpoints or credential identifiers. Execution output persistence is disabled in the export; verify the actual instance settings before sensitive use.
+
+The generated SQL is tested against PostgreSQL. Import, expression evaluation, credential setup and execution in n8n remain unvalidated. After infrastructure approval, import as a draft and privately select a dedicated ingestion credential. Never use Nod's database credential or an administrator credential. Register an authorised source first. Validate provider input, timestamps, paging and coverage before calling the subworkflow.
+
+This staging step is not a complete ingestion workflow. Provider backfills, cursors, pagination, retries, consent monitoring, account semantics and retention/deletion jobs remain. Do not publish or run real ingestion based only on synthetic SQL checks.
+
+References: [n8n Postgres parameters](https://docs.n8n.io/integrations/builtin/app-nodes/n8n-nodes-base.postgres/#use-query-parameters), [Alan's existing n8n connection](/use/n8n/).
+
+## Restricted query adapter
+
+`query.mjs` exports `queryWarehouse(pool, sql)` for later use with a supported SQL access method. Supply only a dedicated analytical login. It starts a read-only transaction, sets statement/lock/idle timeouts and a fixed search path, uses extended queries, and limits output to 200 rows and 256 KB. The byte limit applies after receiving rows; it is not a database memory cap. Server resource limits and bounded-column views remain necessary before exposure.
+
+Database grants enforce the write boundary even outside the adapter. This module is not an MCP server, authenticated application access or safe with an administrative pool. It is not exposed to Alan. Supported SQL MCP selection requires catalogue inspection. Before connection, restrict accessible functions/catalog information, bound pools, configure transport authentication and resource limits, and review analytical views separately for financial, joint, health and location permissions. Operational reports must use bounded error codes rather than raw database messages.
+
+## Deployment gates
+
+- Audit actual VPS capacity, containers, volumes, n8n and backups through authorised read-only access. The operations dispatcher has no general capacity-inspection operation; do not expand it to gain application access.
+- Obtain approval for an isolated database/n8n deployment, restricted networking, scoped logins, encryption, backups, restoration and deletion controls.
+- Validate n8n import and deterministic execution in a disposable instance, then onboard provider credentials privately through supported flows.
+- Validate provider semantics and historical coverage before derived financial/health views. Preserve Lunch Flow MCP; this foundation does not require bank reconnection.
+- Validate through iMessage only after authenticated Alan access and eligible model configuration are established.
+
+## Related resources
+
+- [Milestone 6 checklist](/deploy/milestone-six/)
+- [Approved deployment and operations](/deploy/automated-operations/)
