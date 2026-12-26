@@ -1,0 +1,41 @@
+name: Personal data isolation
+on:
+  pull_request:
+    paths:
+      [
+        'deployment/personal-data/**',
+        '.github/workflows/personal-data.yml',
+        'package.json',
+        'pnpm-lock.yaml',
+      ]
+  push:
+    branches: [main]
+    paths:
+      [
+        'deployment/personal-data/**',
+        '.github/workflows/personal-data.yml',
+        'package.json',
+        'pnpm-lock.yaml',
+      ]
+permissions:
+  contents: read
+jobs:
+  warehouse:
+    name: Disposable warehouse permissions and ingestion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.21.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Load pinned disposable PostgreSQL
+        run: |
+          docker pull postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+          docker tag postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb postgres:17-alpine
+      - run: node --test deployment/personal-data/warehouse.test.mjs

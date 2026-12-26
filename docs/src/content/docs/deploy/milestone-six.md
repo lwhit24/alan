@@ -90,6 +90,12 @@ Synthetic validation covers private-field exclusion, independent Outlook entries
 
 ## Phase B: shared infrastructure
 
+The [warehouse foundation](/deploy/personal-data/) now has repository implementations for isolated database grants, private source staging, idempotent parameterised writes, run/freshness accounting, an inactive n8n subworkflow generator and a bounded analytical query adapter. Disposable PostgreSQL tests exercise actual permissions and ingestion semantics. No warehouse or n8n service is deployed, no provider data is ingested, and no SQL MCP is connected. n8n import/execution and provider-specific financial/health models remain unvalidated.
+
+Continuation access checks on 26 December 2026 confirm the enforced Cloud allowlist excludes Alan; HTTPS fails at the proxy before reaching the application. Supported browser control separately fails before page access with a sandbox-initialisation error. Authentication remains unknown. The narrow hostname request was not approved, so no network setting changed. Enable only `alan.lewiswhitfield.co.uk` in the running Cloud environment's restricted Internet access settings and apply to this chat before retrying network access. Browser control must also be restored before authenticated UI inspection. Never transfer keys or cookies through chat.
+
+Read-only [verification run 51956296021](https://github.com/lwhit24/alan/actions/runs/51956296021) confirms production remains healthy at `2a882720` with image-identity contract 2, followed by private-network logout. PR #19 is merged at `689816ee` but not deployed. The privileged dispatcher is unchanged.
+
 The repository Compose configuration includes PostgreSQL 17 and persistent application volumes. Its `deployment/n8n` folder contains upstream internal release/feedback workflows; this is not evidence of a personal n8n installation on the VPS.
 
 - [ ] Audit actual VPS CPU, memory, disk, containers, volumes, internal networking, backup coverage, and restore capability through an approved read-only surface.

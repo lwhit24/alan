@@ -18,6 +18,7 @@ Each server has one assistant and one owner. Everyone with its access token can 
 - [Host on a Mac mini](/deploy/mac-mini/): run the same stack on your own Mac.
 - [Back up and update a server](/deploy/server-operations/): preserve your data, restore it, and manage updates.
 - [Alan personal integrations](/deploy/milestone-six/): follow Milestone 6 connection validation and personal data infrastructure acceptance.
+- [Personal data warehouse foundation](/deploy/personal-data/): verify staging, database permissions and the n8n scaffold in disposable environments.
 - [Configuration reference](/deploy/configuration/): environment variables, defaults, and precedence.
 - [The desktop app](/deploy/desktop-app/): local runtime, data storage, and updates.
 - [Analytics](/deploy/analytics/): what Nod collects and how to control it.
