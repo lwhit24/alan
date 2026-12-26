@@ -211,6 +211,14 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
         ]);
       },
     );
+    await t.test('query adapter refuses privileged pools and clears session locks', async () => {
+      await assert.rejects(queryWarehouse(admin, 'SELECT 1'), (error) => error.code === '42501');
+      await assert.rejects(queryWarehouse(writer, 'SELECT 1'), (error) => error.code === '42501');
+      await queryWarehouse(reader, 'SELECT pg_advisory_lock(42)');
+      const result = await admin.query('SELECT pg_try_advisory_lock(42) AS acquired');
+      assert.equal(result.rows[0].acquired, true);
+      await admin.query('SELECT pg_advisory_unlock(42)');
+    });
   } finally {
     await Promise.all(pools.map((pool) => pool.end()));
     await docker('rm', '-f', '-v', container);
