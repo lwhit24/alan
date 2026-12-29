@@ -18,7 +18,7 @@ def project(info, containers, memory, disk, snapshots):
         'containers': [{
             'service': (item.get('Config', {}).get('Labels') or {}).get('com.docker.compose.service') if (item.get('Config', {}).get('Labels') or {}).get('com.docker.compose.service') in SERVICES else 'other',
             'running': item['State']['Running'] is True,
-            'health': item['State'].get('Health', {}).get('Status') if item['State'].get('Health', {}).get('Status') in {'healthy', 'unhealthy', 'starting'} else 'none',
+            'health': (item['State'].get('Health') or {}).get('Status') if (item['State'].get('Health') or {}).get('Status') in {'healthy', 'unhealthy', 'starting'} else 'none',
             'memory_limit_mib': int(item['HostConfig'].get('Memory', 0)) // 1048576,
             'cpu_limit': int(item['HostConfig'].get('NanoCpus', 0)) / 1000000000,
             'volume_count': sum(mount.get('Type') == 'volume' for mount in item.get('Mounts', [])),
@@ -56,5 +56,10 @@ if __name__ == '__main__':
     try:
         print(json.dumps({'ok': True, **collect()}, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(json.dumps({'ok': False, 'reason': 'capacity_audit_failed', 'error_class': type(error).__name__}))
+        report = {'ok': False, 'reason': 'capacity_audit_failed', 'error_class': type(error).__name__}
+        if isinstance(error, subprocess.CalledProcessError):
+            report['exit_status'] = error.returncode
+            operation = error.cmd[2] if len(error.cmd) > 2 else 'unknown'
+            report['operation'] = operation if operation in {'info', 'ps', 'inspect'} else 'unknown'
+        print(json.dumps(report))
         raise SystemExit(1)

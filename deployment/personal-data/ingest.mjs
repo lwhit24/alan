@@ -20,6 +20,8 @@ export async function stageBatch(pool, { sourceId, records, complete = false }) 
   let reusable = true;
   try {
     await client.query('BEGIN');
+    await client.query("SET LOCAL statement_timeout = '5000ms'");
+    await client.query("SET LOCAL lock_timeout = '2000ms'");
     const source = await client.query(
       'SELECT source_id FROM warehouse.sources WHERE source_id=$1 AND enabled FOR UPDATE',
       [sourceId],
