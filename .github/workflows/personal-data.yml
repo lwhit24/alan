@@ -24,6 +24,8 @@ jobs:
     name: Disposable warehouse permissions and ingestion
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      ALAN_TEST_N8N_IMAGE: n8nio/n8n:3.7.6@sha256:ff18419c60e40a4c4d74b17118d767619678f3f7b273ed99e66fc2b4307f1e1d
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -38,4 +40,6 @@ jobs:
         run: |
           docker pull postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
           docker tag postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb postgres:17-alpine
+      - name: Load pinned disposable n8n
+        run: docker pull "$ALAN_TEST_N8N_IMAGE"
       - run: node --test deployment/personal-data/warehouse.test.mjs

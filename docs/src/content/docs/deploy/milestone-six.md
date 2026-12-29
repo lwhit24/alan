@@ -57,6 +57,10 @@ For every row, record these fields privately before closing acceptance: connecti
 
 ## Phase A: existing connections
 
+The owner has now demonstrated an authenticated PC Chrome web session with the existing chat visible. A private VPS check also returned HTTP 204 when authenticating to the public login endpoint using the running server's own token. This establishes successful public authentication without token rotation or application changes. The cause of the earlier rejected browser submissions is not proven. No new provider retrieval is certified by the login screenshot.
+
+The Cloud network grant for `alan.lewiswhitfield.co.uk` is applied and HTTPS works. Shared Cloud browser control still fails before page access with a sandbox-initialisation error. The owner's PC session does not authenticate that separate browser or restore its control tool. No supported Chrome connection is available through the current tool catalogue; do not add unrelated browser services or transfer cookies or tokens to scripts to work around it.
+
 - [x] Verify remote main, initial checkout, and historical deployment evidence.
 - [x] Create milestone branch and confirm supported workflow dispatch access.
 - [x] Retrieve outstanding post-deployment verify, diagnostics, and count reports.
