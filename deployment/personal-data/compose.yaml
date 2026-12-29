@@ -1,0 +1,132 @@
+name: alan-personal-data
+
+services:
+  warehouse:
+    image: postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: personal
+      POSTGRES_USER: warehouse_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/warehouse_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [warehouse_password]
+    volumes: [warehouse-data:/var/lib/postgresql/data]
+    networks: [warehouse]
+    command:
+      [
+        postgres,
+        -c,
+        shared_buffers=128MB,
+        -c,
+        work_mem=4MB,
+        -c,
+        maintenance_work_mem=64MB,
+        -c,
+        max_connections=20,
+        -c,
+        statement_timeout=2000,
+        -c,
+        idle_in_transaction_session_timeout=3000,
+      ]
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U warehouse_admin -d personal]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging:
+      driver: local
+      options: { max-size: 5m, max-file: '2' }
+  n8n-db:
+    image: postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: n8n
+      POSTGRES_USER: n8n_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/n8n_db_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    secrets: [n8n_db_password]
+    volumes: [n8n-db-data:/var/lib/postgresql/data]
+    networks: [n8n-db]
+    command: [postgres, -c, shared_buffers=64MB, -c, work_mem=2MB, -c, max_connections=10]
+    mem_limit: 256m
+    cpus: 0.25
+    pids_limit: 128
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U n8n_owner -d n8n]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    logging:
+      driver: local
+      options: { max-size: 5m, max-file: '2' }
+  n8n:
+    image: n8nio/n8n:3.7.6@sha256:ff18419c60e40a4c4d74b17118d767619678f3f7b273ed99e66fc2b4307f1e1d
+    restart: unless-stopped
+    init: true
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: n8n-db
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: n8n_owner
+      DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/n8n_db_password
+      DB_POSTGRESDB_POOL_SIZE: '2'
+      N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n_encryption_key
+      N8N_DIAGNOSTICS_ENABLED: 'false'
+      N8N_VERSION_NOTIFICATIONS_ENABLED: 'false'
+      N8N_TEMPLATES_ENABLED: 'false'
+      N8N_LICENSE_AUTO_RENEW_ENABLED: 'false'
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: 'true'
+      N8N_LOG_LEVEL: error
+      EXECUTIONS_DATA_SAVE_ON_ERROR: none
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: 'false'
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: 'false'
+      EXECUTIONS_DATA_PRUNE: 'true'
+      EXECUTIONS_DATA_MAX_AGE: '24'
+      NODE_OPTIONS: --max-old-space-size=1024
+    secrets: [n8n_db_password, n8n_encryption_key]
+    volumes: [n8n-state:/home/node/.n8n]
+    networks: [warehouse, n8n-db]
+    ports: ['127.0.0.1:5679:5678']
+    mem_limit: 1536m
+    cpus: 1
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      warehouse: { condition: service_healthy }
+      n8n-db: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    logging:
+      driver: local
+      options: { max-size: 5m, max-file: '2' }
+
+networks:
+  warehouse: { internal: true }
+  n8n-db: { internal: true }
+
+volumes:
+  warehouse-data:
+  n8n-db-data:
+  n8n-state:
+
+secrets:
+  warehouse_password: { file: /etc/alan-personal-data/secrets/warehouse_password }
+  n8n_db_password: { file: /etc/alan-personal-data/secrets/n8n_db_password }
+  n8n_encryption_key: { file: /etc/alan-personal-data/secrets/n8n_encryption_key }

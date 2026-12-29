@@ -17,6 +17,34 @@ The owner delegates repository development to agents, including pulls, developme
 
 ## Continuity evidence
 
+### Current reconciliation
+
+Main at the start of this continuation is `2b2389ee` (merged PR #22). PR #20 added isolated staging/roles, the n8n scaffold and internal query adapter. PR #21 validated actual disposable n8n execution. PR #22 validated synthetic logical database restoration and restored grants. None installs personal infrastructure or exposes SQL to Alan.
+
+Fresh read-only [verification run 52529406012](https://github.com/lwhit24/alan/actions/runs/52529406012) reports production healthy at `2a882720` at 13:22 UTC on 29 December 2026, image-identity contract 2 and successful private-network logout. A workflow's requested revision is not evidence that the revision is deployed. Personal infrastructure is not certified as installed by an application health report.
+
+Real-account acceptance remains owner-observed Lunch Flow MCP transaction/pending-status retrieval and authenticated Alan web access. Other integrations, REST ingestion, SQL answers and iMessage equivalence remain unvalidated. Codex's own connected tools and GitHub authentication are separate from accounts inside Alan.
+
+The next dependency is the actual VPS capacity/reuse audit and verification that Hostinger backups are enabled, recent and cover Docker's persistent volumes. The owner accepts initial whole-VPS recovery to the latest weekly backup with possible loss of newer changes. Do not require a second backup destination to complete Milestone 6; more frequent independent backups are a later improvement.
+
+Repository development continues with an offline Compose candidate, a bounded read-only capacity collector and transactional batch staging. See the [warehouse guide](/deploy/personal-data/). The owner-requested installation proposal is kept outside the repository with the review artifacts. A bounded infrastructure installer, its recovery tests, real provider transport/reconciliation and the restricted SQL connection remain additional work before production approval.
+
+### Access paths and tooling blocker
+
+The repeated shared-browser error is `the gaas-browser node_repl sandbox cannot be disabled`, before page access. Treat this as a tooling blocker. There is no evidence that another fresh chat resolves it; do not recommend that as a remedy without new evidence.
+
+| Work                                            | Supported path and actual dependency                                                                                                                                        |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Code, schema, n8n import/execution and recovery | Repository work and disposable Docker/PostgreSQL/n8n tests; browser control not required                                                                                    |
+| Production health and bounded diagnostics       | Approved read-only operations workflows; browser control not required                                                                                                       |
+| VPS capacity, reuse and Hostinger backup state  | Current dispatcher lacks these operations; owner VPS console and hosting backup page, or a separately reviewed bounded operations upgrade                                   |
+| Account inventory and catalogue                 | Alan has authenticated `/api/apps` and `/api/apps/catalog` reads. This Codex session has no authorised Alan API session; do not extract its owner key or cookies            |
+| Real connector retrieval                        | A supported, properly authenticated API/tool path can suffice. An account connected inside Alan is not automatically connected to Codex                                     |
+| OAuth consent and interactive UI acceptance     | Supported interactive browser or owner action in their working browser; agent control remains blocked                                                                       |
+| iMessage answer equivalence                     | Requires eligible Alan model/account access and an actual channel exchange; it is not inherently dependent on agent browser control. This session has no iMessage interface |
+
+### Historical evidence
+
 Reviewed `AGENTS.md`, architecture, contribution guidance, deployment procedures, and the activation and image-identity incident records. Remote `main` and the clean initial checkout both resolved to `2a882720417f7464040e61b6e149dd006315357f` on 24 December 2026. Created local branch `codex/milestone-six` from that revision; the remote milestone branch did not exist.
 
 | Check                        | Evidence                                                                    | Result                                                                                                           |
