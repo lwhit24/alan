@@ -393,6 +393,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
           main = undefined;
           await n8n('import:credentials', '--input=/fixtures/credentials.json');
           await n8n('import:workflow', '--input=/fixtures/workflows.json');
+          await n8n('publish:workflow', `--id=${child.id}`);
           await n8n('execute', `--id=${parent.id}`, '--rawOutput');
           await n8n('execute', `--id=${parent.id}`, '--rawOutput');
           const rows = (
