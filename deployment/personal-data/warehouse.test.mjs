@@ -12,8 +12,14 @@ import { queryWarehouse } from './query.mjs';
 import { warehouseWorkflow } from './n8n-workflow.mjs';
 
 const exec = promisify(execFile);
-const docker = async (...args) =>
-  (await exec('docker', ['--host=unix:///var/run/docker.sock', ...args])).stdout.trim();
+const docker = async (...args) => {
+  try {
+    return (await exec('docker', ['--host=unix:///var/run/docker.sock', ...args])).stdout.trim();
+  } catch (error) {
+    error.stdout = String(error.stdout ?? '').slice(-6000);
+    throw error;
+  }
+};
 
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
   const container = await docker(
@@ -352,6 +358,8 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
               'N8N_ENCRYPTION_KEY=synthetic-n8n-fixture-only',
               '-e',
               'N8N_DIAGNOSTICS_ENABLED=false',
+              '-e',
+              'N8N_LOG_LEVEL=warn',
               '-e',
               'N8N_VERSION_NOTIFICATIONS_ENABLED=false',
               '-e',
