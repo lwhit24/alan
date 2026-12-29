@@ -106,7 +106,7 @@ def inspect_container(identity):
 
 
 def preserved(value):
-    return {key: value[key] for key in ['id', 'image', 'reference', 'mounts']}
+    return {**{key: value[key] for key in ['id', 'image', 'reference']}, 'mounts': sorted(value['mounts'], key=lambda item: item['Destination'])}
 
 
 def payload(directory):
@@ -228,7 +228,11 @@ class Installation:
         expected = self.record.get('containers', {})
         require(set(expected) == set(IMAGES), 'container_ownership_uncertain')
         actual = self.inventory()
-        require({service: preserved(info) for service, info in actual.items()} == expected, 'new_container_changed')
+        changed = [service + '.' + key for service, info in actual.items() for key, value in preserved(info).items() if value != expected[service][key]]
+        if changed:
+            error = Refused('new_container_changed')
+            error.changed_fields = changed
+            raise error
         return actual
 
     def stop(self):
@@ -385,5 +389,7 @@ if __name__ == '__main__':
             result['stage'] = error.stage
         if getattr(error, 'sqlstate', None):
             result['sqlstate'] = error.sqlstate
+        if getattr(error, 'changed_fields', None):
+            result['changed_fields'] = error.changed_fields
         print(json.dumps(result, sort_keys=True))
         raise SystemExit(1)

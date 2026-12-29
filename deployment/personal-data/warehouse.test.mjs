@@ -201,6 +201,10 @@ try:
 except BaseException as error:
     if getattr(error,'stderr',None):
         print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
+    if getattr(error,'changed_fields',None):
+        for target in [first,second]:
+            if target.record and target.record.get('containers'):
+                print(json.dumps({'expected':target.record['containers'],'actual':{service:m['preserved'](info) for service,info in target.inventory().items()}}),file=sys.stderr)
     raise
 finally:
     for target in [first,second]:
