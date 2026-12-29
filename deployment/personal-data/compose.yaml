@@ -93,6 +93,7 @@ services:
       NODE_OPTIONS: --max-old-space-size=1024
     secrets: [n8n_db_password, n8n_encryption_key]
     volumes: [n8n-state:/home/node/.n8n]
+    tmpfs: ['/tmp:uid=1000,gid=1000,mode=1777,size=64m']
     networks: [warehouse, n8n-db]
     ports: ['127.0.0.1:5679:5678']
     mem_limit: 1536m
