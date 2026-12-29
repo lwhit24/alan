@@ -22,7 +22,7 @@ The run ledger stores bounded failure classes. A later failure preserves the las
 
 ## Capacity and installation preparation
 
-`deployment/personal-data/audit.py` is a read-only Linux/Docker capacity collector for the actual VPS. It reports CPU count, memory, Docker filesystem space, bounded container resource fields and operations snapshot-marker counts. It excludes names, IDs, paths, environment values, addresses and unknown service labels. Review its output before sharing it. A snapshot marker does not prove a valid backup; this collector cannot verify Hostinger's backup settings.
+`deployment/personal-data/audit.py` is a read-only Linux/Docker capacity collector for the actual VPS. It reports CPU count, memory, Docker filesystem space, bounded container resource fields and operations snapshot-marker counts. It also checks whether Docker and named volumes reside on the root filesystem, without reporting their paths. It excludes names, IDs, paths, environment values, addresses and unknown service labels. Review its output before sharing it. A snapshot marker does not prove a valid backup; this collector cannot verify Hostinger's backup settings.
 
 Run only the reviewed, checksum-verified revision in the existing VPS console. Running it on a Cloud development computer does not audit production. It installs nothing and changes no services.
 

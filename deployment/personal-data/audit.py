@@ -15,6 +15,9 @@ def project(info, containers, memory, disk, snapshots):
         'memory_available_mib': int(memory['MemAvailable']) // 1024,
         'docker_disk_available_mib': int(disk['available']) // 1048576,
         'docker_disk_total_mib': int(disk['total']) // 1048576,
+        'docker_on_root_filesystem': disk.get('root_filesystem'),
+        'named_volume_count': disk.get('volume_count'),
+        'named_volumes_on_root_filesystem': disk.get('root_volume_count'),
         'containers': [{
             'service': (item.get('Config', {}).get('Labels') or {}).get('com.docker.compose.service') if (item.get('Config', {}).get('Labels') or {}).get('com.docker.compose.service') in SERVICES else 'other',
             'running': item['State']['Running'] is True,
@@ -47,9 +50,18 @@ def collect():
     containers = json.loads(docker('inspect', *identities)) if identities else []
     memory = {line.split(':')[0]: int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()}
     usage = os.statvfs(info['DockerRootDir'])
+    root_device = os.stat('/').st_dev
+    volumes = {mount['Source'] for item in containers for mount in item.get('Mounts', []) if mount.get('Type') == 'volume'}
+    disk = {
+        'available': usage.f_bavail * usage.f_frsize,
+        'total': usage.f_blocks * usage.f_frsize,
+        'root_filesystem': os.stat(info['DockerRootDir']).st_dev == root_device,
+        'volume_count': len(volumes),
+        'root_volume_count': sum(os.stat(path).st_dev == root_device for path in volumes),
+    }
     snapshots = Path('/var/lib/alan-operations/snapshots')
     count = sum((path / 'snapshot/complete.json').is_file() for path in snapshots.iterdir()) if snapshots.exists() else 0
-    return project(info, containers, memory, {'available': usage.f_bavail * usage.f_frsize, 'total': usage.f_blocks * usage.f_frsize}, count)
+    return project(info, containers, memory, disk, count)
 
 
 if __name__ == '__main__':
