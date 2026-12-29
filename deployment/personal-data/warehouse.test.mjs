@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,8 +12,14 @@ import { queryWarehouse } from './query.mjs';
 import { warehouseWorkflow } from './n8n-workflow.mjs';
 
 const exec = promisify(execFile);
-const docker = async (...args) =>
-  (await exec('docker', ['--host=unix:///var/run/docker.sock', ...args])).stdout.trim();
+const docker = async (...args) => {
+  try {
+    return (await exec('docker', ['--host=unix:///var/run/docker.sock', ...args])).stdout.trim();
+  } catch (error) {
+    error.stdout = String(error.stdout ?? '').slice(-6000);
+    throw error;
+  }
+};
 
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
   const container = await docker(
@@ -52,12 +61,12 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
     const mapping = await docker('port', container, '5432/tcp');
     assert.match(mapping, /^127\.0\.0\.1:\d+$/);
     const port = Number(mapping.split(':')[1]);
-    const connect = (user) => {
+    const connect = (user, database = 'personal_test') => {
       const pool = new pg.Pool({
         host: '127.0.0.1',
         port,
         user,
-        database: 'personal_test',
+        database,
         max: 1,
       });
       pools.push(pool);
@@ -219,6 +228,209 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
       assert.equal(result.rows[0].acquired, true);
       await admin.query('SELECT pg_advisory_unlock(42)');
     });
+    await t.test(
+      'n8n imports and executes the actual staging subworkflow',
+      { skip: !process.env.ALAN_TEST_N8N_IMAGE },
+      async () => {
+        const image = process.env.ALAN_TEST_N8N_IMAGE;
+        const suffix = randomUUID();
+        const network = `alan-n8n-test-${suffix}`;
+        const volume = `alan-n8n-test-${suffix}`;
+        const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-n8n-fixture-'));
+        await chmod(fixtures, 0o755);
+        let connected = false;
+        let createdNetwork = false;
+        let createdVolume = false;
+        let main;
+        try {
+          await docker('network', 'create', '--internal', network);
+          createdNetwork = true;
+          await docker('network', 'connect', '--alias', 'warehouse', network, container);
+          connected = true;
+          await docker('volume', 'create', volume);
+          createdVolume = true;
+          await admin.query("CREATE ROLE n8n_test LOGIN PASSWORD 'synthetic-fixture-only'");
+          await admin.query('CREATE DATABASE n8n_test OWNER n8n_test');
+          await admin.query('REVOKE ALL ON DATABASE n8n_test FROM PUBLIC');
+          await assert.rejects(
+            connect('analyst_test', 'n8n_test').query('SELECT 1'),
+            (error) => error.code === '42501',
+          );
+          await assert.rejects(
+            connect('n8n_test').query('SELECT 1'),
+            (error) => error.code === '42501',
+          );
+          const child = { ...(await warehouseWorkflow()), id: 'AlanStagingTest01' };
+          child.nodes.find((node) => node.id === 'write').credentials = {
+            postgres: { id: 'AlanIngestTest001', name: 'Synthetic ingestion only' },
+          };
+          const record = {
+            source_id: source,
+            record_type: 'synthetic',
+            source_record_id: 'n8n-record',
+            source_updated_at: '2026-01-01T00:00:00Z',
+            source_refreshed_at: null,
+            retrieved_at: '2026-01-02T00:00:00Z',
+            payload: { amount: '12.34', text: "Synthetic, apostrophe ' and $1" },
+          };
+          const parent = {
+            id: 'AlanParentTest001',
+            name: 'Synthetic staging acceptance',
+            active: false,
+            nodes: [
+              {
+                id: 'start',
+                name: 'Start',
+                type: 'n8n-nodes-base.manualTrigger',
+                typeVersion: 1,
+                position: [0, 0],
+                parameters: {},
+              },
+              {
+                id: 'data',
+                name: 'Synthetic record',
+                type: 'n8n-nodes-base.set',
+                typeVersion: 3.4,
+                position: [240, 0],
+                parameters: { mode: 'raw', jsonOutput: JSON.stringify(record), options: {} },
+              },
+              {
+                id: 'call',
+                name: 'Stage',
+                type: 'n8n-nodes-base.executeWorkflow',
+                typeVersion: 1.2,
+                position: [480, 0],
+                parameters: {
+                  source: 'database',
+                  workflowId: { __rl: true, value: child.id, mode: 'id' },
+                  mode: 'once',
+                  options: { waitForSubWorkflow: true },
+                },
+              },
+            ],
+            connections: {
+              Start: { main: [[{ node: 'Synthetic record', type: 'main', index: 0 }]] },
+              'Synthetic record': { main: [[{ node: 'Stage', type: 'main', index: 0 }]] },
+            },
+            settings: child.settings,
+          };
+          const credential = [
+            {
+              id: 'AlanIngestTest001',
+              name: 'Synthetic ingestion only',
+              type: 'postgres',
+              data: {
+                host: 'warehouse',
+                port: 5432,
+                database: 'personal_test',
+                user: 'ingest_test',
+                password: 'synthetic-fixture-only',
+                ssl: 'disable',
+                maxConnections: 2,
+              },
+            },
+          ];
+          await writeFile(join(fixtures, 'credentials.json'), JSON.stringify(credential));
+          await writeFile(join(fixtures, 'workflows.json'), JSON.stringify([child, parent]));
+          const runtime = [
+            '--pull=never',
+            '--network',
+            network,
+            '--memory=1536m',
+            '--cpus=1',
+            '-v',
+            `${volume}:/home/node/.n8n`,
+            '-v',
+            `${fixtures}:/fixtures:ro`,
+            '-e',
+            'DB_TYPE=postgresdb',
+            '-e',
+            'DB_POSTGRESDB_HOST=warehouse',
+            '-e',
+            'DB_POSTGRESDB_DATABASE=n8n_test',
+            '-e',
+            'DB_POSTGRESDB_USER=n8n_test',
+            '-e',
+            'DB_POSTGRESDB_PASSWORD=synthetic-fixture-only',
+            '-e',
+            'N8N_ENCRYPTION_KEY=synthetic-n8n-fixture-only',
+            '-e',
+            'N8N_DIAGNOSTICS_ENABLED=false',
+            '-e',
+            'N8N_LOG_LEVEL=warn',
+            '-e',
+            'N8N_VERSION_NOTIFICATIONS_ENABLED=false',
+            '-e',
+            'N8N_TEMPLATES_ENABLED=false',
+            '-e',
+            'N8N_LICENSE_AUTO_RENEW_ENABLED=false',
+            image,
+          ];
+          const n8n = (...args) => docker('run', '--rm', ...runtime, ...args);
+          main = await docker('run', '-d', ...runtime, 'start');
+          let started = false;
+          for (let attempt = 0; attempt < 90; attempt++) {
+            try {
+              await docker(
+                'exec',
+                main,
+                'node',
+                '-e',
+                'fetch("http://127.0.0.1:5678/healthz/readiness",{signal:AbortSignal.timeout(1000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))',
+              );
+              started = true;
+              break;
+            } catch {
+              await delay(500);
+            }
+          }
+          if (!started)
+            assert.fail(
+              'Disposable n8n startup failed:\n' + (await docker('logs', '--tail', '50', main)),
+            );
+          await n8n('import:credentials', '--input=/fixtures/credentials.json');
+          await n8n('import:workflow', '--input=/fixtures/workflows.json');
+          const publication = await n8n('publish:workflow', `--id=${child.id}`);
+          const n8nDatabase = connect('postgres', 'n8n_test');
+          let published = false;
+          for (let attempt = 0; attempt < 90; attempt++) {
+            const result = await n8nDatabase.query(
+              'SELECT 1 FROM workflow_published_version WHERE "workflowId"=$1',
+              [child.id],
+            );
+            if (result.rowCount === 1) {
+              published = true;
+              break;
+            }
+            await delay(500);
+          }
+          if (!published)
+            assert.fail(
+              'Disposable n8n publication failed:\n' +
+                publication +
+                '\n' +
+                (await docker('logs', '--tail', '50', main)),
+            );
+          await docker('stop', '--timeout=10', main);
+          await docker('rm', '-v', main);
+          main = undefined;
+          await n8n('execute', `--id=${parent.id}`, '--rawOutput');
+          await n8n('execute', `--id=${parent.id}`, '--rawOutput');
+          const rows = (
+            await writer.query(
+              "SELECT payload,source_refreshed_at FROM warehouse.records WHERE source_record_id='n8n-record'",
+            )
+          ).rows;
+          assert.deepEqual(rows, [{ payload: record.payload, source_refreshed_at: null }]);
+        } finally {
+          if (main) await docker('rm', '-f', '-v', main);
+          if (createdVolume) await docker('volume', 'rm', volume);
+          if (connected) await docker('network', 'disconnect', network, container);
+          if (createdNetwork) await docker('network', 'rm', network);
+          await rm(fixtures, { recursive: true, force: true });
+        }
+      },
+    );
   } finally {
     await Promise.all(pools.map((pool) => pool.end()));
     await docker('rm', '-f', '-v', container);
