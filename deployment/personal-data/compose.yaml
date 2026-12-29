@@ -45,11 +45,13 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: n8n
-      POSTGRES_USER: n8n_owner
-      POSTGRES_PASSWORD_FILE: /run/secrets/n8n_db_password
+      POSTGRES_USER: n8n_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/n8n_admin_password
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
-    secrets: [n8n_db_password]
-    volumes: [n8n-db-data:/var/lib/postgresql/data]
+    secrets: [n8n_admin_password, n8n_db_password]
+    volumes:
+      - n8n-db-data:/var/lib/postgresql/data
+      - ./n8n-init.sh:/docker-entrypoint-initdb.d/10-n8n.sh:ro
     networks: [n8n-db]
     command: [postgres, -c, shared_buffers=64MB, -c, work_mem=2MB, -c, max_connections=10]
     mem_limit: 256m
@@ -57,7 +59,7 @@ services:
     pids_limit: 128
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U n8n_owner -d n8n]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U n8n_admin -d n8n]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -129,4 +131,5 @@ volumes:
 secrets:
   warehouse_password: { file: /etc/alan-personal-data/secrets/warehouse_password }
   n8n_db_password: { file: /etc/alan-personal-data/secrets/n8n_db_password }
+  n8n_admin_password: { file: /etc/alan-personal-data/secrets/n8n_admin_password }
   n8n_encryption_key: { file: /etc/alan-personal-data/secrets/n8n_encryption_key }

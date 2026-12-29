@@ -71,9 +71,13 @@ test(
     const manifest = YAML.parse(await readFile(new URL('./compose.yaml', import.meta.url), 'utf8'));
     delete manifest.name;
     manifest.services.n8n.ports = ['127.0.0.1::5678'];
+    manifest.services['n8n-db'].volumes[1] =
+      `${fileURLToPath(new URL('./n8n-init.sh', import.meta.url))}:/docker-entrypoint-initdb.d/10-n8n.sh:ro`;
     for (const [name, secret] of Object.entries(manifest.secrets)) {
       secret.file = join(fixtures, name);
-      await writeFile(secret.file, randomUUID(), { mode: 0o444 });
+      await writeFile(secret.file, (randomUUID() + randomUUID()).replaceAll('-', ''), {
+        mode: 0o444,
+      });
     }
     const config = join(fixtures, 'compose.yaml');
     await writeFile(config, YAML.stringify(manifest));
@@ -90,6 +94,22 @@ test(
       );
       const warehouse = await compose('ps', '-q', 'warehouse');
       const database = await compose('ps', '-q', 'n8n-db');
+      assert.equal(
+        await docker(
+          'exec',
+          database,
+          'psql',
+          '-X',
+          '-U',
+          'n8n_admin',
+          '-d',
+          'n8n',
+          '-At',
+          '-c',
+          "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname='n8n_owner'",
+        ),
+        'f',
+      );
       await docker(
         'exec',
         warehouse,
