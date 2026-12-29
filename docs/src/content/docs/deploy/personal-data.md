@@ -36,6 +36,24 @@ The owner accepts existing Hostinger whole-VPS backups as initial disaster recov
 
 Rollback must stop only the new project and retain its volumes, encryption keys and private installation journal. Never reset Alan, restore over its database or remove volumes automatically. Installation and recovery require a concrete reviewed procedure before execution.
 
+### Bounded root-console installer
+
+`deployment/personal-data/install.py` is a separate, manually approved infrastructure helper. It does not extend the normal deployment dispatcher. Codex supplies the complete immutable source revision, all file checksums and exact command after review. Do not run an unpinned branch download or construct an installation command yourself.
+
+Installation requires root in the existing VPS console, explicit installation approval, a verified weekly-backup date no more than eight days old, Linux AMD64, Compose 5.8.1, at least four CPUs, 4096 MiB available RAM and 25600 MiB Docker filesystem space. Docker must remain on the backed-up root filesystem. Existing personal-project resources, matching n8n images, occupied loopback port 5679, changed source bytes or changed expected application state refuse installation.
+
+The helper checks the accepted application revision `2a882720`, the existing immutable operations controller and the trusted Compose wrapper/layout. It holds the existing operations write lock. It reads container identity, image, mounts and health without requesting the application environment or owner access token. Alan's original container identities, images and mounts must match after installation.
+
+The new project uses `/opt/alan-personal-data`, `/etc/alan-personal-data` and `/var/lib/alan-personal-data`. New passwords and the n8n encryption key are generated privately on the VPS and never printed. Ingestion and analytical login passwords stay root-private until a separately authorised connection step. No existing credentials are rotated. The helper imports no provider credential, registers no source, publishes no workflow and adds no public route or outbound network.
+
+The warehouse schema and two scoped login roles are installed only into the new `personal` database. The analytical login has read-only defaults, a two-second statement timeout, a 500 ms lock timeout and a 16 MiB temporary-file limit. Each login has a two-connection limit. No database administrator credential is given to n8n or Alan.
+
+The private journal is flushed before each stage. Containers are created stopped; their identities, image references and mounts are recorded before starting. Failures after that point stop only matching new containers. Volumes, keys, code and journal are retained. A failure during creation can leave stopped resources without a complete ownership record; the helper refuses to guess ownership or remove them automatically.
+
+The supported operations are `install`, `inspect` and explicitly approved `stop`. Repeating installation refuses existing state without rotating keys or resetting data. Automatic resume is deliberately unsupported: after failure or interruption, use the supplied pinned inspection command and review its stage before any further action. An incomplete source/configuration stage may require a narrowly scoped recovery change. A stop command requires the same reviewed helper and recorded resource identities. It never deletes volumes or restores data.
+
+Hostinger whole-VPS restoration remains a separate owner action, with the accepted weekly recovery trade-off. Local stop-only rollback does not restore Alan or rewind its conversations. The installer does not purchase services, change backup scheduling, modify firewall/SSH/Tailscale, expose PostgreSQL or attach n8n to Alan.
+
 ## Transactional batch staging
 
 `ingest.mjs` exports `stageBatch(pool, { sourceId, records, complete })` for a deterministic runner using a dedicated ingestion login. It locks an enabled source, stages at most 1000 records and 4 MB, and commits records and successful run accounting together. Unknown coverage defaults to `incomplete`; only an explicitly established complete window can be recorded as successful. The count records submitted input rows, including repeat observations.

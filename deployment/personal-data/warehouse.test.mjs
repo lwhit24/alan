@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import pg from 'pg';
-import YAML from 'yaml';
 import { queryWarehouse } from './query.mjs';
 import { warehouseWorkflow } from './n8n-workflow.mjs';
 import { stageBatch } from './ingest.mjs';
@@ -62,91 +61,166 @@ test('capacity report excludes host identities, paths, environment and unknown l
   assert.equal(report.off_host_backup_verified, false);
 });
 
+test('installer refuses changed payloads, symlinks and unsafe permissions', async () => {
+  const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-installer-guard-'));
+  const script = `import os,runpy,shutil,sys
+from pathlib import Path
+m=runpy.run_path(sys.argv[1])
+source=Path(sys.argv[1]).parent
+root=Path(sys.argv[2])
+for name in m['PINS']:
+    shutil.copyfile(source/name,root/name)
+m['payload'](root)
+path=root/'compose.yaml'
+path.write_bytes(path.read_bytes()+b'changed')
+try:
+    m['payload'](root)
+    raise AssertionError('changed payload accepted')
+except m['Refused'] as error:
+    assert error.code=='source_checksum'
+path.unlink()
+path.symlink_to(source/'compose.yaml')
+try:
+    m['payload'](root)
+    raise AssertionError('symlink accepted')
+except m['Refused'] as error:
+    assert error.code=='source_type'
+path.unlink()
+path.write_text('synthetic')
+path.chmod(0o666)
+try:
+    m['trusted'](path,owner=os.geteuid())
+    raise AssertionError('unsafe permissions accepted')
+except m['Refused'] as error:
+    assert error.code=='file_permissions'
+`;
+  try {
+    await exec('python3', [
+      '-c',
+      script,
+      fileURLToPath(new URL('./install.py', import.meta.url)),
+      fixtures,
+    ]);
+  } finally {
+    await rm(fixtures, { recursive: true, force: true });
+  }
+});
+
 test(
-  'installation stack boots with file credentials on isolated databases',
-  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 180000 },
+  'bounded installer preserves other containers, refuses replay and retains data on failure',
+  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 420000 },
   async () => {
     const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
     const project = `alan-install-test-${randomUUID()}`;
-    const manifest = YAML.parse(await readFile(new URL('./compose.yaml', import.meta.url), 'utf8'));
-    delete manifest.name;
-    manifest.services.n8n.ports = ['127.0.0.1::5678'];
-    manifest.services['n8n-db'].volumes[1] =
-      `${fileURLToPath(new URL('./n8n-init.sh', import.meta.url))}:/docker-entrypoint-initdb.d/10-n8n.sh:ro`;
-    for (const [name, secret] of Object.entries(manifest.secrets)) {
-      secret.file = join(fixtures, name);
-      await writeFile(secret.file, (randomUUID() + randomUUID()).replaceAll('-', ''), {
-        mode: 0o444,
-      });
-    }
-    const config = join(fixtures, 'compose.yaml');
-    await writeFile(config, YAML.stringify(manifest));
-    const compose = (...args) => docker('compose', '-f', config, '-p', project, ...args);
+    const baseline = await docker(
+      'run',
+      '--rm',
+      '-d',
+      '--pull=never',
+      '--network=none',
+      'postgres:17-alpine',
+      'sleep',
+      'infinity',
+    );
+    const script = `import json,runpy,sys
+from pathlib import Path
+m=runpy.run_path(sys.argv[1])
+root=Path(sys.argv[2])
+project=sys.argv[3]
+baseline_id=sys.argv[4]
+source=Path(sys.argv[1]).parent
+before=m['preserved'](m['inspect_container'](baseline_id))
+def unchanged():
+    info=m['inspect_container'](baseline_id)
+    assert info['running']
+    assert m['preserved'](info)==before
+    return before
+def files(config):
+    result=m['payload'](source)
+    result['compose.yaml']=result['compose.yaml'].replace(b'/etc/alan-personal-data',str(config).encode()).replace(b'127.0.0.1:5679:5678',b'127.0.0.1::5678')
+    return result
+def engine(path,name):
+    path.mkdir(mode=0o700)
+    return m['Installation'](path/'code',path/'config',path/'state',name)
+def retained(target):
+    for name in ['warehouse-data','n8n-db-data','n8n-state']:
+        m['docker']('volume','inspect',target.project+'_'+name)
+def analyst(target,sql):
+    identity=target.matching_containers()['warehouse']['id']
+    return m['docker']('exec',identity,'psql','-X','-U','personal_analyst','-d','personal','-At','-v','ON_ERROR_STOP=1','-c',sql)
+first=engine(root/'first',project)
+second=engine(root/'second',project+'-failure')
+try:
+    result=first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
+    assert result['stage']=='complete'
+    assert analyst(first,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
+    try:
+        analyst(first,'SELECT * FROM warehouse.records')
+        raise AssertionError('raw read accepted')
+    except m['Refused']:
+        pass
+    keys=first.record['secrets'].copy()
+    try:
+        first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
+        raise AssertionError('replay accepted')
+    except m['Refused'] as error:
+        assert error.code=='installation_already_exists'
+    assert first.record['secrets']==keys
+    first.stop()
+    retained(first)
+    assert all(not item['running'] for item in first.matching_containers().values())
+    save=second.save
+    def failure(stage):
+        save(stage)
+        if stage=='verifying':
+            second.sql(b"INSERT INTO warehouse.sources(source_id,provider) VALUES ('00000000-0000-4000-8000-000000000001','synthetic')")
+            raise RuntimeError('synthetic failure after schema and login commit')
+    second.save=failure
+    try:
+        second.install(files(second.config),'0'*40,'2026-01-01',before,unchanged)
+        raise AssertionError('failure injection did not run')
+    except RuntimeError:
+        pass
+    assert second.record['stage']=='failed'
+    assert all(not item['running'] for item in second.matching_containers().values())
+    retained(second)
+    second.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','60','warehouse',timeout=90)
+    assert second.sql(b'SELECT count(*) FROM warehouse.sources').strip()==b'1'
+    second.stop()
+    assert second.record['secrets']
+    unchanged()
+    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True}))
+except BaseException as error:
+    if getattr(error,'stderr',None):
+        print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
+    raise
+finally:
+    for target in [first,second]:
+        if (target.code/'compose.yaml').exists():
+            target.compose('down','--volumes','--remove-orphans',timeout=120)
+`;
+    const command = process.getuid?.() === 0 ? 'python3' : 'sudo';
+    const args = [
+      ...(command === 'sudo' ? ['-n', 'python3'] : []),
+      '-c',
+      script,
+      fileURLToPath(new URL('./install.py', import.meta.url)),
+      fixtures,
+      project,
+      baseline,
+    ];
     try {
-      await compose('up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '120');
-      const n8n = await compose('ps', '-q', 'n8n');
-      await docker(
-        'exec',
-        n8n,
-        'node',
-        '-e',
-        "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
-      );
-      const warehouse = await compose('ps', '-q', 'warehouse');
-      const database = await compose('ps', '-q', 'n8n-db');
-      assert.equal(
-        await docker(
-          'exec',
-          database,
-          'psql',
-          '-X',
-          '-U',
-          'n8n_admin',
-          '-d',
-          'n8n',
-          '-At',
-          '-c',
-          "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname='n8n_owner'",
-        ),
-        'f',
-      );
-      await docker(
-        'exec',
-        warehouse,
-        'psql',
-        '-X',
-        '-U',
-        'warehouse_admin',
-        '-d',
-        'personal',
-        '-v',
-        'ON_ERROR_STOP=1',
-        '-c',
-        'CREATE TABLE restore_probe(id integer)',
-      );
-      await assert.rejects(
-        docker(
-          'exec',
-          database,
-          'psql',
-          '-X',
-          '-U',
-          'n8n_owner',
-          '-d',
-          'n8n',
-          '-v',
-          'ON_ERROR_STOP=1',
-          '-c',
-          'SELECT * FROM restore_probe',
-        ),
-        /does not exist/,
-      );
+      const { stdout } = await exec(command, args, { timeout: 390000, maxBuffer: 1024 * 1024 });
+      assert.equal(JSON.parse(stdout).original_unchanged, true);
     } finally {
-      try {
-        await compose('down', '--volumes', '--remove-orphans');
-      } finally {
-        await rm(fixtures, { recursive: true, force: true });
-      }
+      await docker('rm', '-f', '-v', baseline);
+      const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';
+      await exec(command, [
+        ...(command === 'sudo' ? ['-n', 'python3'] : []),
+        '-c',
+        cleanup,
+        fixtures,
+      ]);
     }
   },
 );
