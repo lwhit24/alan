@@ -27,7 +27,7 @@ IMAGES = {
     'n8n-db': 'postgres:17-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb',
     'n8n': 'n8nio/n8n:3.7.6@sha256:ff18419c60e40a4c4d74b17118d767619678f3f7b273ed99e66fc2b4307f1e1d',
 }
-FORMAT = '{"id":{{json .Id}},"image":{{json .Image}},"reference":{{json .Config.Image}},"running":{{json .State.Running}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}},"mounts":{{json .Mounts}}}'
+FORMAT = '{"id":{{json .Id}},"image":{{json .Image}},"reference":{{json .Config.Image}},"running":{{json .State.Running}},"health":{{if $health := index .State "Health"}}{{json $health.Status}}{{else}}"none"{{end}},"mounts":{{json .Mounts}}}'
 
 
 class Refused(Exception):
