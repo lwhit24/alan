@@ -241,6 +241,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
         let connected = false;
         let createdNetwork = false;
         let createdVolume = false;
+        let main;
         try {
           await docker('network', 'create', '--internal', network);
           createdNetwork = true;
@@ -331,44 +332,65 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
           ];
           await writeFile(join(fixtures, 'credentials.json'), JSON.stringify(credential));
           await writeFile(join(fixtures, 'workflows.json'), JSON.stringify([child, parent]));
-          const n8n = (...args) =>
-            docker(
-              'run',
-              '--rm',
-              '--pull=never',
-              '--network',
-              network,
-              '--memory=1536m',
-              '--cpus=1',
-              '-v',
-              `${volume}:/home/node/.n8n`,
-              '-v',
-              `${fixtures}:/fixtures:ro`,
-              '-e',
-              'DB_TYPE=postgresdb',
-              '-e',
-              'DB_POSTGRESDB_HOST=warehouse',
-              '-e',
-              'DB_POSTGRESDB_DATABASE=n8n_test',
-              '-e',
-              'DB_POSTGRESDB_USER=n8n_test',
-              '-e',
-              'DB_POSTGRESDB_PASSWORD=synthetic-fixture-only',
-              '-e',
-              'N8N_ENCRYPTION_KEY=synthetic-n8n-fixture-only',
-              '-e',
-              'N8N_DIAGNOSTICS_ENABLED=false',
-              '-e',
-              'N8N_LOG_LEVEL=warn',
-              '-e',
-              'N8N_VERSION_NOTIFICATIONS_ENABLED=false',
-              '-e',
-              'N8N_TEMPLATES_ENABLED=false',
-              '-e',
-              'N8N_LICENSE_AUTO_RENEW_ENABLED=false',
-              image,
-              ...args,
+          const runtime = [
+            '--pull=never',
+            '--network',
+            network,
+            '--memory=1536m',
+            '--cpus=1',
+            '-v',
+            `${volume}:/home/node/.n8n`,
+            '-v',
+            `${fixtures}:/fixtures:ro`,
+            '-e',
+            'DB_TYPE=postgresdb',
+            '-e',
+            'DB_POSTGRESDB_HOST=warehouse',
+            '-e',
+            'DB_POSTGRESDB_DATABASE=n8n_test',
+            '-e',
+            'DB_POSTGRESDB_USER=n8n_test',
+            '-e',
+            'DB_POSTGRESDB_PASSWORD=synthetic-fixture-only',
+            '-e',
+            'N8N_ENCRYPTION_KEY=synthetic-n8n-fixture-only',
+            '-e',
+            'N8N_DIAGNOSTICS_ENABLED=false',
+            '-e',
+            'N8N_LOG_LEVEL=warn',
+            '-e',
+            'N8N_VERSION_NOTIFICATIONS_ENABLED=false',
+            '-e',
+            'N8N_TEMPLATES_ENABLED=false',
+            '-e',
+            'N8N_LICENSE_AUTO_RENEW_ENABLED=false',
+            image,
+          ];
+          const n8n = (...args) => docker('run', '--rm', ...runtime, ...args);
+          main = await docker('run', '-d', ...runtime, 'start');
+          let started = false;
+          for (let attempt = 0; attempt < 90; attempt++) {
+            try {
+              await docker(
+                'exec',
+                main,
+                'node',
+                '-e',
+                'fetch("http://127.0.0.1:5678/healthz/readiness",{signal:AbortSignal.timeout(1000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))',
+              );
+              started = true;
+              break;
+            } catch {
+              await delay(500);
+            }
+          }
+          if (!started)
+            assert.fail(
+              'Disposable n8n startup failed:\n' + (await docker('logs', '--tail', '50', main)),
             );
+          await docker('stop', '--timeout=10', main);
+          await docker('rm', '-v', main);
+          main = undefined;
           await n8n('import:credentials', '--input=/fixtures/credentials.json');
           await n8n('import:workflow', '--input=/fixtures/workflows.json');
           await n8n('execute', `--id=${parent.id}`, '--rawOutput');
@@ -380,6 +402,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
           ).rows;
           assert.deepEqual(rows, [{ payload: record.payload, source_refreshed_at: null }]);
         } finally {
+          if (main) await docker('rm', '-f', '-v', main);
           if (createdVolume) await docker('volume', 'rm', volume);
           if (connected) await docker('network', 'disconnect', network, container);
           if (createdNetwork) await docker('network', 'rm', network);
