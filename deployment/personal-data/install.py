@@ -334,29 +334,29 @@ def main():
     args = parser.parse_args()
     require(os.geteuid() == 0, 'root_console_required')
     require(re.fullmatch('[a-f0-9]{40}', args.revision) is not None, 'source_revision')
+    if args.operation == 'install':
+        require(args.approve_install and args.backup_date is not None, 'installation_approval_required')
+        backup = datetime.date.fromisoformat(args.backup_date)
+        require(0 <= (datetime.datetime.now(datetime.timezone.utc).date() - backup).days <= 8, 'backup_date_stale')
+    if args.operation == 'stop':
+        require(args.approve_stop, 'stop_approval_required')
     files = payload(Path(__file__).parent)
     for path in [Path('/opt'), Path('/etc'), Path('/var/lib'), Path('/var/lib/alan-operations')]:
         trusted(path, directory=True)
     lock = Path('/var/lib/alan-operations/operations.lock')
-    if not lock.exists():
-        write_new(lock, b'')
     trusted(lock, private=True)
-    with lock.open('a') as stream:
+    with lock.open('r') as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused('operation_busy') from None
         engine = Installation(Path('/opt/alan-personal-data'), Path('/etc/alan-personal-data'), Path('/var/lib/alan-personal-data'))
         if args.operation == 'install':
-            require(args.approve_install and args.backup_date is not None, 'installation_approval_required')
-            backup = datetime.date.fromisoformat(args.backup_date)
-            require(0 <= (datetime.datetime.now(datetime.timezone.utc).date() - backup).days <= 8, 'backup_date_stale')
             before = production_snapshot()
             capacity()
             return engine.install(files, args.revision, args.backup_date, before, production_snapshot)
         engine.load(args.revision)
         if args.operation == 'stop':
-            require(args.approve_stop, 'stop_approval_required')
             before = production_snapshot(expected=None, health=False)
             result = engine.stop()
             require(production_snapshot(expected=None, health=False) == before, 'application_changed')
