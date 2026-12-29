@@ -25,9 +25,11 @@ Fresh read-only [verification run 52529406012](https://github.com/lwhit24/alan/a
 
 Real-account acceptance remains owner-observed Lunch Flow MCP transaction/pending-status retrieval and authenticated Alan web access. Other integrations, REST ingestion, SQL answers and iMessage equivalence remain unvalidated. Codex's own connected tools and GitHub authentication are separate from accounts inside Alan.
 
-The next dependency is the actual VPS capacity/reuse audit and verification that Hostinger backups are enabled, recent and cover Docker's persistent volumes. The owner accepts initial whole-VPS recovery to the latest weekly backup with possible loss of newer changes. Do not require a second backup destination to complete Milestone 6; more frequent independent backups are a later improvement.
+The owner supplied the checksum-verified VPS audit and Hostinger backup screenshots on 29 December 2026. The audit shows sufficient headroom for the proposed resource limits, no existing n8n image, Docker on the root filesystem and all five existing named volumes there. The panel shows weekly backups enabled, with restore points dated 25 and 18 December. This supports the accepted whole-VPS backup coverage; it is not a performed restoration test. New personal volumes will be covered by subsequent backups, not retroactively by the existing restore point.
 
-Repository development continues with an offline Compose candidate, a bounded read-only capacity collector and transactional batch staging. See the [warehouse guide](/deploy/personal-data/). The owner-requested installation proposal is kept outside the repository with the review artifacts. A bounded infrastructure installer, its recovery tests, real provider transport/reconciliation and the restricted SQL connection remain additional work before production approval.
+The owner accepts initial whole-VPS recovery to the latest weekly backup with possible loss of newer changes. Do not require a second backup destination to complete Milestone 6; more frequent independent backups are a later improvement. The next dependency is separate approval for the exact bounded, empty offline installation. Supplying readiness evidence is not that approval.
+
+Merged PR #23 (`702ed72c`) added the offline Compose candidate, bounded read-only capacity collector, transactional batch staging and final-reply communication rule. The bounded root-console installer adds expected-state checks, a private journal, scoped credential generation, container ownership fencing and stop-only rollback. See the [warehouse guide](/deploy/personal-data/). The owner-requested proposal and exact pinned commands remain outside the repository with review artifacts. No installer has run on production; REST transport/reconciliation, n8n batch wiring, SQL access and live acceptance remain outstanding.
 
 ### Access paths and tooling blocker
 
@@ -134,7 +136,8 @@ Read-only [verification run 51956296021](https://github.com/lwhit24/alan/actions
 
 The repository Compose configuration includes PostgreSQL 17 and persistent application volumes. Its `deployment/n8n` folder contains upstream internal release/feedback workflows; this is not evidence of a personal n8n installation on the VPS.
 
-- [ ] Audit actual VPS CPU, memory, disk, containers, volumes, internal networking, backup coverage, and restore capability through an approved read-only surface.
+- [x] Review the actual VPS capacity/container audit and owner-provided weekly backup evidence, including root-filesystem coverage of existing named volumes.
+- [ ] Validate the new project's actual isolation, backup inclusion after installation and recovery capability. Existing screenshots do not prove a completed restore.
 - [ ] Prepare a concrete n8n reuse or deployment proposal after capacity review; obtain infrastructure approval before applying it.
 - [ ] Establish a logically separate personal warehouse, dedicated database roles, narrowly scoped ingestion writes, encryption, retention, deletion, backups, and restoration checks.
 - [ ] Reuse Nod's supported n8n and MCP features. Investigate supported deterministic access to existing app connections without extracting credentials.
