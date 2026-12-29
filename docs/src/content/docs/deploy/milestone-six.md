@@ -30,7 +30,7 @@ Reviewed `AGENTS.md`, architecture, contribution guidance, deployment procedures
 
 Empty diagnostic windows provide no latency or typical usage evidence. Existing operations use the pinned controller `4d1b0bd13d5a2dee2b9f2f0fab3b32ad26545992`. Keep production changes behind its separate approval gate.
 
-Live application validation is blocked in this Cloud session: the enforced network policy denies Alan's domain, and browser control fails before opening a page. A request to allow Alan and the GitHub log-download host was not approved; settings remain unchanged. GitHub connector reads can retrieve the filtered operation reports. Do not weaken access controls or extract the owner access key to bypass this limitation.
+Initial live validation was blocked by the Cloud network policy and a separate browser-control startup failure. The first network request was not approved. The owner subsequently applied a narrow grant for Alan's domain; the current access status is recorded under Phase A. GitHub connector reads can retrieve filtered operation reports without adding a log-download hostname. Do not weaken access controls or extract the owner access key to bypass the browser limitation.
 
 ## Evidence stages
 
@@ -96,7 +96,7 @@ Synthetic validation covers private-field exclusion, independent Outlook entries
 
 The [warehouse foundation](/deploy/personal-data/) now has repository implementations for isolated database grants, private source staging, idempotent parameterised writes, run/freshness accounting, an inactive n8n subworkflow generator and a bounded analytical query adapter. Disposable PostgreSQL tests exercise actual permissions and ingestion semantics. No warehouse or n8n service is deployed, no provider data is ingested, and no SQL MCP is connected. An optional pinned n8n CI test now covers actual workflow import and execution; only a successful result certifies that disposable contract. Production n8n execution and provider-specific financial/health models remain unvalidated.
 
-Continuation access checks on 26 December 2026 confirm the enforced Cloud allowlist excludes Alan; HTTPS fails at the proxy before reaching the application. Supported browser control separately fails before page access with a sandbox-initialisation error. Authentication remains unknown. The narrow hostname request was not approved, so no network setting changed. Enable only `alan.lewiswhitfield.co.uk` in the running Cloud environment's restricted Internet access settings and apply to this chat before retrying network access. Browser control must also be restored before authenticated UI inspection. Never transfer keys or cookies through chat.
+Continuation checks on 26 December 2026 initially found Alan excluded from the Cloud allowlist. The owner subsequently applied the narrow hostname grant, and HTTPS now reaches Alan. PC web authentication is also owner-demonstrated. Agent-controlled authenticated UI inspection remains blocked by the separate browser startup failure described under Phase A. Never transfer keys or cookies through chat.
 
 Read-only [verification run 51956296021](https://github.com/lwhit24/alan/actions/runs/51956296021) confirms production remains healthy at `2a882720` with image-identity contract 2, followed by private-network logout. PR #19 is merged at `689816ee` but not deployed. The privileged dispatcher is unchanged.
 
