@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import pg from 'pg';
 import { queryWarehouse } from './query.mjs';
@@ -21,6 +22,53 @@ const docker = async (...args) => {
     throw error;
   }
 };
+
+test('bootstrap verifies real HTTP downloads and refuses corrupt or oversized payloads', async () => {
+  let mode = 'valid';
+  const names = new Set(['install.py', 'compose.yaml', 'schema.sql', 'n8n-init.sh']);
+  const server = createServer(async (request, response) => {
+    const name = request.url.slice(1);
+    if (!names.has(name)) {
+      response.writeHead(404).end();
+      return;
+    }
+    const content = await readFile(new URL('./' + name, import.meta.url));
+    response.end(
+      mode === 'oversized'
+        ? Buffer.alloc(65537)
+        : mode === 'corrupt'
+          ? Buffer.concat([content, Buffer.from('corrupt')])
+          : content,
+    );
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = `http://127.0.0.1:${server.address().port}/`;
+  const script = `import runpy,sys
+m=runpy.run_path(sys.argv[1])
+if sys.argv[3]=='valid':
+    assert len(m['download_package'](sys.argv[2]))==4
+else:
+    try:
+        m['download_package'](sys.argv[2])
+        raise AssertionError('unverified download accepted')
+    except SystemExit as error:
+        assert 'checksum verification failed' in str(error)
+`;
+  try {
+    for (const check of ['valid', 'corrupt', 'oversized']) {
+      mode = check;
+      await exec('python3', [
+        '-c',
+        script,
+        fileURLToPath(new URL('./bootstrap.py', import.meta.url)),
+        address,
+        check,
+      ]);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test('capacity report excludes host identities, paths, environment and unknown labels', async () => {
   const sentinel = 'private-owner-secret.example';

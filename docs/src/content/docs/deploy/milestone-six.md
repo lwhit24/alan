@@ -31,6 +31,8 @@ The owner accepts initial whole-VPS recovery to the latest weekly backup with po
 
 Merged PR #23 (`702ed72c`) added the offline Compose candidate, bounded read-only capacity collector, transactional batch staging and final-reply communication rule. The bounded root-console installer adds expected-state checks, a private journal, scoped credential generation, container ownership fencing and stop-only rollback. See the [warehouse guide](/deploy/personal-data/). The owner-requested proposal and exact pinned commands remain outside the repository with review artifacts. No installer has run on production; REST transport/reconciliation, n8n batch wiring, SQL access and live acceptance remain outstanding.
 
+The owner subsequently approved the empty offline installation from merged PR #24 (`b12ae207`), including new scoped credentials and stop-only rollback. The Hostinger console damaged the multiline paste; the owner cancelled it. The first read-only follow-up returned `state=absent` with no project container lines. This is no evidence of persisted installation progress, not confirmation of a completed installation. A checksum-verified single-line bootstrap preserves the original PR #24 payload and refuses existing or partial state. Installation success and the returned bounded JSON remain outstanding. Do not reset state, remove volumes or rotate existing credentials to work around a delivery failure.
+
 ### Access paths and tooling blocker
 
 The repeated shared-browser error is `the gaas-browser node_repl sandbox cannot be disabled`, before page access. Treat this as a tooling blocker. There is no evidence that another fresh chat resolves it; do not recommend that as a remedy without new evidence.
