@@ -169,6 +169,13 @@ try:
     first.stop()
     retained(first)
     assert all(not item['running'] for item in first.matching_containers().values())
+    loaded=m['Installation'](first.code,first.config,first.state,first.project)
+    loaded.load('0'*40)
+    try:
+        loaded.load('1'*40)
+        raise AssertionError('wrong installation binding accepted')
+    except m['Refused'] as error:
+        assert error.code=='installation_binding'
     save=second.save
     def failure(stage):
         save(stage)
@@ -182,6 +189,7 @@ try:
     except RuntimeError:
         pass
     assert second.record['stage']=='failed'
+    assert second.record['application_preserved_after_failure']
     assert all(not item['running'] for item in second.matching_containers().values())
     retained(second)
     second.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','60','warehouse',timeout=90)

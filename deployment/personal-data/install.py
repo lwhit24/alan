@@ -11,7 +11,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -251,6 +250,7 @@ class Installation:
             raise
 
     def configure(self, files, revision, backup_date, before):
+        require(set(files) == set(PINS), 'source_members')
         for path in [self.code, self.config, self.state]:
             require(not path.exists() and not path.is_symlink(), 'installation_already_exists')
         require(not docker('ps', '-aq', '--filter', 'label=com.docker.compose.project=' + self.project).strip(), 'project_exists')
@@ -316,6 +316,11 @@ class Installation:
                 self.save('failed')
             except BaseException:
                 self.save('inspection_required')
+            try:
+                self.record['application_preserved_after_failure'] = verify_application() == before
+            except BaseException:
+                self.record['application_preserved_after_failure'] = False
+            self.save(self.record['stage'])
             raise
 
 
