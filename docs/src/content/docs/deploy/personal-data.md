@@ -20,6 +20,30 @@ The staging table uses a composite source/type/record key. It keeps source revis
 
 The run ledger stores bounded failure classes. A later failure preserves the last successful retrieval. The health view exposes no payloads, account labels, endpoints or credentials. It includes oldest/latest available source refresh and a count of records with unknown freshness. A source's newest record cannot establish full coverage.
 
+## Capacity and installation preparation
+
+`deployment/personal-data/audit.py` is a read-only Linux/Docker capacity collector for the actual VPS. It reports CPU count, memory, Docker filesystem space, bounded container resource fields and operations snapshot-marker counts. It also checks whether Docker and named volumes reside on the root filesystem, without reporting their paths. It excludes names, IDs, paths, environment values, addresses and unknown service labels. Review its output before sharing it. A snapshot marker does not prove a valid backup; this collector cannot verify Hostinger's backup settings.
+
+Run only the reviewed, checksum-verified revision in the existing VPS console. Running it on a Cloud development computer does not audit production. It installs nothing and changes no services.
+
+The candidate `deployment/personal-data/compose.yaml` defines a separate `alan-personal-data` project: PostgreSQL 17 for the warehouse, a separate PostgreSQL 17 instance for n8n, and n8n 3.7.6. Images are pinned to the digests used by disposable CI. The containers have memory limits of 512, 256 and 1536 MiB, and CPU limits of 0.5, 0.25 and one. The n8n Node heap is limited to 1024 MiB. Both networks are internal; databases have no published ports, and n8n binds only to host loopback port 5679. No provider egress or public editor is configured.
+
+The manifest is preparation for an empty, offline installation. It is not installed by an ordinary Alan release. The approved dispatcher pins Alan's host layout and application image set; it has no capacity-audit or personal-infrastructure operation. Installing this project requires a separately reviewed bounded infrastructure helper and explicit production approval. Keep the current controller, SSH, firewall, federation and Alan configuration unchanged.
+
+Secret file paths are under `/etc/alan-personal-data/secrets`. Passwords and the n8n encryption key are entered or generated privately on the VPS after approval. Local Compose secrets do not remap file ownership: files n8n reads must be readable by container UID 1000. The n8n database login is separate from its bootstrap administrator and has no superuser, role-creation or database-creation rights. Its initializer accepts only a 64-character lowercase hexadecimal generated password. That shared password file needs owner UID 1000, group GID 70 and mode 0440 so n8n and the pinned Alpine PostgreSQL initializer can read it; the encryption key remains mode 0400. Never put real credentials in the manifest, exports, Git or chat. The candidate boot test uses only disposable synthetic files and volumes.
+
+The owner accepts existing Hostinger whole-VPS backups as initial disaster recovery, including restoration to the latest weekly backup and loss of newer changes. Before installation, verify backups are enabled, recent and cover Docker's filesystem and all new persistent volumes. Whole-VPS restoration also rolls back Alan and other VPS changes. Another backup destination is not a Milestone 6 prerequisite. More frequent independent backups remain a later improvement; retain the existing logical backup/restore tools.
+
+Rollback must stop only the new project and retain its volumes, encryption keys and private installation journal. Never reset Alan, restore over its database or remove volumes automatically. Installation and recovery require a concrete reviewed procedure before execution.
+
+## Transactional batch staging
+
+`ingest.mjs` exports `stageBatch(pool, { sourceId, records, complete })` for a deterministic runner using a dedicated ingestion login. It locks an enabled source, stages at most 1000 records and 4 MB, and commits records and successful run accounting together. Unknown coverage defaults to `incomplete`; only an explicitly established complete window can be recorded as successful. The count records submitted input rows, including repeat observations.
+
+A database error rolls back partial writes. After a confirmed rollback it attempts to record a bounded failure class, while retaining the original failure for private diagnosis. A lost commit acknowledgement is marked uncertain, destroys the connection and is never retried automatically. A failed connection can prevent failure-ledger persistence; absence of a run is not success. The source's previous successful retrieval remains available.
+
+The module is not yet wired to the n8n child or Lunch Flow REST. Provider response schemas, timestamp semantics, account authorisation, completeness and cursors still need validation. Do not invent a provider revision timestamp to satisfy staging. The existing n8n child remains a row-staging primitive; pause its execution separately until it uses the source-fenced batch path.
+
 ## Disposable verification
 
 Run from the repository root with the local Docker socket and `postgres:17-alpine` already available:
@@ -76,6 +100,7 @@ Database grants enforce the write boundary even outside the adapter. The adapter
 - Obtain approval for an isolated database/n8n deployment, restricted networking, scoped logins, encryption, backups, restoration and deletion controls.
 - Validate n8n import and deterministic execution in a disposable instance, then onboard provider credentials privately through supported flows.
 - Validate provider semantics and historical coverage before derived financial/health views. Preserve Lunch Flow MCP; this foundation does not require bank reconnection.
+- Verify the accepted Hostinger weekly backup coverage before real installation; independent off-host backups are a later improvement.
 - Validate through iMessage only after authenticated Alan access and eligible model configuration are established.
 
 ## Related resources

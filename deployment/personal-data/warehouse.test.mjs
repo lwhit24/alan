@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import pg from 'pg';
+import YAML from 'yaml';
 import { queryWarehouse } from './query.mjs';
 import { warehouseWorkflow } from './n8n-workflow.mjs';
+import { stageBatch } from './ingest.mjs';
 
 const exec = promisify(execFile);
 const docker = async (...args) => {
@@ -20,6 +22,134 @@ const docker = async (...args) => {
     throw error;
   }
 };
+
+test('capacity report excludes host identities, paths, environment and unknown labels', async () => {
+  const sentinel = 'private-owner-secret.example';
+  const fixture = {
+    info: { NCPU: 4, MemTotal: 8 * 1024 ** 3, DockerRootDir: sentinel, Name: sentinel },
+    containers: [
+      {
+        Name: sentinel,
+        Config: {
+          Image: 'n8nio/n8n:3.7.6',
+          Env: [sentinel],
+          Labels: { 'com.docker.compose.service': sentinel },
+        },
+        State: { Running: true, Health: { Status: 'healthy' } },
+        HostConfig: { Memory: 512 * 1024 ** 2, NanoCpus: 500000000, Binds: [sentinel] },
+        Mounts: [{ Type: 'volume', Name: sentinel, Source: sentinel }],
+        NetworkSettings: { Ports: { '5678/tcp': [{ HostIp: sentinel, HostPort: '5679' }] } },
+      },
+    ],
+    memory: { MemAvailable: 4 * 1024 ** 2 },
+    disk: { available: 30 * 1024 ** 3, total: 100 * 1024 ** 3 },
+    snapshots: 2,
+  };
+  const script =
+    "import json,runpy,sys; f=json.loads(sys.argv[2]); print(json.dumps(runpy.run_path(sys.argv[1])['project'](**f)))";
+  const { stdout } = await exec('python3', [
+    '-c',
+    script,
+    fileURLToPath(new URL('./audit.py', import.meta.url)),
+    JSON.stringify(fixture),
+  ]);
+  assert.equal(stdout.includes(sentinel), false);
+  const report = JSON.parse(stdout);
+  assert.equal(report.memory_available_mib, 4096);
+  assert.equal(report.containers[0].service, 'other');
+  assert.equal(report.containers[0].n8n_image, true);
+  assert.equal(report.containers[0].volume_count, 1);
+  assert.equal(report.off_host_backup_verified, false);
+});
+
+test(
+  'installation stack boots with file credentials on isolated databases',
+  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 180000 },
+  async () => {
+    const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
+    const project = `alan-install-test-${randomUUID()}`;
+    const manifest = YAML.parse(await readFile(new URL('./compose.yaml', import.meta.url), 'utf8'));
+    delete manifest.name;
+    manifest.services.n8n.ports = ['127.0.0.1::5678'];
+    manifest.services['n8n-db'].volumes[1] =
+      `${fileURLToPath(new URL('./n8n-init.sh', import.meta.url))}:/docker-entrypoint-initdb.d/10-n8n.sh:ro`;
+    for (const [name, secret] of Object.entries(manifest.secrets)) {
+      secret.file = join(fixtures, name);
+      await writeFile(secret.file, (randomUUID() + randomUUID()).replaceAll('-', ''), {
+        mode: 0o444,
+      });
+    }
+    const config = join(fixtures, 'compose.yaml');
+    await writeFile(config, YAML.stringify(manifest));
+    const compose = (...args) => docker('compose', '-f', config, '-p', project, ...args);
+    try {
+      await compose('up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '120');
+      const n8n = await compose('ps', '-q', 'n8n');
+      await docker(
+        'exec',
+        n8n,
+        'node',
+        '-e',
+        "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+      );
+      const warehouse = await compose('ps', '-q', 'warehouse');
+      const database = await compose('ps', '-q', 'n8n-db');
+      assert.equal(
+        await docker(
+          'exec',
+          database,
+          'psql',
+          '-X',
+          '-U',
+          'n8n_admin',
+          '-d',
+          'n8n',
+          '-At',
+          '-c',
+          "SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname='n8n_owner'",
+        ),
+        'f',
+      );
+      await docker(
+        'exec',
+        warehouse,
+        'psql',
+        '-X',
+        '-U',
+        'warehouse_admin',
+        '-d',
+        'personal',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        'CREATE TABLE restore_probe(id integer)',
+      );
+      await assert.rejects(
+        docker(
+          'exec',
+          database,
+          'psql',
+          '-X',
+          '-U',
+          'n8n_owner',
+          '-d',
+          'n8n',
+          '-v',
+          'ON_ERROR_STOP=1',
+          '-c',
+          'SELECT * FROM restore_probe',
+        ),
+        /does not exist/,
+      );
+    } finally {
+      try {
+        await compose('down', '--volumes', '--remove-orphans');
+      } finally {
+        await rm(fixtures, { recursive: true, force: true });
+      }
+    }
+  },
+);
 
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
   const container = await docker(
@@ -220,6 +350,79 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
         ]);
       },
     );
+    await t.test(
+      'batch ingestion rolls back partial writes and refuses paused sources',
+      async () => {
+        const batchSource = randomUUID();
+        await writer.query(
+          "INSERT INTO warehouse.sources(source_id,provider) VALUES ($1,'synthetic')",
+          [batchSource],
+        );
+        const item = {
+          record_type: 'synthetic',
+          source_record_id: 'batch-record',
+          source_updated_at: '2026-01-01T00:00:00Z',
+          retrieved_at: '2026-01-02T00:00:00Z',
+          payload: { private: 'synthetic-only' },
+        };
+        const input = { sourceId: batchSource, records: [item] };
+        assert.equal((await stageBatch(writer, input)).outcome, 'incomplete');
+        assert.equal((await stageBatch(writer, { ...input, complete: true })).outcome, 'success');
+        assert.equal(
+          (
+            await writer.query('SELECT count(*) FROM warehouse.records WHERE source_id=$1', [
+              batchSource,
+            ])
+          ).rows[0].count,
+          '1',
+        );
+        await assert.rejects(
+          stageBatch(writer, {
+            ...input,
+            complete: true,
+            records: [
+              { ...item, payload: { private: 'must-roll-back' } },
+              { ...item, source_record_id: 'x'.repeat(1001) },
+            ],
+          }),
+          (error) => error.code === '23514',
+        );
+        assert.deepEqual(
+          (
+            await writer.query('SELECT payload FROM warehouse.records WHERE source_id=$1', [
+              batchSource,
+            ])
+          ).rows,
+          [{ payload: item.payload }],
+        );
+        const runs = (
+          await writer.query(
+            'SELECT outcome,error_class FROM warehouse.sync_runs WHERE source_id=$1 ORDER BY started_at',
+            [batchSource],
+          )
+        ).rows;
+        assert.deepEqual(runs, [
+          { outcome: 'incomplete', error_class: 'coverage_unknown' },
+          { outcome: 'success', error_class: null },
+          { outcome: 'failed', error_class: 'invalid_data' },
+        ]);
+        await writer.query('UPDATE warehouse.sources SET enabled=false WHERE source_id=$1', [
+          batchSource,
+        ]);
+        await assert.rejects(
+          stageBatch(writer, input),
+          (error) => error.code === 'source_unavailable',
+        );
+        assert.equal(
+          (
+            await writer.query('SELECT count(*) FROM warehouse.sync_runs WHERE source_id=$1', [
+              batchSource,
+            ])
+          ).rows[0].count,
+          '3',
+        );
+      },
+    );
     await t.test('query adapter refuses privileged pools and clears session locks', async () => {
       await assert.rejects(queryWarehouse(admin, 'SELECT 1'), (error) => error.code === '42501');
       await assert.rejects(queryWarehouse(writer, 'SELECT 1'), (error) => error.code === '42501');
@@ -348,9 +551,9 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
           const health = await restoredQuery(
             'analyst_restore',
             'personal_test',
-            'SELECT row_to_json(h) FROM analysis.ingestion_health h',
+            'SELECT json_agg(h ORDER BY source_id) FROM analysis.ingestion_health h',
           );
-          assert.deepEqual(JSON.parse(health), expected.health[0]);
+          assert.deepEqual(JSON.parse(health), expected.health);
           for (const sql of [
             'SELECT * FROM warehouse.records',
             'CREATE TABLE public.forbidden(id int)',
