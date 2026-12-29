@@ -388,12 +388,32 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
             assert.fail(
               'Disposable n8n startup failed:\n' + (await docker('logs', '--tail', '50', main)),
             );
+          await n8n('import:credentials', '--input=/fixtures/credentials.json');
+          await n8n('import:workflow', '--input=/fixtures/workflows.json');
+          const publication = await n8n('publish:workflow', `--id=${child.id}`);
+          const n8nDatabase = connect('postgres', 'n8n_test');
+          let published = false;
+          for (let attempt = 0; attempt < 90; attempt++) {
+            const result = await n8nDatabase.query(
+              'SELECT 1 FROM workflow_published_version WHERE "workflowId"=$1',
+              [child.id],
+            );
+            if (result.rowCount === 1) {
+              published = true;
+              break;
+            }
+            await delay(500);
+          }
+          if (!published)
+            assert.fail(
+              'Disposable n8n publication failed:\n' +
+                publication +
+                '\n' +
+                (await docker('logs', '--tail', '50', main)),
+            );
           await docker('stop', '--timeout=10', main);
           await docker('rm', '-v', main);
           main = undefined;
-          await n8n('import:credentials', '--input=/fixtures/credentials.json');
-          await n8n('import:workflow', '--input=/fixtures/workflows.json');
-          await n8n('publish:workflow', `--id=${child.id}`);
           await n8n('execute', `--id=${parent.id}`, '--rawOutput');
           await n8n('execute', `--id=${parent.id}`, '--rawOutput');
           const rows = (
