@@ -61,6 +61,8 @@ The owner has now demonstrated an authenticated PC Chrome web session with the e
 
 The Cloud network grant for `alan.lewiswhitfield.co.uk` is applied and HTTPS works. Shared Cloud browser control still fails before page access with a sandbox-initialisation error. The owner's PC session does not authenticate that separate browser or restore its control tool. No supported Chrome connection is available through the current tool catalogue; do not add unrelated browser services or transfer cookies or tokens to scripts to work around it.
 
+Continuation on 29 December 2026 verified merged PR #21 at `5baa8790` and started development from that revision. The supported shared-browser control was tested first and again failed before page access: `the gaas-browser node_repl sandbox cannot be disabled`. Both desktop runtime components are installed and remote desktop is enabled, so a missing installation is not established. Interactive web and iMessage acceptance remain open; no account sessions or credentials were transferred.
+
 - [x] Verify remote main, initial checkout, and historical deployment evidence.
 - [x] Create milestone branch and confirm supported workflow dispatch access.
 - [x] Retrieve outstanding post-deployment verify, diagnostics, and count reports.
@@ -95,6 +97,8 @@ Synthetic validation covers private-field exclusion, independent Outlook entries
 ## Phase B: shared infrastructure
 
 The [warehouse foundation](/deploy/personal-data/) now has repository implementations for isolated database grants, private source staging, idempotent parameterised writes, run/freshness accounting, an inactive n8n subworkflow generator and a bounded analytical query adapter. Disposable PostgreSQL tests exercise actual permissions and ingestion semantics. [Run 52504768565](https://github.com/lwhit24/alan/actions/runs/52504768565) passed all eight checks with none skipped at test revision `86b26b4e`, including actual n8n 3.7.6 import, applied child publication, two parent executions and idempotent payload storage on an isolated internal network. No warehouse or n8n service is deployed, no provider data is ingested, and no SQL MCP is connected. Production n8n execution and provider-specific financial/health models remain unvalidated.
+
+The continuation adds a synthetic logical backup/restore contract to the existing disposable PostgreSQL suite. It compares recovered sources, payloads, provenance, sync history and freshness, then exercises restored analytical/ingestion grants and refusal of ungranted database access. The target has networking disabled and is removed after the check. Cluster logins are created separately; none are recovered from the dump. Local validation passed eight checks, including the parent, with the optional n8n subtest skipped. Disposable [run 52514261798](https://github.com/lwhit24/alan/actions/runs/52514261798) at test revision `5083b6d4` passed all nine checks with none skipped, including recovery and actual n8n execution. Encrypted off-host backups, retention/deletion, key recovery and an approved production restoration drill remain open. A PostgreSQL-only run does not newly certify n8n.
 
 Continuation checks on 26 December 2026 initially found Alan excluded from the Cloud allowlist. The owner subsequently applied the narrow hostname grant, and HTTPS now reaches Alan. PC web authentication is also owner-demonstrated. Agent-controlled authenticated UI inspection remains blocked by the separate browser startup failure described under Phase A. Never transfer keys or cookies through chat.
 

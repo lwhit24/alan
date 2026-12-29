@@ -32,6 +32,18 @@ The test creates disposable PostgreSQL with synthetic records and capability-spe
 
 Tests verify actual denials for writes, raw reads, DDL, temporary tables, role escalation and program execution. They exercise idempotency, corrections, stale revisions, unknown freshness, failed-sync accounting, query limits, timeout, stacked-command refusal and recovery after errors.
 
+### Backup and restore contract
+
+The same test creates a PostgreSQL custom-format dump with database creation and grants included. It restores into a second disposable PostgreSQL 17 cluster with networking disabled. The original database remains running and unchanged.
+
+The target starts with only the two non-login capability roles recreated from the bootstrap definitions. A database dump does not include cluster login roles or passwords. The restore retains object ownership and ACLs; it does not use `--no-owner` or `--no-acl`. Synthetic analytical and ingestion logins are created separately after restoration.
+
+The test compares all staging payloads, provenance timestamps, sources, run history and the health view. It then verifies curated reads, denied raw reads, writes, DDL, temporary tables, role escalation and ungranted database access. Ingestion updates work in the restored copy without changing the original. The private fixture directory and archives are removed afterward, along with the restored container and its volume.
+
+For a future approved recovery procedure, preserve the dump's database name and recreate reviewed capability roles before running `pg_restore --create --exit-on-error` against a fresh isolated cluster. Do not restore over Nod or an existing warehouse. Database creation cannot share `--single-transaction`; discard a failed restore target and start again. Never use the test's trust authentication in production.
+
+This is a synthetic logical recovery check. It does not establish encrypted off-host backup storage, key recovery, scheduled backups, retention, deletion from backups, recovery time or recovery point guarantees. Those controls and a production restoration drill remain deployment gates. Do not upload private dumps to CI or repository artifacts.
+
 ## n8n scaffold
 
 Generate an inactive subworkflow export outside the checkout:

@@ -229,6 +229,171 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
       await admin.query('SELECT pg_advisory_unlock(42)');
     });
     await t.test(
+      'backup restores records, freshness and grants into an isolated cluster',
+      async () => {
+        const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-restore-fixture-'));
+        let restored;
+        try {
+          const snapshot = `SELECT jsonb_build_object(
+          'sources', (SELECT jsonb_agg(to_jsonb(s) ORDER BY source_id) FROM warehouse.sources s),
+          'records', (SELECT jsonb_agg(to_jsonb(r) ORDER BY source_id,record_type,source_record_id) FROM warehouse.records r),
+          'runs', (SELECT jsonb_agg(to_jsonb(r) ORDER BY run_id) FROM warehouse.sync_runs r),
+          'health', (SELECT jsonb_agg(to_jsonb(h) ORDER BY source_id) FROM analysis.ingestion_health h)
+        ) AS snapshot`;
+          const expected = (await admin.query(snapshot)).rows[0].snapshot;
+          await docker(
+            'exec',
+            container,
+            'pg_dump',
+            '-U',
+            'postgres',
+            '-d',
+            'personal_test',
+            '--format=custom',
+            '--create',
+            '--file=/warehouse.dump',
+          );
+          const archive = join(fixtures, 'warehouse.dump');
+          await docker('cp', `${container}:/warehouse.dump`, archive);
+          await chmod(archive, 0o600);
+          restored = await docker(
+            'run',
+            '--rm',
+            '-d',
+            '--pull=never',
+            '--network=none',
+            '-e',
+            'POSTGRES_HOST_AUTH_METHOD=trust',
+            'postgres:17-alpine',
+          );
+          let ready = false;
+          for (let attempt = 0; attempt < 60; attempt++) {
+            try {
+              await docker(
+                'exec',
+                restored,
+                'pg_isready',
+                '-h',
+                '127.0.0.1',
+                '-U',
+                'postgres',
+                '-d',
+                'postgres',
+              );
+              ready = true;
+              break;
+            } catch {
+              await delay(250);
+            }
+          }
+          assert.equal(ready, true, 'Disposable restore PostgreSQL did not become ready.');
+          const restoredQuery = (user, database, sql) =>
+            docker(
+              'exec',
+              restored,
+              'psql',
+              '-X',
+              '-U',
+              user,
+              '-d',
+              database,
+              '-v',
+              'ON_ERROR_STOP=1',
+              '-At',
+              '-c',
+              sql,
+            );
+          await restoredQuery(
+            'postgres',
+            'postgres',
+            `
+          CREATE ROLE alan_ingest NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE alan_analyst NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+        `,
+          );
+          await docker('cp', archive, `${restored}:/warehouse.dump`);
+          await docker(
+            'exec',
+            restored,
+            'pg_restore',
+            '-U',
+            'postgres',
+            '-d',
+            'postgres',
+            '--create',
+            '--exit-on-error',
+            '/warehouse.dump',
+          );
+          assert.deepEqual(
+            JSON.parse(await restoredQuery('postgres', 'personal_test', snapshot)),
+            expected,
+          );
+          assert.equal(
+            await restoredQuery(
+              'postgres',
+              'postgres',
+              "SELECT count(*) FROM pg_roles WHERE rolname IN ('analyst_test','ingest_test')",
+            ),
+            '0',
+          );
+          await restoredQuery(
+            'postgres',
+            'personal_test',
+            `
+          CREATE ROLE analyst_restore LOGIN IN ROLE alan_analyst;
+          CREATE ROLE ingest_restore LOGIN IN ROLE alan_ingest;
+          CREATE ROLE outsider_restore LOGIN;
+        `,
+          );
+          const health = await restoredQuery(
+            'analyst_restore',
+            'personal_test',
+            'SELECT row_to_json(h) FROM analysis.ingestion_health h',
+          );
+          assert.deepEqual(JSON.parse(health), expected.health[0]);
+          for (const sql of [
+            'SELECT * FROM warehouse.records',
+            'CREATE TABLE public.forbidden(id int)',
+            'CREATE TEMP TABLE forbidden(id int)',
+            'SET ROLE alan_ingest',
+            'DELETE FROM warehouse.records',
+          ])
+            await assert.rejects(
+              restoredQuery('analyst_restore', 'personal_test', sql),
+              /permission denied/,
+            );
+          await assert.rejects(
+            restoredQuery('ingest_restore', 'personal_test', 'DELETE FROM warehouse.records'),
+            /permission denied/,
+          );
+          await assert.rejects(
+            restoredQuery('outsider_restore', 'personal_test', 'SELECT 1'),
+            /permission denied/,
+          );
+          await restoredQuery(
+            'ingest_restore',
+            'personal_test',
+            `UPDATE warehouse.records SET payload='{"restored":true}'::jsonb WHERE source_record_id='record-one'`,
+          );
+          assert.equal(
+            await restoredQuery(
+              'ingest_restore',
+              'personal_test',
+              "SELECT payload->>'restored' FROM warehouse.records WHERE source_record_id='record-one'",
+            ),
+            'true',
+          );
+          assert.deepEqual((await admin.query(snapshot)).rows[0].snapshot, expected);
+        } finally {
+          await Promise.all([
+            ...(restored ? [docker('rm', '-f', '-v', restored)] : []),
+            docker('exec', container, 'rm', '-f', '/warehouse.dump'),
+            rm(fixtures, { recursive: true, force: true }),
+          ]);
+        }
+      },
+    );
+    await t.test(
       'n8n imports and executes the actual staging subworkflow',
       { skip: !process.env.ALAN_TEST_N8N_IMAGE },
       async () => {
