@@ -296,6 +296,7 @@ try:
         assert error.code=='warehouse_not_pristine'
     assert seen==['recovery_starting','recovery_checking_empty']
     assert fourth.record['stage']=='failed'
+    assert fourth.record['application_preserved_after_failure']
     assert fourth.record['secrets']==keys
     assert all(not item['running'] for item in fourth.matching_containers().values())
     retained(fourth)

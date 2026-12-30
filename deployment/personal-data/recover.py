@@ -6,7 +6,6 @@ import json
 import os
 import runpy
 import signal
-import sys
 from pathlib import Path
 
 
@@ -86,6 +85,11 @@ def recover(engine, files, verify_application, report=progress):
             engine.save('failed')
         except BaseException:
             engine.save('inspection_required')
+        try:
+            engine.record['application_preserved_after_failure'] = verify_application() == engine.record['application_before']
+        except BaseException:
+            engine.record['application_preserved_after_failure'] = False
+        engine.save(engine.record['stage'])
         raise
 
 
