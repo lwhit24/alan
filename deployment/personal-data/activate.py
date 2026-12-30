@@ -98,7 +98,12 @@ class Activation:
 
     def networks(self, identity):
         values = json.loads(self.docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', identity))
-        return {key: {'id': item['NetworkID'], 'aliases': sorted(item.get('Aliases') or [])} for key, item in values.items()}
+        result = {}
+        for key, item in values.items():
+            details = json.loads(self.docker('network', 'inspect', key))[0]
+            require(details['Name'] == key and item['NetworkID'] in {'', details['Id']}, 'activation_network_changed')
+            result[key] = {'id': details['Id'], 'aliases': sorted(item.get('Aliases') or [])}
+        return result
 
     def matching(self, name):
         expected = self.record['containers'][name]
@@ -243,7 +248,7 @@ class Activation:
 
     def verify(self):
         query = "SELECT count(*) AS accounts,count(*) FILTER (WHERE source_refreshed_at IS NULL) AS unknown FROM analysis.accounts_current WHERE source_id='" + self.record['source_id'] + "'"
-        script = "import{Client}from'@modelcontextprotocol/sdk/client/index.js';import{StreamableHTTPClientTransport}from'@modelcontextprotocol/sdk/client/streamableHttp.js';import{ownerFetch}from'/app/src/providers/discovered/remote.ts';let token='';for await(const b of process.stdin)token+=b;const origin='http://alan-personal-sql:8080';const c=new Client({name:'private-warehouse-verifier',version:'1'});try{await c.connect(new StreamableHTTPClientTransport(new URL(origin+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}},fetch:ownerFetch(origin)}));const r=await c.callTool({name:'query_warehouse',arguments:{sql:" + json.dumps(query) + "}});const v=JSON.parse(r.content[0].text);if(r.isError||v.rows.length!==1||v.rows[0].accounts!=='37'||v.rows[0].unknown!=='37')process.exitCode=1;else console.log('{\"ok\":true,\"accounts\":37,\"unknown_source_freshness\":37}');await c.close()}catch{console.log('{\"ok\":false,\"code\":\"private_sql_verification_failed\"}');process.exitCode=1}"
+        script = "import{Client}from'@modelcontextprotocol/sdk/client/index.js';import{StreamableHTTPClientTransport}from'@modelcontextprotocol/sdk/client/streamableHttp.js';import{ownerFetch}from'/app/src/providers/discovered/remote.ts';let token='';for await(const b of process.stdin)token+=b;const origin='http://alan-personal-sql:8080';const c=new Client({name:'private-warehouse-verifier',version:'1'});const deadline=setTimeout(()=>process.exit(1),10000);deadline.unref();try{await c.connect(new StreamableHTTPClientTransport(new URL(origin+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}},fetch:ownerFetch(origin)}),{timeout:3000});const r=await c.callTool({name:'query_warehouse',arguments:{sql:" + json.dumps(query) + "}},undefined,{timeout:3000});const v=JSON.parse(r.content[0].text);if(r.isError||v.rows.length!==1||v.rows[0].accounts!=='37'||v.rows[0].unknown!=='37')process.exitCode=1;else console.log('{\"ok\":true,\"accounts\":37,\"unknown_source_freshness\":37}');await c.close();clearTimeout(deadline)}catch{console.log('{\"ok\":false,\"code\":\"private_sql_verification_failed\"}');process.exitCode=1}"
         result = None
         for attempt in range(15):
             require(self.matching('sql')['running'], 'sql_service_not_running')
