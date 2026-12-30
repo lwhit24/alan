@@ -1652,6 +1652,13 @@ try:
             batch={'source_id':sid,'batch_id':activated.record['batch_id'],'record_type':'account','retrieved_at':'2026-01-01T00:00:00Z','complete':True,'scope':{'synthetic':True},'records':[{'source_record_id':str(n),'source_updated_at':None,'source_refreshed_at':None,'payload':{'id':n,'name':'synthetic-private-account'}} for n in range(37)]}
             result=activated.n8n('execute',{'action':'execute','workflowId':draft['id'],'batch':batch})
             assert result['ok'] and result['record_count']==37 and result['replayed'] is False
+            activated.create('failure',outbound,runtime_image,['--entrypoint=node','--memory=256m','--cpus=.25','--pids-limit=64'],['-e',"process.stdout.write(JSON.stringify({ok:false,code:'provider_http_error',http_status:429,private_account:'synthetic-private-worker-value'}));process.exitCode=1"])
+            try:
+                activated.run('failure')
+                raise AssertionError('failed worker accepted')
+            except activation['Refused'] as error:
+                assert error.worker_code=='provider_http_error' and error.http_status==429
+                assert 'synthetic-private-worker-value' not in json.dumps(error.__dict__)
             completed=activated.start_sql()
             assert completed['private_sql_verified_from_alan'] and completed['account_count']==37
             sql_info=json.loads(original_docker('inspect',activated.record['containers']['sql']['id']))[0]

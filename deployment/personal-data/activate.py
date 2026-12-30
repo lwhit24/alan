@@ -197,6 +197,11 @@ class Activation:
         require(not any('alan-personal-sql' in (json.loads(self.docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', item)).get(outbound['Name'], {}).get('Aliases') or []) for item in outbound.get('Containers', {})), 'sql_alias_collision')
         image = json.loads(self.docker('image', 'inspect', server['image']))[0]
         require(image['Os'] == 'linux' and image['Architecture'] == 'amd64' and not any(value.split('=', 1)[0] not in {'PATH', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'NOD_ENVIRONMENT', 'NOD_DATA_ROOT', 'NOD_HOST'} for value in image['Config'].get('Env', [])), 'runtime_image_contract')
+        for service in inventory.values():
+            for mount in service['mounts']:
+                if mount['Type'] == 'volume':
+                    volume = json.loads(self.docker('volume', 'inspect', mount['Name']))[0]
+                    require(volume['Driver'] == 'local' and not volume.get('Options') and volume['Mountpoint'] == mount['Source'] and os.stat(volume['Mountpoint']).st_dev == os.stat('/').st_dev, 'persistent_volume_backup_filesystem')
         volumes = [item['Name'] for item in inventory['n8n']['mounts'] if item['Type'] == 'volume' and item['Destination'] == '/home/node/.n8n']
         require(len(volumes) == 1 and os.stat(json.loads(self.docker('volume', 'inspect', volumes[0]))[0]['Mountpoint']).st_dev == os.stat('/').st_dev, 'n8n_backup_filesystem')
         require(self.engine.sql(b"SELECT (SELECT count(*) FROM warehouse.records)=0 AND (SELECT count(*) FROM warehouse.sources)=0 AND to_regclass('warehouse.observation_batches') IS NULL AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='alan_observation_writer')").strip() == b't', 'warehouse_requires_empty_baseline')
