@@ -11,6 +11,7 @@ import runpy
 import secrets
 import signal
 import stat
+import subprocess
 import time
 import urllib.request
 import uuid
@@ -119,10 +120,25 @@ class Activation:
 
     def run(self, name, value=None, timeout=120):
         identity = self.matching(name)['id']
-        output = self.docker('start', '-a', '-i', identity, data=None if value is None else json.dumps(value).encode(), timeout=timeout)
+        result = subprocess.run(['docker', '--host=unix:///var/run/docker.sock', 'start', '-a', '-i', identity], input=None if value is None else json.dumps(value).encode(), capture_output=True, timeout=timeout, env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+        require(len(result.stdout) <= 4 * 1024 * 1024, 'worker_output_limit')
+        try:
+            output = json.loads(result.stdout)
+        except (ValueError, UnicodeError):
+            raise Refused('worker_output_invalid') from None
+        require(isinstance(output, dict), 'worker_output_contract')
         status = json.loads(self.docker('inspect', '--format', '{{json .State}}', identity))
-        require(not status['Running'] and status['ExitCode'] == 0 and not status['OOMKilled'], 'worker_failed')
-        return json.loads(output)
+        if result.returncode or status['Running'] or status['ExitCode'] or status['OOMKilled']:
+            error = Refused('worker_failed')
+            allowed = {'invalid_credential','invalid_collection_request','collection_request_limit','account_coverage_changed','account_identifier_contract_changed','provider_transport_error','provider_redirect_refused','provider_http_error','provider_timeout','response_content_type','response_size_limit','response_json_invalid','collection_failed','n8n_operation_failed'}
+            if output.get('code') in allowed:
+                error.worker_code = output['code']
+            if type(output.get('http_status')) is int and 100 <= output['http_status'] <= 599:
+                error.http_status = output['http_status']
+            if re.fullmatch('[A-Z0-9]{5}', output.get('error_class') or ''):
+                error.sqlstate = output['error_class']
+            raise error
+        return output
 
     def stop(self):
         for name in self.record['containers']:
@@ -316,6 +332,9 @@ if __name__ == '__main__':
         result = {'ok': False, 'code': getattr(error, 'code', type(error).__name__), 'automatic_retry_supported': False, 'credentials_and_data_retained': True}
         if getattr(error, 'status', None) is not None:
             result['exit_status'] = error.status
+        for field in ['worker_code', 'http_status']:
+            if getattr(error, field, None) is not None:
+                result[field] = getattr(error, field)
         if getattr(error, 'sqlstate', None):
             result['sqlstate'] = error.sqlstate
         print(json.dumps(result, sort_keys=True), flush=True)
