@@ -170,13 +170,27 @@ test(
       'sleep',
       'infinity',
     );
-    const script = `import json,runpy,sys
+    const script = `import json,runpy,shutil,sys
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
+recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
 root=Path(sys.argv[2])
 project=sys.argv[3]
 baseline_id=sys.argv[4]
 source=Path(sys.argv[1]).parent
+package=root/'package'
+package.mkdir(mode=0o700)
+for name in ['install.py',*m['PINS']]:
+    shutil.copyfile(source/name,package/name)
+    (package/name).chmod(0o400)
+assert recovery['load_installer'](package)['PINS']==m['PINS']
+package.chmod(0o755)
+try:
+    recovery['load_installer'](package)
+    raise AssertionError('non-private recovery package accepted')
+except SystemExit:
+    pass
+package.chmod(0o700)
 before=m['preserved'](m['inspect_container'](baseline_id))
 def unchanged():
     info=m['inspect_container'](baseline_id)
@@ -198,6 +212,16 @@ def analyst(target,sql):
     return m['docker']('exec',identity,'psql','-X','-U','personal_analyst','-d','personal','-At','-v','ON_ERROR_STOP=1','-c',sql)
 first=engine(root/'first',project)
 second=engine(root/'second',project+'-failure')
+third=engine(root/'third',project+'-recovery')
+fourth=engine(root/'fourth',project+'-recovery-refusal')
+def interrupted_start(target):
+    target.configure(files(target.config),'0'*40,'2026-01-01',before)
+    target.compose('create','--no-build','--pull','never',timeout=120)
+    target.record['containers']={service:m['preserved'](info) for service,info in target.inventory().items()}
+    target.save('starting')
+    target.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','180',timeout=240)
+    target.stop()
+    target.load('0'*40)
 try:
     result=first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
     assert result['stage']=='complete'
@@ -244,18 +268,61 @@ try:
     assert second.sql(b'SELECT count(*) FROM warehouse.sources').strip()==b'1'
     second.stop()
     assert second.record['secrets']
+    interrupted_start(third)
+    keys=third.record['secrets'].copy()
+    seen=[]
+    result=recovery['recover'](third,files(third.config),unchanged,seen.append)
+    assert result['stage']=='complete' and result['credentials_retained']
+    assert third.record['secrets']==keys
+    assert third.record['recovery']['status']=='complete'
+    assert seen==['recovery_starting','recovery_checking_empty','recovery_schema_applying','recovery_logins_applying','recovery_verifying']
+    assert analyst(third,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
+    try:
+        analyst(third,'SELECT * FROM warehouse.records')
+        raise AssertionError('recovered analyst raw read accepted')
+    except m['Refused']:
+        pass
+    third.stop()
+    try:
+        recovery['recover'](third,files(third.config),unchanged,seen.append)
+        raise AssertionError('recovery replay accepted')
+    except m['Refused'] as error:
+        assert error.code=='recovery_state_not_eligible'
+    assert all(not item['running'] for item in third.matching_containers().values())
+    retained(third)
+    interrupted_start(fourth)
+    recovery['start_project'](fourth)
+    fourth.sql(b"CREATE TABLE public.preserved(value text); INSERT INTO public.preserved VALUES ('synthetic-private-content');")
+    fourth.stop()
+    keys=fourth.record['secrets'].copy()
+    seen=[]
+    try:
+        recovery['recover'](fourth,files(fourth.config),unchanged,seen.append)
+        raise AssertionError('populated recovery accepted')
+    except m['Refused'] as error:
+        assert error.code=='warehouse_not_pristine'
+    assert seen==['recovery_starting','recovery_checking_empty']
+    assert fourth.record['stage']=='failed'
+    assert fourth.record['application_preserved_after_failure']
+    assert fourth.record['secrets']==keys
+    assert all(not item['running'] for item in fourth.matching_containers().values())
+    retained(fourth)
+    recovery['start_project'](fourth)
+    assert fourth.sql(b'SELECT value FROM public.preserved').strip()==b'synthetic-private-content'
+    assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
+    fourth.stop()
     unchanged()
-    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True}))
+    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True}))
 except BaseException as error:
     if getattr(error,'stderr',None):
         print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
     if getattr(error,'changed_fields',None):
-        for target in [first,second]:
+        for target in [first,second,third,fourth]:
             if target.record and target.record.get('containers'):
                 print(json.dumps({'expected':target.record['containers'],'actual':{service:m['preserved'](info) for service,info in target.inventory().items()}}),file=sys.stderr)
     raise
 finally:
-    for target in [first,second]:
+    for target in [first,second,third,fourth]:
         if (target.code/'compose.yaml').exists():
             target.compose('down','--volumes','--remove-orphans',timeout=120)
 `;
@@ -272,6 +339,8 @@ finally:
     try {
       const { stdout } = await exec(command, args, { timeout: 390000, maxBuffer: 1024 * 1024 });
       assert.equal(JSON.parse(stdout).original_unchanged, true);
+      assert.equal(JSON.parse(stdout).recovery_completed, true);
+      assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
     } finally {
       await docker('rm', '-f', '-v', baseline);
       const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';
