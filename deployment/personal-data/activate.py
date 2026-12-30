@@ -178,7 +178,7 @@ class Activation:
         require(warehouse.get('Labels', {}).get('com.docker.compose.project') == self.engine.project and n8n_db.get('Labels', {}).get('com.docker.compose.project') == self.engine.project, 'personal_network_project')
         backend = network(m, before['containers']['postgres']['id'], 'backend', True)
         require(outbound.get('Labels', {}).get('com.docker.compose.project') == backend.get('Labels', {}).get('com.docker.compose.project') and len({outbound['Id'], warehouse['Id'], n8n_db['Id'], backend['Id']}) == 4, 'network_isolation_contract')
-        require(not any('alan-personal-sql' in json.loads(self.docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', item)).get(outbound['Name'], {}).get('Aliases', []) for item in outbound.get('Containers', {})), 'sql_alias_collision')
+        require(not any('alan-personal-sql' in (json.loads(self.docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', item)).get(outbound['Name'], {}).get('Aliases') or []) for item in outbound.get('Containers', {})), 'sql_alias_collision')
         image = json.loads(self.docker('image', 'inspect', server['image']))[0]
         require(image['Os'] == 'linux' and image['Architecture'] == 'amd64' and not any(value.split('=', 1)[0] not in {'PATH', 'NODE_VERSION', 'YARN_VERSION', 'NODE_ENV', 'NOD_ENVIRONMENT', 'NOD_DATA_ROOT', 'NOD_HOST'} for value in image['Config'].get('Env', [])), 'runtime_image_contract')
         volumes = [item['Name'] for item in inventory['n8n']['mounts'] if item['Type'] == 'volume' and item['Destination'] == '/home/node/.n8n']

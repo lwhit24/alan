@@ -616,7 +616,7 @@ try:
             assert 'synthetic-private-account' not in (ag['STATE']/'activation.json').read_text()
             assert original_key not in (ag['STATE']/'activation.json').read_text()
     finally:
-        for name in activated.record.get('containers',{}):
+        for name in (activated.record or {}).get('containers',{}):
             original_docker('rm','-f',activated.record['containers'][name]['id'])
         original_docker('rm','-f',server_fixture)
         original_docker('rm','-f',database_fixture)
