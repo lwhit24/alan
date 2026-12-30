@@ -359,407 +359,6 @@ except m['Refused'] as error:
   }
 });
 
-test(
-  'bounded installer preserves other containers, refuses replay and retains data on failure',
-  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 540000 },
-  async () => {
-    const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
-    const project = `alan-install-test-${randomUUID()}`;
-    const baseline = await docker(
-      'run',
-      '--rm',
-      '-d',
-      '--pull=never',
-      '--network=none',
-      'postgres:17-alpine',
-      'sleep',
-      'infinity',
-    );
-    const script = `import hashlib,hmac,json,runpy,shutil,sys,threading,contextlib,io
-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-from pathlib import Path
-m=runpy.run_path(sys.argv[1])
-recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
-credentials=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-credential.py')))
-api_probe=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-probe.py')))
-root=Path(sys.argv[2])
-project=sys.argv[3]
-baseline_id=sys.argv[4]
-source=Path(sys.argv[1]).parent
-package=root/'package'
-package.mkdir(mode=0o700)
-for name in ['install.py',*m['PINS']]:
-    shutil.copyfile(source/name,package/name)
-    (package/name).chmod(0o400)
-assert recovery['load_installer'](package)['PINS']==m['PINS']
-package.chmod(0o755)
-try:
-    recovery['load_installer'](package)
-    raise AssertionError('non-private recovery package accepted')
-except SystemExit:
-    pass
-package.chmod(0o700)
-assert credentials['load_installer'](package)['PINS']==m['PINS']
-assert api_probe['load_installer'](package)['PINS']==m['PINS']
-before=m['preserved'](m['inspect_container'](baseline_id))
-def unchanged():
-    info=m['inspect_container'](baseline_id)
-    assert info['running']
-    assert m['preserved'](info)==before
-    return before
-def files(config):
-    result=m['payload'](source)
-    result['compose.yaml']=result['compose.yaml'].replace(b'/etc/alan-personal-data',str(config).encode()).replace(b'127.0.0.1:5679:5678',b'127.0.0.1::5678')
-    return result
-def engine(path,name):
-    path.mkdir(mode=0o700)
-    return m['Installation'](path/'code',path/'config',path/'state',name)
-def retained(target):
-    for name in ['warehouse-data','n8n-db-data','n8n-state']:
-        m['docker']('volume','inspect',target.project+'_'+name)
-def analyst(target,sql):
-    identity=target.matching_containers()['warehouse']['id']
-    return m['docker']('exec',identity,'psql','-X','-U','personal_analyst','-d','personal','-At','-v','ON_ERROR_STOP=1','-c',sql)
-api_requests=[]
-api_status=200
-class Provider(BaseHTTPRequestHandler):
-    def log_message(self,*args):
-        pass
-    def do_GET(self):
-        if self.path.startswith('/assets/'):
-            leaf=self.path.rsplit('/',1)[-1]
-            assert leaf in activation['PINS']
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write((source/leaf).read_bytes())
-            return
-        assert self.headers.get('x-api-key')=='synthetic-private-lunchflow-key'
-        api_requests.append(self.path)
-        self.send_response(api_status)
-        self.send_header('Content-Type','application/json')
-        self.end_headers()
-        self.wfile.write(json.dumps({'accounts':[{'id':1,'name':'synthetic-private-api-account'}],'total':1}).encode())
-server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
-threading.Thread(target=server.serve_forever,daemon=True).start()
-endpoint='http://127.0.0.1:'+str(server.server_port)+'/accounts'
-first=engine(root/'first',project)
-second=engine(root/'second',project+'-failure')
-third=engine(root/'third',project+'-recovery')
-fourth=engine(root/'fourth',project+'-recovery-refusal')
-def interrupted_start(target):
-    target.configure(files(target.config),'0'*40,'2026-01-01',before)
-    target.compose('create','--no-build','--pull','never',timeout=120)
-    target.record['containers']={service:m['preserved'](info) for service,info in target.inventory().items()}
-    target.save('starting')
-    target.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','180',timeout=240)
-    target.stop()
-    target.load('0'*40)
-try:
-    result=first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
-    assert result['stage']=='complete'
-    sentinel='synthetic-private-lunchflow-key'
-    original_secrets=first.record['secrets'].copy()
-    target=first.config/'secrets/lunchflow_api_key'
-    for invalid in ['',sentinel+'\\n','x'*4097,sentinel+'\\rheader']:
-        try:
-            credentials['store_credential'](first,invalid,unchanged)
-            raise AssertionError('unsafe credential accepted')
-        except credentials['Refused'] as error:
-            assert error.code=='invalid_credential'
-            assert sentinel not in json.dumps({'code':error.code})
-        assert not target.exists()
-    result=credentials['store_credential'](first,sentinel,unchanged)
-    assert result['credential_used'] is False
-    assert sentinel not in json.dumps(result) and sentinel not in first.journal.read_text()
-    assert target.read_text()==sentinel and target.stat().st_mode & 0o777==0o400 and target.stat().st_uid==0
-    assert first.record['secrets']==original_secrets
-    metadata=first.record['provider_credentials']['lunchflow']
-    assert metadata['algorithm']=='pbkdf2-sha256' and metadata['iterations']==600000
-    assert hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',target.read_bytes(),bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
-    assert not hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',b'wrong-synthetic-key',bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
-    first.check_files()
-    try:
-        credentials['store_credential'](first,'replacement-is-forbidden',unchanged)
-        raise AssertionError('credential overwrite accepted')
-    except credentials['Refused'] as error:
-        assert error.code=='provider_credential_exists'
-    assert target.read_text()==sentinel
-    metadata['probe']={}
-    try:
-        api_probe['read_bound_key'](first)
-        raise AssertionError('empty prior probe marker accepted')
-    except api_probe['Refused'] as error:
-        assert error.code=='probe_not_eligible'
-    del metadata['probe']
-    retained_verifier=metadata['verifier']
-    metadata['verifier']='0'*64
-    try:
-        api_probe['execute_probe'](first,unchanged,endpoint)
-        raise AssertionError('changed key binding accepted')
-    except api_probe['Refused'] as error:
-        assert error.code=='credential_binding_changed'
-    metadata['verifier']=retained_verifier
-    assert not api_requests and not metadata['used']
-    target.chmod(0o644)
-    try:
-        api_probe['execute_probe'](first,unchanged,endpoint)
-        raise AssertionError('unsafe key permissions accepted')
-    except m['Refused'] as error:
-        assert error.code=='file_permissions'
-    target.chmod(0o400)
-    assert not api_requests and not metadata['used']
-    result=api_probe['execute_probe'](first,unchanged,endpoint)
-    assert result['stage']=='authenticated' and result['application_preserved'] and result['credential_use_attempted']
-    assert result['account_count']==1 and result['reported_total_matches']
-    assert metadata['used'] and metadata['probe']['status']=='complete'
-    assert api_requests==['/accounts']
-    assert sentinel not in json.dumps(result) and 'synthetic-private-api-account' not in json.dumps(result)
-    assert sentinel not in first.journal.read_text() and 'synthetic-private-api-account' not in first.journal.read_text()
-    try:
-        api_probe['execute_probe'](first,unchanged,endpoint)
-        raise AssertionError('API probe replay accepted')
-    except api_probe['Refused'] as error:
-        assert error.code=='probe_not_eligible'
-    assert api_requests==['/accounts']
-    assert first.record['secrets']==original_secrets
-    assert analyst(first,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
-    try:
-        analyst(first,'SELECT * FROM warehouse.records')
-        raise AssertionError('raw read accepted')
-    except m['Refused']:
-        pass
-    keys=first.record['secrets'].copy()
-    try:
-        first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
-        raise AssertionError('replay accepted')
-    except m['Refused'] as error:
-        assert error.code=='installation_already_exists'
-    assert first.record['secrets']==keys
-    activation=runpy.run_path(str(source/'activate.py'))
-    ag=activation['Activation'].__init__.__globals__
-    for key,leaf in [('CODE','activation-code'),('STATE','activation-state'),('CONFIG','activation-config')]:
-        ag[key]=root/leaf
-    ag['SOURCE']='http://127.0.0.1:'+str(server.server_port)+'/assets/'
-    runtime_image=sys.argv[5]
-    repository=source.parent.parent
-    original_docker=m['docker']
-    def runtime_docker(*args,**kwargs):
-        if args and args[0]=='create' and runtime_image in args:
-            index=args.index(runtime_image)
-            args=(*args[:index],'-v',str(repository)+':/app:ro',*args[index:])
-        return original_docker(*args,**kwargs)
-    m['docker']=runtime_docker
-    outbound=original_docker('network','create','--label','com.docker.compose.network=outbound','--label','com.docker.compose.project=activation-fixture',project+'-outbound').decode().strip()
-    backend=original_docker('network','create','--internal','--label','com.docker.compose.network=backend','--label','com.docker.compose.project=activation-fixture',project+'-backend').decode().strip()
-    database_fixture=original_docker('run','-d','--pull=never','--network',backend,'postgres:17-alpine','sleep','infinity').decode().strip()
-    server_fixture=original_docker('run','-d','--pull=never','--network',outbound,'--user=1000:1000','--workdir=/app','-v',str(repository)+':/app:ro',runtime_image,'sleep','infinity').decode().strip()
-    runtime_image=m['inspect_container'](server_fixture)['image']
-    application={'revision':'fixture','containers':{'server':m['preserved'](m['inspect_container'](server_fixture)),'postgres':m['preserved'](m['inspect_container'](database_fixture))}}
-    first.record['application_before']=application
-    first.record['provider_credentials']['lunchflow']['probe']['account_count']=37
-    m['production_snapshot']=lambda:application
-    activated=activation['Activation'](m,first)
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            activated.prepare('0'*40,'2026-01-01')
-            original_key=(first.config/'secrets/lunchflow_api_key').read_text()
-            ag['bound_key'](first,m)
-            (first.config/'secrets/lunchflow_api_key').write_text('changed-synthetic-key')
-            try:
-                ag['bound_key'](first,m)
-                raise AssertionError('changed provider key accepted')
-            except activation['Refused'] as error:
-                assert error.code=='credential_changed'
-            (first.config/'secrets/lunchflow_api_key').write_text(original_key)
-            for name in ['workflow','collect','import','execute','sql']:
-                assert name not in activated.record['containers']
-            activated.create('workflow',outbound,runtime_image,['--read-only','--memory=256m','--cpus=.25','--pids-limit=64','--entrypoint=node','--workdir=/app','--mount','type=bind,src='+str(ag['CODE'])+',dst=/app/deployment/personal-data,readonly'],['/app/deployment/personal-data/observations-workflow.mjs'])
-            draft=activated.run('workflow')
-            assert not draft['active'] and len(draft['nodes'])==4
-            draft['id']=activated.record['workflow_id']
-            draft['nodes'][-1]['credentials']={'postgres':{'id':activated.record['credential_id'],'name':'Synthetic ingestion only'}}
-            credential=[{'id':activated.record['credential_id'],'name':'Synthetic ingestion only','type':'postgres','data':{'host':'warehouse','port':5432,'database':'personal','user':'personal_ingest','password':(first.config/'secrets/ingest_password').read_text(),'ssl':'disable'}}]
-            first.sql((ag['CODE']/'observations.sql').read_bytes())
-            first.sql((ag['CODE']/'query-permissions.sql').read_bytes())
-            assert analyst(first,'SHOW log_min_messages').strip()==b'panic'
-            sid=activated.record['source_id']
-            first.sql(("INSERT INTO warehouse.sources(source_id,provider) VALUES ('"+sid+"','synthetic')").encode())
-            assert activated.n8n('import',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':credential})=={'ok':True,'stage':'draft_imported'}
-            batch={'source_id':sid,'batch_id':activated.record['batch_id'],'record_type':'account','retrieved_at':'2026-01-01T00:00:00Z','complete':True,'scope':{'synthetic':True},'records':[{'source_record_id':str(n),'source_updated_at':None,'source_refreshed_at':None,'payload':{'id':n,'name':'synthetic-private-account'}} for n in range(37)]}
-            result=activated.n8n('execute',{'action':'execute','workflowId':draft['id'],'batch':batch})
-            assert result['ok'] and result['record_count']==37 and result['replayed'] is False
-            completed=activated.start_sql()
-            assert completed['private_sql_verified_from_alan'] and completed['account_count']==37
-            sql_info=json.loads(original_docker('inspect',activated.record['containers']['sql']['id']))[0]
-            assert not sql_info['HostConfig']['PortBindings'] and sql_info['HostConfig']['ReadonlyRootfs']
-            assert sql_info['HostConfig']['LogConfig']['Type']=='none'
-            for item in activated.record['containers'].values():
-                assert json.loads(original_docker('inspect',item['id']))[0]['HostConfig']['LogConfig']['Type']=='none'
-            del activated.record['containers']['workflow']
-            original_docker('rm','alan-personal-workflow')
-            try:
-                activated.prepare('0'*40,'2026-01-01')
-                raise AssertionError('activation replay accepted')
-            except activation['Refused'] as error:
-                assert error.code=='activation_state_exists'
-            current=activated.record['containers']['execute']
-            saved_image=current['image']
-            current['image']='sha256:'+'0'*64
-            try:
-                activated.stop()
-                raise AssertionError('changed worker accepted')
-            except activation['Refused'] as error:
-                assert error.code=='activation_container_changed'
-            current['image']=saved_image
-            activated.stop()
-            assert (ag['CONFIG']/'mcp_token').exists() and (ag['STATE']/'activation.json').exists()
-            assert 'synthetic-private-account' not in (ag['STATE']/'activation.json').read_text()
-            assert original_key not in (ag['STATE']/'activation.json').read_text()
-    finally:
-        for name in (activated.record or {}).get('containers',{}):
-            original_docker('rm','-f',activated.record['containers'][name]['id'])
-        original_docker('rm','-f',server_fixture)
-        original_docker('rm','-f',database_fixture)
-        original_docker('network','rm',backend,outbound)
-        m['docker']=original_docker
-    first.stop()
-    retained(first)
-    assert all(not item['running'] for item in first.matching_containers().values())
-    loaded=m['Installation'](first.code,first.config,first.state,first.project)
-    loaded.load('0'*40)
-    try:
-        loaded.load('1'*40)
-        raise AssertionError('wrong installation binding accepted')
-    except m['Refused'] as error:
-        assert error.code=='installation_binding'
-    save=second.save
-    def failure(stage):
-        save(stage)
-        if stage=='verifying':
-            second.sql(b"INSERT INTO warehouse.sources(source_id,provider) VALUES ('00000000-0000-4000-8000-000000000001','synthetic')")
-            raise RuntimeError('synthetic failure after schema and login commit')
-    second.save=failure
-    try:
-        second.install(files(second.config),'0'*40,'2026-01-01',before,unchanged)
-        raise AssertionError('failure injection did not run')
-    except RuntimeError:
-        pass
-    assert second.record['stage']=='failed'
-    assert second.record['application_preserved_after_failure']
-    assert all(not item['running'] for item in second.matching_containers().values())
-    retained(second)
-    second.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','60','warehouse',timeout=90)
-    assert second.sql(b'SELECT count(*) FROM warehouse.sources').strip()==b'1'
-    second.stop()
-    assert second.record['secrets']
-    interrupted_start(third)
-    keys=third.record['secrets'].copy()
-    seen=[]
-    result=recovery['recover'](third,files(third.config),unchanged,seen.append)
-    assert result['stage']=='complete' and result['credentials_retained']
-    assert third.record['secrets']==keys
-    assert third.record['recovery']['status']=='complete'
-    assert seen==['recovery_starting','recovery_checking_empty','recovery_schema_applying','recovery_logins_applying','recovery_verifying']
-    assert analyst(third,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
-    try:
-        analyst(third,'SELECT * FROM warehouse.records')
-        raise AssertionError('recovered analyst raw read accepted')
-    except m['Refused']:
-        pass
-    credentials['store_credential'](third,sentinel,unchanged)
-    api_status=429
-    try:
-        api_probe['execute_probe'](third,unchanged,endpoint)
-        raise AssertionError('provider HTTP failure accepted')
-    except api_probe['Refused'] as error:
-        report=api_probe['failure_report'](error)
-        assert report['http_status']==429 and report['credential_use_attempted']
-        assert sentinel not in json.dumps(report)
-    assert third.record['provider_credentials']['lunchflow']['probe']['status']=='failed'
-    assert api_requests==['/accounts','/accounts']
-    try:
-        api_probe['execute_probe'](third,unchanged,endpoint)
-        raise AssertionError('failed API probe retried')
-    except api_probe['Refused'] as error:
-        assert error.code=='probe_not_eligible'
-    assert api_requests==['/accounts','/accounts']
-    third.stop()
-    try:
-        recovery['recover'](third,files(third.config),unchanged,seen.append)
-        raise AssertionError('recovery replay accepted')
-    except m['Refused'] as error:
-        assert error.code=='recovery_state_not_eligible'
-    assert all(not item['running'] for item in third.matching_containers().values())
-    retained(third)
-    interrupted_start(fourth)
-    recovery['start_project'](fourth)
-    fourth.sql(b"CREATE TABLE public.preserved(value text); INSERT INTO public.preserved VALUES ('synthetic-private-content');")
-    fourth.stop()
-    keys=fourth.record['secrets'].copy()
-    seen=[]
-    try:
-        recovery['recover'](fourth,files(fourth.config),unchanged,seen.append)
-        raise AssertionError('populated recovery accepted')
-    except m['Refused'] as error:
-        assert error.code=='warehouse_not_pristine'
-    assert seen==['recovery_starting','recovery_checking_empty']
-    assert fourth.record['stage']=='failed'
-    assert fourth.record['application_preserved_after_failure']
-    assert fourth.record['secrets']==keys
-    assert all(not item['running'] for item in fourth.matching_containers().values())
-    retained(fourth)
-    recovery['start_project'](fourth)
-    assert fourth.sql(b'SELECT value FROM public.preserved').strip()==b'synthetic-private-content'
-    assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
-    fourth.stop()
-    unchanged()
-    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True,'private_credential_stored':True,'api_probe_bound_and_fenced':True}))
-except BaseException as error:
-    if getattr(error,'stderr',None):
-        print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
-    if getattr(error,'changed_fields',None):
-        for target in [first,second,third,fourth]:
-            if target.record and target.record.get('containers'):
-                print(json.dumps({'expected':target.record['containers'],'actual':{service:m['preserved'](info) for service,info in target.inventory().items()}}),file=sys.stderr)
-    raise
-finally:
-    server.shutdown()
-    server.server_close()
-    for target in [first,second,third,fourth]:
-        if (target.code/'compose.yaml').exists():
-            target.compose('down','--volumes','--remove-orphans',timeout=120)
-`;
-    const command = process.getuid?.() === 0 ? 'python3' : 'sudo';
-    const args = [
-      ...(command === 'sudo' ? ['-n', 'python3'] : []),
-      '-c',
-      script,
-      fileURLToPath(new URL('./install.py', import.meta.url)),
-      fixtures,
-      project,
-      baseline,
-      process.env.ALAN_TEST_SQL_IMAGE,
-    ];
-    try {
-      const { stdout } = await exec(command, args, { timeout: 510000, maxBuffer: 1024 * 1024 });
-      assert.equal(JSON.parse(stdout).original_unchanged, true);
-      assert.equal(JSON.parse(stdout).recovery_completed, true);
-      assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
-      assert.equal(JSON.parse(stdout).private_credential_stored, true);
-      assert.equal(JSON.parse(stdout).api_probe_bound_and_fenced, true);
-    } finally {
-      await docker('rm', '-f', '-v', baseline);
-      const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';
-      await exec(command, [
-        ...(command === 'sudo' ? ['-n', 'python3'] : []),
-        '-c',
-        cleanup,
-        fixtures,
-      ]);
-    }
-  },
-);
-
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
   const container = await docker(
     'run',
@@ -1823,3 +1422,404 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
     await docker('rm', '-f', '-v', container);
   }
 });
+
+test(
+  'bounded installer preserves other containers, refuses replay and retains data on failure',
+  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 540000 },
+  async () => {
+    const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
+    const project = `alan-install-test-${randomUUID()}`;
+    const baseline = await docker(
+      'run',
+      '--rm',
+      '-d',
+      '--pull=never',
+      '--network=none',
+      'postgres:17-alpine',
+      'sleep',
+      'infinity',
+    );
+    const script = `import hashlib,hmac,json,runpy,shutil,sys,threading,contextlib,io
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+m=runpy.run_path(sys.argv[1])
+recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
+credentials=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-credential.py')))
+api_probe=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-probe.py')))
+root=Path(sys.argv[2])
+project=sys.argv[3]
+baseline_id=sys.argv[4]
+source=Path(sys.argv[1]).parent
+package=root/'package'
+package.mkdir(mode=0o700)
+for name in ['install.py',*m['PINS']]:
+    shutil.copyfile(source/name,package/name)
+    (package/name).chmod(0o400)
+assert recovery['load_installer'](package)['PINS']==m['PINS']
+package.chmod(0o755)
+try:
+    recovery['load_installer'](package)
+    raise AssertionError('non-private recovery package accepted')
+except SystemExit:
+    pass
+package.chmod(0o700)
+assert credentials['load_installer'](package)['PINS']==m['PINS']
+assert api_probe['load_installer'](package)['PINS']==m['PINS']
+before=m['preserved'](m['inspect_container'](baseline_id))
+def unchanged():
+    info=m['inspect_container'](baseline_id)
+    assert info['running']
+    assert m['preserved'](info)==before
+    return before
+def files(config):
+    result=m['payload'](source)
+    result['compose.yaml']=result['compose.yaml'].replace(b'/etc/alan-personal-data',str(config).encode()).replace(b'127.0.0.1:5679:5678',b'127.0.0.1::5678')
+    return result
+def engine(path,name):
+    path.mkdir(mode=0o700)
+    return m['Installation'](path/'code',path/'config',path/'state',name)
+def retained(target):
+    for name in ['warehouse-data','n8n-db-data','n8n-state']:
+        m['docker']('volume','inspect',target.project+'_'+name)
+def analyst(target,sql):
+    identity=target.matching_containers()['warehouse']['id']
+    return m['docker']('exec',identity,'psql','-X','-U','personal_analyst','-d','personal','-At','-v','ON_ERROR_STOP=1','-c',sql)
+api_requests=[]
+api_status=200
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+    def do_GET(self):
+        if self.path.startswith('/assets/'):
+            leaf=self.path.rsplit('/',1)[-1]
+            assert leaf in activation['PINS']
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write((source/leaf).read_bytes())
+            return
+        assert self.headers.get('x-api-key')=='synthetic-private-lunchflow-key'
+        api_requests.append(self.path)
+        self.send_response(api_status)
+        self.send_header('Content-Type','application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({'accounts':[{'id':1,'name':'synthetic-private-api-account'}],'total':1}).encode())
+server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+endpoint='http://127.0.0.1:'+str(server.server_port)+'/accounts'
+first=engine(root/'first',project)
+second=engine(root/'second',project+'-failure')
+third=engine(root/'third',project+'-recovery')
+fourth=engine(root/'fourth',project+'-recovery-refusal')
+def interrupted_start(target):
+    target.configure(files(target.config),'0'*40,'2026-01-01',before)
+    target.compose('create','--no-build','--pull','never',timeout=120)
+    target.record['containers']={service:m['preserved'](info) for service,info in target.inventory().items()}
+    target.save('starting')
+    target.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','180',timeout=240)
+    target.stop()
+    target.load('0'*40)
+try:
+    result=first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
+    assert result['stage']=='complete'
+    sentinel='synthetic-private-lunchflow-key'
+    original_secrets=first.record['secrets'].copy()
+    target=first.config/'secrets/lunchflow_api_key'
+    for invalid in ['',sentinel+'\\n','x'*4097,sentinel+'\\rheader']:
+        try:
+            credentials['store_credential'](first,invalid,unchanged)
+            raise AssertionError('unsafe credential accepted')
+        except credentials['Refused'] as error:
+            assert error.code=='invalid_credential'
+            assert sentinel not in json.dumps({'code':error.code})
+        assert not target.exists()
+    result=credentials['store_credential'](first,sentinel,unchanged)
+    assert result['credential_used'] is False
+    assert sentinel not in json.dumps(result) and sentinel not in first.journal.read_text()
+    assert target.read_text()==sentinel and target.stat().st_mode & 0o777==0o400 and target.stat().st_uid==0
+    assert first.record['secrets']==original_secrets
+    metadata=first.record['provider_credentials']['lunchflow']
+    assert metadata['algorithm']=='pbkdf2-sha256' and metadata['iterations']==600000
+    assert hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',target.read_bytes(),bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
+    assert not hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',b'wrong-synthetic-key',bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
+    first.check_files()
+    try:
+        credentials['store_credential'](first,'replacement-is-forbidden',unchanged)
+        raise AssertionError('credential overwrite accepted')
+    except credentials['Refused'] as error:
+        assert error.code=='provider_credential_exists'
+    assert target.read_text()==sentinel
+    metadata['probe']={}
+    try:
+        api_probe['read_bound_key'](first)
+        raise AssertionError('empty prior probe marker accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    del metadata['probe']
+    retained_verifier=metadata['verifier']
+    metadata['verifier']='0'*64
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('changed key binding accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='credential_binding_changed'
+    metadata['verifier']=retained_verifier
+    assert not api_requests and not metadata['used']
+    target.chmod(0o644)
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('unsafe key permissions accepted')
+    except m['Refused'] as error:
+        assert error.code=='file_permissions'
+    target.chmod(0o400)
+    assert not api_requests and not metadata['used']
+    result=api_probe['execute_probe'](first,unchanged,endpoint)
+    assert result['stage']=='authenticated' and result['application_preserved'] and result['credential_use_attempted']
+    assert result['account_count']==1 and result['reported_total_matches']
+    assert metadata['used'] and metadata['probe']['status']=='complete'
+    assert api_requests==['/accounts']
+    assert sentinel not in json.dumps(result) and 'synthetic-private-api-account' not in json.dumps(result)
+    assert sentinel not in first.journal.read_text() and 'synthetic-private-api-account' not in first.journal.read_text()
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('API probe replay accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    assert api_requests==['/accounts']
+    assert first.record['secrets']==original_secrets
+    assert analyst(first,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
+    try:
+        analyst(first,'SELECT * FROM warehouse.records')
+        raise AssertionError('raw read accepted')
+    except m['Refused']:
+        pass
+    keys=first.record['secrets'].copy()
+    try:
+        first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
+        raise AssertionError('replay accepted')
+    except m['Refused'] as error:
+        assert error.code=='installation_already_exists'
+    assert first.record['secrets']==keys
+    activation=runpy.run_path(str(source/'activate.py'))
+    ag=activation['Activation'].__init__.__globals__
+    for key,leaf in [('CODE','activation-code'),('STATE','activation-state'),('CONFIG','activation-config')]:
+        ag[key]=root/leaf
+    ag['SOURCE']='http://127.0.0.1:'+str(server.server_port)+'/assets/'
+    runtime_image=sys.argv[5]
+    repository=source.parent.parent
+    original_docker=m['docker']
+    def runtime_docker(*args,**kwargs):
+        if args and args[0]=='create' and runtime_image in args:
+            index=args.index(runtime_image)
+            args=(*args[:index],'-v',str(repository)+':/app:ro',*args[index:])
+        return original_docker(*args,**kwargs)
+    m['docker']=runtime_docker
+    outbound=original_docker('network','create','--label','com.docker.compose.network=outbound','--label','com.docker.compose.project=activation-fixture',project+'-outbound').decode().strip()
+    backend=original_docker('network','create','--internal','--label','com.docker.compose.network=backend','--label','com.docker.compose.project=activation-fixture',project+'-backend').decode().strip()
+    database_fixture=original_docker('run','-d','--pull=never','--network',backend,'postgres:17-alpine','sleep','infinity').decode().strip()
+    server_fixture=original_docker('run','-d','--pull=never','--network',outbound,'--user=1000:1000','--workdir=/app','-v',str(repository)+':/app:ro',runtime_image,'sleep','infinity').decode().strip()
+    runtime_image=m['inspect_container'](server_fixture)['image']
+    application={'revision':'fixture','containers':{'server':m['preserved'](m['inspect_container'](server_fixture)),'postgres':m['preserved'](m['inspect_container'](database_fixture))}}
+    first.record['application_before']=application
+    first.record['provider_credentials']['lunchflow']['probe']['account_count']=37
+    m['production_snapshot']=lambda:application
+    activated=activation['Activation'](m,first)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            activated.prepare('0'*40,'2026-01-01')
+            original_key=(first.config/'secrets/lunchflow_api_key').read_text()
+            ag['bound_key'](first,m)
+            (first.config/'secrets/lunchflow_api_key').write_text('changed-synthetic-key')
+            try:
+                ag['bound_key'](first,m)
+                raise AssertionError('changed provider key accepted')
+            except activation['Refused'] as error:
+                assert error.code=='credential_changed'
+            (first.config/'secrets/lunchflow_api_key').write_text(original_key)
+            for name in ['workflow','collect','import','execute','sql']:
+                assert name not in activated.record['containers']
+            activated.create('workflow',outbound,runtime_image,['--read-only','--memory=256m','--cpus=.25','--pids-limit=64','--entrypoint=node','--workdir=/app','--mount','type=bind,src='+str(ag['CODE'])+',dst=/app/deployment/personal-data,readonly'],['/app/deployment/personal-data/observations-workflow.mjs'])
+            draft=activated.run('workflow')
+            assert not draft['active'] and len(draft['nodes'])==4
+            draft['id']=activated.record['workflow_id']
+            draft['nodes'][-1]['credentials']={'postgres':{'id':activated.record['credential_id'],'name':'Synthetic ingestion only'}}
+            credential=[{'id':activated.record['credential_id'],'name':'Synthetic ingestion only','type':'postgres','data':{'host':'warehouse','port':5432,'database':'personal','user':'personal_ingest','password':(first.config/'secrets/ingest_password').read_text(),'ssl':'disable'}}]
+            first.sql((ag['CODE']/'observations.sql').read_bytes())
+            first.sql((ag['CODE']/'query-permissions.sql').read_bytes())
+            assert analyst(first,'SHOW log_min_messages').strip()==b'panic'
+            sid=activated.record['source_id']
+            first.sql(("INSERT INTO warehouse.sources(source_id,provider) VALUES ('"+sid+"','synthetic')").encode())
+            assert activated.n8n('import',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':credential})=={'ok':True,'stage':'draft_imported'}
+            batch={'source_id':sid,'batch_id':activated.record['batch_id'],'record_type':'account','retrieved_at':'2026-01-01T00:00:00Z','complete':True,'scope':{'synthetic':True},'records':[{'source_record_id':str(n),'source_updated_at':None,'source_refreshed_at':None,'payload':{'id':n,'name':'synthetic-private-account'}} for n in range(37)]}
+            result=activated.n8n('execute',{'action':'execute','workflowId':draft['id'],'batch':batch})
+            assert result['ok'] and result['record_count']==37 and result['replayed'] is False
+            completed=activated.start_sql()
+            assert completed['private_sql_verified_from_alan'] and completed['account_count']==37
+            sql_info=json.loads(original_docker('inspect',activated.record['containers']['sql']['id']))[0]
+            assert not sql_info['HostConfig']['PortBindings'] and sql_info['HostConfig']['ReadonlyRootfs']
+            assert sql_info['HostConfig']['LogConfig']['Type']=='none'
+            for item in activated.record['containers'].values():
+                assert json.loads(original_docker('inspect',item['id']))[0]['HostConfig']['LogConfig']['Type']=='none'
+            del activated.record['containers']['workflow']
+            original_docker('rm','alan-personal-workflow')
+            try:
+                activated.prepare('0'*40,'2026-01-01')
+                raise AssertionError('activation replay accepted')
+            except activation['Refused'] as error:
+                assert error.code=='activation_state_exists'
+            current=activated.record['containers']['execute']
+            saved_image=current['image']
+            current['image']='sha256:'+'0'*64
+            try:
+                activated.stop()
+                raise AssertionError('changed worker accepted')
+            except activation['Refused'] as error:
+                assert error.code=='activation_container_changed'
+            current['image']=saved_image
+            activated.stop()
+            assert (ag['CONFIG']/'mcp_token').exists() and (ag['STATE']/'activation.json').exists()
+            assert 'synthetic-private-account' not in (ag['STATE']/'activation.json').read_text()
+            assert original_key not in (ag['STATE']/'activation.json').read_text()
+    finally:
+        for name in (activated.record or {}).get('containers',{}):
+            original_docker('rm','-f',activated.record['containers'][name]['id'])
+        original_docker('rm','-f',server_fixture)
+        original_docker('rm','-f',database_fixture)
+        original_docker('network','rm',backend,outbound)
+        m['docker']=original_docker
+    first.stop()
+    retained(first)
+    assert all(not item['running'] for item in first.matching_containers().values())
+    loaded=m['Installation'](first.code,first.config,first.state,first.project)
+    loaded.load('0'*40)
+    try:
+        loaded.load('1'*40)
+        raise AssertionError('wrong installation binding accepted')
+    except m['Refused'] as error:
+        assert error.code=='installation_binding'
+    save=second.save
+    def failure(stage):
+        save(stage)
+        if stage=='verifying':
+            second.sql(b"INSERT INTO warehouse.sources(source_id,provider) VALUES ('00000000-0000-4000-8000-000000000001','synthetic')")
+            raise RuntimeError('synthetic failure after schema and login commit')
+    second.save=failure
+    try:
+        second.install(files(second.config),'0'*40,'2026-01-01',before,unchanged)
+        raise AssertionError('failure injection did not run')
+    except RuntimeError:
+        pass
+    assert second.record['stage']=='failed'
+    assert second.record['application_preserved_after_failure']
+    assert all(not item['running'] for item in second.matching_containers().values())
+    retained(second)
+    second.compose('up','-d','--no-recreate','--no-build','--pull','never','--wait','--wait-timeout','60','warehouse',timeout=90)
+    assert second.sql(b'SELECT count(*) FROM warehouse.sources').strip()==b'1'
+    second.stop()
+    assert second.record['secrets']
+    interrupted_start(third)
+    keys=third.record['secrets'].copy()
+    seen=[]
+    result=recovery['recover'](third,files(third.config),unchanged,seen.append)
+    assert result['stage']=='complete' and result['credentials_retained']
+    assert third.record['secrets']==keys
+    assert third.record['recovery']['status']=='complete'
+    assert seen==['recovery_starting','recovery_checking_empty','recovery_schema_applying','recovery_logins_applying','recovery_verifying']
+    assert analyst(third,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
+    try:
+        analyst(third,'SELECT * FROM warehouse.records')
+        raise AssertionError('recovered analyst raw read accepted')
+    except m['Refused']:
+        pass
+    credentials['store_credential'](third,sentinel,unchanged)
+    api_status=429
+    try:
+        api_probe['execute_probe'](third,unchanged,endpoint)
+        raise AssertionError('provider HTTP failure accepted')
+    except api_probe['Refused'] as error:
+        report=api_probe['failure_report'](error)
+        assert report['http_status']==429 and report['credential_use_attempted']
+        assert sentinel not in json.dumps(report)
+    assert third.record['provider_credentials']['lunchflow']['probe']['status']=='failed'
+    assert api_requests==['/accounts','/accounts']
+    try:
+        api_probe['execute_probe'](third,unchanged,endpoint)
+        raise AssertionError('failed API probe retried')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    assert api_requests==['/accounts','/accounts']
+    third.stop()
+    try:
+        recovery['recover'](third,files(third.config),unchanged,seen.append)
+        raise AssertionError('recovery replay accepted')
+    except m['Refused'] as error:
+        assert error.code=='recovery_state_not_eligible'
+    assert all(not item['running'] for item in third.matching_containers().values())
+    retained(third)
+    interrupted_start(fourth)
+    recovery['start_project'](fourth)
+    fourth.sql(b"CREATE TABLE public.preserved(value text); INSERT INTO public.preserved VALUES ('synthetic-private-content');")
+    fourth.stop()
+    keys=fourth.record['secrets'].copy()
+    seen=[]
+    try:
+        recovery['recover'](fourth,files(fourth.config),unchanged,seen.append)
+        raise AssertionError('populated recovery accepted')
+    except m['Refused'] as error:
+        assert error.code=='warehouse_not_pristine'
+    assert seen==['recovery_starting','recovery_checking_empty']
+    assert fourth.record['stage']=='failed'
+    assert fourth.record['application_preserved_after_failure']
+    assert fourth.record['secrets']==keys
+    assert all(not item['running'] for item in fourth.matching_containers().values())
+    retained(fourth)
+    recovery['start_project'](fourth)
+    assert fourth.sql(b'SELECT value FROM public.preserved').strip()==b'synthetic-private-content'
+    assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
+    fourth.stop()
+    unchanged()
+    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True,'private_credential_stored':True,'api_probe_bound_and_fenced':True}))
+except BaseException as error:
+    if getattr(error,'stderr',None):
+        print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
+    if getattr(error,'changed_fields',None):
+        for target in [first,second,third,fourth]:
+            if target.record and target.record.get('containers'):
+                print(json.dumps({'expected':target.record['containers'],'actual':{service:m['preserved'](info) for service,info in target.inventory().items()}}),file=sys.stderr)
+    raise
+finally:
+    server.shutdown()
+    server.server_close()
+    for target in [first,second,third,fourth]:
+        if (target.code/'compose.yaml').exists():
+            target.compose('down','--volumes','--remove-orphans',timeout=120)
+`;
+    const command = process.getuid?.() === 0 ? 'python3' : 'sudo';
+    const args = [
+      ...(command === 'sudo' ? ['-n', 'python3'] : []),
+      '-c',
+      script,
+      fileURLToPath(new URL('./install.py', import.meta.url)),
+      fixtures,
+      project,
+      baseline,
+      process.env.ALAN_TEST_SQL_IMAGE,
+    ];
+    try {
+      const { stdout } = await exec(command, args, { timeout: 510000, maxBuffer: 1024 * 1024 });
+      assert.equal(JSON.parse(stdout).original_unchanged, true);
+      assert.equal(JSON.parse(stdout).recovery_completed, true);
+      assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
+      assert.equal(JSON.parse(stdout).private_credential_stored, true);
+      assert.equal(JSON.parse(stdout).api_probe_bound_and_fenced, true);
+    } finally {
+      await docker('rm', '-f', '-v', baseline);
+      const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';
+      await exec(command, [
+        ...(command === 'sudo' ? ['-n', 'python3'] : []),
+        '-c',
+        cleanup,
+        fixtures,
+      ]);
+    }
+  },
+);
