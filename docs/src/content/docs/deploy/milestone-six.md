@@ -19,7 +19,7 @@ The owner delegates repository development to agents, including pulls, developme
 
 ### Current reconciliation
 
-Main at the start of this continuation is `2b2389ee` (merged PR #22). PR #20 added isolated staging/roles, the n8n scaffold and internal query adapter. PR #21 validated actual disposable n8n execution. PR #22 validated synthetic logical database restoration and restored grants. None installs personal infrastructure or exposes SQL to Alan.
+Main entering private REST-credential preparation is `7c0355a2` (merged PR #26). PR #20 added isolated staging/roles, the n8n scaffold and internal query adapter; PR #21 validated actual disposable n8n execution; PR #22 validated synthetic logical database restoration and restored grants. PRs #23–26 added and delivered the approved offline infrastructure and recovery helpers. The owner has now confirmed the empty offline installation. REST ingestion and SQL access from Alan remain outstanding.
 
 Fresh read-only [verification run 52726579415](https://github.com/lwhit24/alan/actions/runs/52726579415) reports production healthy at `2a882720` at 10:02 UTC on 30 December 2026, image-identity contract 2 and successful private-network logout. A workflow's requested revision is not evidence that the revision is deployed. Personal infrastructure is not certified as installed by an application health report.
 
