@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import signal
+import time
 from pathlib import Path
 
 
@@ -34,6 +35,19 @@ def progress(stage):
     print(json.dumps({'ok': True, 'stage': stage}, sort_keys=True), flush=True)
 
 
+def start_project(engine):
+    m = engine.install.__func__.__globals__
+    engine.compose('start', timeout=120)
+    deadline = time.monotonic() + 180
+    while True:
+        inventory = engine.matching_containers()
+        m['require'](all(item['running'] for item in inventory.values()), 'recovery_project_stopped')
+        if all(item['health'] == 'healthy' for item in inventory.values()):
+            return
+        m['require'](time.monotonic() < deadline, 'recovery_project_health_timeout')
+        time.sleep(2)
+
+
 def recover(engine, files, verify_application, report=progress):
     m = engine.install.__func__.__globals__
     require = m['require']
@@ -49,7 +63,7 @@ def recover(engine, files, verify_application, report=progress):
     try:
         engine.save('recovery_starting')
         report('recovery_starting')
-        engine.compose('start', '--wait', '--wait-timeout', '180', timeout=240)
+        start_project(engine)
         inventory = engine.matching_containers()
         require(all(item['running'] and item['health'] == 'healthy' for item in inventory.values()), 'recovery_project_health')
         engine.save('recovery_checking_empty')

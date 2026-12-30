@@ -291,7 +291,7 @@ try:
     assert all(not item['running'] for item in third.matching_containers().values())
     retained(third)
     interrupted_start(fourth)
-    fourth.compose('start','--wait','--wait-timeout','180',timeout=240)
+    recovery['start_project'](fourth)
     fourth.sql(b"CREATE TABLE public.preserved(value text); INSERT INTO public.preserved VALUES ('synthetic-private-content');")
     fourth.stop()
     keys=fourth.record['secrets'].copy()
@@ -307,7 +307,7 @@ try:
     assert fourth.record['secrets']==keys
     assert all(not item['running'] for item in fourth.matching_containers().values())
     retained(fourth)
-    fourth.compose('start','--wait','--wait-timeout','180',timeout=240)
+    recovery['start_project'](fourth)
     assert fourth.sql(b'SELECT value FROM public.preserved').strip()==b'synthetic-private-content'
     assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
     fourth.stop()
