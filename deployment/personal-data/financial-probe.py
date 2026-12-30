@@ -128,6 +128,8 @@ class Probe:
         return request
 
     def execute(self, request):
+        _, accounts = self.context()
+        require(any(int(account['account_id']) == request['accountId'] for account in accounts), 'selected_account_changed')
         identity = self.guard.matching('probe')['id']
         self.save('financial_requests_attempting')
         result = subprocess.run(['docker', '--host=unix:///var/run/docker.sock', 'start', '-a', '-i', identity], input=json.dumps(request).encode(), capture_output=True, timeout=85, env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})

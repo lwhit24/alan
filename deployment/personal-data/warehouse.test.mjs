@@ -1861,6 +1861,14 @@ try:
                 except financial['Refused'] as error:
                     assert error.code=='financial_payload_checksum'
                 request=fp.prepare('0'*40,prior,'1',payload)
+                first.sql(("UPDATE warehouse.sources SET enabled=false WHERE source_id='"+sid+"'").encode())
+                try:
+                    fp.execute(request)
+                    raise AssertionError('source pause after private choice ignored')
+                except financial['Refused'] as error:
+                    assert error.code=='source_paused_or_missing'
+                assert not fp.guard.matching('probe')['running']
+                first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
                 report=fp.execute(request)
                 assert report['requests_completed']==3 and report['including_pending']['missing_id_count']==1
                 assert not report['financial_data_stored'] and not report['pending_reconciliation_verified']
