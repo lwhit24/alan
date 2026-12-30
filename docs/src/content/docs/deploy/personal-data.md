@@ -3,7 +3,7 @@ title: Personal data warehouse foundation
 description: Test isolated warehouse permissions and deterministic ingestion before production onboarding.
 ---
 
-The repository contains a testable personal data staging foundation. It is not installed on the VPS and does not yet provide financial or health analytics.
+The repository contains a testable personal data staging foundation. An owner-run installation reached container startup but was interrupted before completion. Its three containers were inspected as healthy, then stopped using the approved stop-only rollback. Credentials and volumes are retained; schema and scoped-login completion remain unconfirmed. It does not yet provide financial or health analytics.
 
 ## Database permissions
 
@@ -56,6 +56,16 @@ The private journal is flushed before each stage. Containers are created stopped
 
 The supported operations are `install`, `inspect` and explicitly approved `stop`. Repeating installation refuses existing state without rotating keys or resetting data. Automatic resume is deliberately unsupported: after failure or interruption, use the supplied pinned inspection command and review its stage before any further action. An incomplete source/configuration stage may require a narrowly scoped recovery change. A stop command requires the same reviewed helper and recorded resource identities. It never deletes volumes or restores data.
 
+### Recovery after interrupted startup
+
+The owner reported a journal at `starting`, three matching healthy containers, complete files and no recorded failure. The approved stop command subsequently returned `stopped`, with credentials and volumes retained. Healthy containers alone do not prove completion of schema, login or application-preservation checks. Do not rerun the installer or remove its state.
+
+`recover.py` prepares a one-time recovery for this stopped state. It needs separate approval for the reviewed recovery and a checksum-verified immutable launcher. It verifies the original PR #24 installer checksum and all three original payload checksums, trusted files, secret hashes/permissions, journal binding, all recorded container identities/images/mounts, no extra project containers, the existing operations lock, the original application snapshot and the accepted backup age. It rejects recorded failures, any previous recovery attempt, incomplete files, running containers or changed application state before starting.
+
+Only the recorded containers are started, using Compose `start` without pulling, building or recreating containers. Before any warehouse schema write, it verifies the dedicated database is pristine: no additional namespaces, relations, functions or non-system roles. It also requires zero n8n workflows and credentials. Missing tables or an unexpected database state refuse recovery. No credential is generated or rotated. The unchanged original schema and original two scoped login definitions are then applied using the retained private passwords. Final checks require empty staging/run/source tables, healthy matching containers and the original application snapshot.
+
+Progress is emitted as flushed bounded JSON at each recovery stage. Any failure after recovery starts records the failed stage and attempts the same identity-fenced stop-only rollback, retaining volumes, credentials and journal. A second attempt refuses; review a failure separately. Recovery neither deletes nor restores data, imports provider credentials, enables egress, exposes SQL nor changes the working Lunch Flow MCP connection. Interrupting the console again leaves an uncertain operation requiring inspection; silence or a flashing cursor is not proof of a hang.
+
 Hostinger whole-VPS restoration remains a separate owner action, with the accepted weekly recovery trade-off. Local stop-only rollback does not restore Alan or rewind its conversations. The installer does not purchase services, change backup scheduling, modify firewall/SSH/Tailscale, expose PostgreSQL or attach n8n to Alan.
 
 ## Transactional batch staging
@@ -88,7 +98,7 @@ The test compares all staging payloads, provenance timestamps, sources, run hist
 
 For a future approved recovery procedure, preserve the dump's database name and recreate reviewed capability roles before running `pg_restore --create --exit-on-error` against a fresh isolated cluster. Do not restore over Nod or an existing warehouse. Database creation cannot share `--single-transaction`; discard a failed restore target and start again. Never use the test's trust authentication in production.
 
-This is a synthetic logical recovery check. It does not establish encrypted off-host backup storage, key recovery, scheduled backups, retention, deletion from backups, recovery time or recovery point guarantees. Those controls and a production restoration drill remain deployment gates. Do not upload private dumps to CI or repository artifacts.
+This is a synthetic logical recovery check. It does not establish encrypted off-host backup storage, key recovery, scheduled backups, retention, deletion from backups, recovery time or recovery point guarantees. The accepted Hostinger weekly whole-VPS recovery is the initial disaster-recovery mechanism; more frequent independent backups remain a later improvement. A production restoration drill remains unperformed. Do not upload private dumps to CI or repository artifacts.
 
 ## n8n scaffold
 
