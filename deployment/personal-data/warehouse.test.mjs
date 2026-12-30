@@ -277,7 +277,7 @@ try:
     sentinel='synthetic-private-lunchflow-key'
     original_secrets=first.record['secrets'].copy()
     target=first.config/'secrets/lunchflow_api_key'
-    for invalid in ['',sentinel+'\n','x'*4097,sentinel+'\rheader']:
+    for invalid in ['',sentinel+'\\n','x'*4097,sentinel+'\\rheader']:
         try:
             credentials['store_credential'](first,invalid,unchanged)
             raise AssertionError('unsafe credential accepted')
