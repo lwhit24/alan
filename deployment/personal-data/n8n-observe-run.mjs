@@ -5,6 +5,31 @@ let input;
 let stage = 'input_validation';
 let failedNode;
 let errorClass;
+
+function executionResult(output) {
+  for (const candidate of output.matchAll(/^\{/gm)) {
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let index = candidate.index; index < output.length; index++) {
+      const char = output[index];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === '{') depth++;
+      else if (char === '}' && --depth === 0) {
+        try {
+          const value = JSON.parse(output.slice(candidate.index, index + 1));
+          if (value.data?.resultData) return value;
+        } catch {}
+        break;
+      }
+    }
+  }
+  throw new Error();
+}
 try {
   const chunks = [];
   let size = 0;
@@ -53,10 +78,10 @@ try {
       maxBuffer: 16000000,
       stdio: 'pipe',
     }).toString();
-    const start = output.indexOf('{');
-    const result = JSON.parse(output.slice(start));
+    stage = 'execution_result_parsing';
+    const result = executionResult(output);
     const failure = result.data?.resultData?.error;
-    const node = failure?.node?.name;
+    const node = failure?.node?.name ?? result.data.resultData.lastNodeExecuted;
     failedNode = [
       'Read private snapshot',
       'Extract observation batch',
@@ -65,7 +90,10 @@ try {
       ? node
       : undefined;
     errorClass = /^[A-Z0-9]{5}$/.test(failure?.code ?? '') ? failure.code : undefined;
-    if (failure) throw new Error();
+    if (failure) {
+      stage = 'workflow_failed';
+      throw new Error();
+    }
     stage = 'acknowledgement_validation';
     const row =
       result.data?.resultData?.runData?.['Stage observations']?.[0]?.data?.main?.[0]?.[0]?.json;
