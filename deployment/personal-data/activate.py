@@ -167,6 +167,7 @@ class Activation:
         disk = os.statvfs(docker_root)
         require(disk.f_bavail * disk.f_frsize >= 10 * 1024 ** 3, 'activation_disk_headroom')
         for path in [STATE, CODE, CONFIG]:
+            require(os.stat(path.parent).st_dev == os.stat('/').st_dev, 'activation_backup_filesystem')
             require(not path.exists() and not path.is_symlink(), 'activation_state_exists')
         require(not self.docker('ps', '-aq', '--filter', 'name=^/alan-personal-(sql|collect|workflow|import|execute)$').strip(), 'activation_name_collision')
         server = before['containers']['server']
@@ -186,7 +187,7 @@ class Activation:
         for path in [STATE, CODE, CONFIG]:
             m['directory_new'](path)
         os.chmod(CODE, 0o755)
-        self.record = {'version': 1, 'revision': revision, 'helper_sha256': m['digest'](Path(__file__).read_bytes()), 'backup_date': backup_date,
+        self.record = {'version': 1, 'revision': revision, 'backup_date': backup_date,
                        'application_before': before, 'containers': {}, 'source_id': str(uuid.uuid4()), 'batch_id': str(uuid.uuid4()),
                        'workflow_id': 'AlanAccounts' + secrets.token_hex(8), 'credential_id': 'AlanIngest' + secrets.token_hex(8),
                        'warehouse_network': warehouse['Id'], 'n8n_network': n8n_db['Id'], 'outbound_network': outbound['Id'],
