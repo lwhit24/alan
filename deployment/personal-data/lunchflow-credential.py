@@ -1,6 +1,7 @@
 import fcntl
 import getpass
 import hashlib
+import hmac
 import json
 import os
 import runpy
@@ -53,8 +54,10 @@ def store_credential(engine, value, verify_application):
     try:
         m['write_new'](target, value.encode('ascii'), 0o400)
         m['trusted'](target, private=True)
-        require(stat.S_IMODE(target.stat().st_mode) == 0o400 and hashlib.sha256(target.read_bytes()).digest() == hashlib.sha256(value.encode('ascii')).digest(), 'credential_write_verification')
-        engine.record.setdefault('provider_credentials', {})['lunchflow'] = {'sha256': hashlib.sha256(value.encode('ascii')).hexdigest(), 'used': False}
+        require(stat.S_IMODE(target.stat().st_mode) == 0o400 and hmac.compare_digest(target.read_bytes(), value.encode('ascii')), 'credential_write_verification')
+        salt = os.urandom(16)
+        verifier = hashlib.pbkdf2_hmac('sha256', value.encode('ascii'), salt, 600000)
+        engine.record.setdefault('provider_credentials', {})['lunchflow'] = {'algorithm': 'pbkdf2-sha256', 'iterations': 600000, 'salt': salt.hex(), 'verifier': verifier.hex(), 'used': False}
         engine.save('complete')
         require(verify_application() == engine.record['application_before'], 'application_changed')
     except BaseException as error:

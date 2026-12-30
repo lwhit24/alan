@@ -217,7 +217,7 @@ test(
       'sleep',
       'infinity',
     );
-    const script = `import json,runpy,shutil,sys
+    const script = `import hashlib,hmac,json,runpy,shutil,sys
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
 recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
@@ -290,6 +290,10 @@ try:
     assert sentinel not in json.dumps(result) and sentinel not in first.journal.read_text()
     assert target.read_text()==sentinel and target.stat().st_mode & 0o777==0o400 and target.stat().st_uid==0
     assert first.record['secrets']==original_secrets
+    metadata=first.record['provider_credentials']['lunchflow']
+    assert metadata['algorithm']=='pbkdf2-sha256' and metadata['iterations']==600000
+    assert hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',target.read_bytes(),bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
+    assert not hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',b'wrong-synthetic-key',bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
     first.check_files()
     try:
         credentials['store_credential'](first,'replacement-is-forbidden',unchanged)
