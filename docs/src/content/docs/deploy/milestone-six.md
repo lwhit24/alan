@@ -164,7 +164,7 @@ The owner confirmed REST API availability under the current plan and the base UR
 PR #29 prepares append-only observation batches, an inactive native n8n ingestion workflow, a bounded fixed-endpoint account collector, restricted dynamic SQL MCP and a one-time activation helper. See [Private SQL and account observations](/deploy/private-sql-ingestion/) for the configuration, credential handling, resource limits, rollback and remaining acceptance. This package is not yet deployed or approved. The current empty personal stack remains installed and healthy according to the owner’s recovery receipt; the latest read-only application verification, [run 52726579415](https://github.com/lwhit24/alan/actions/runs/52726579415), confirmed `2a882720` healthy on 30 December.
 
 - [x] Establish a source-reviewed private MCP route from the deployed Alan server without public PostgreSQL or another hosted database.
-- [ ] Finish disposable native n8n and private-container MCP validation; merge the reviewed preparation after all checks.
+- [x] Implement and validate native n8n, private-container MCP and activation/stop-only recovery. Disposable [run 52766985267](https://github.com/lwhit24/alan/actions/runs/52766985267) at `1f892498` passed all 17 checks with none skipped; final-head checks gate the reviewed merge.
 - [ ] Obtain separate approval for one account-metadata ingestion, new scoped MCP bearer and private SQL service activation.
 - [ ] Verify deployment from Alan’s actual server before giving connection instructions.
 - [ ] Validate the connected SQL tools through owner iMessage and reconcile intended account scope privately.
