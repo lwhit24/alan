@@ -551,10 +551,10 @@ try:
     m['docker']=runtime_docker
     outbound=original_docker('network','create','--label','com.docker.compose.network=outbound','--label','com.docker.compose.project=activation-fixture',project+'-outbound').decode().strip()
     backend=original_docker('network','create','--internal','--label','com.docker.compose.network=backend','--label','com.docker.compose.project=activation-fixture',project+'-backend').decode().strip()
-    original_docker('network','connect',backend,baseline_id)
+    database_fixture=original_docker('run','-d','--pull=never','--network',backend,'postgres:17-alpine','sleep','infinity').decode().strip()
     server_fixture=original_docker('run','-d','--pull=never','--network',outbound,'--user=1000:1000','--workdir=/app','-v',str(repository)+':/app:ro',runtime_image,'sleep','infinity').decode().strip()
     runtime_image=m['inspect_container'](server_fixture)['image']
-    application={'revision':'fixture','containers':{'server':m['preserved'](m['inspect_container'](server_fixture)),'postgres':m['preserved'](m['inspect_container'](baseline_id))}}
+    application={'revision':'fixture','containers':{'server':m['preserved'](m['inspect_container'](server_fixture)),'postgres':m['preserved'](m['inspect_container'](database_fixture))}}
     first.record['application_before']=application
     first.record['provider_credentials']['lunchflow']['probe']['account_count']=37
     m['production_snapshot']=lambda:application
@@ -618,7 +618,7 @@ try:
         for name in activated.record.get('containers',{}):
             original_docker('rm','-f',activated.record['containers'][name]['id'])
         original_docker('rm','-f',server_fixture)
-        original_docker('network','disconnect',backend,baseline_id)
+        original_docker('rm','-f',database_fixture)
         original_docker('network','rm',backend,outbound)
         m['docker']=original_docker
     first.stop()
