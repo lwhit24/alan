@@ -119,6 +119,6 @@ regexes = ['^s3key: executedAttachment\.s3key $']
 description = "The exact n8n diagnostics environment variable name is configuration, not a credential."
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['^deployment/personal-data/activate\.py$']
+paths = ['^deployment/personal-data/activate\.py$', '^\.github/scripts/check-secret-config\.py$']
 regexTarget = "secret"
 regexes = ['^N8N_DIAGNOSTICS_ENABLED$']
