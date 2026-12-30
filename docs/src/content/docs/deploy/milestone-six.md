@@ -151,10 +151,10 @@ The repository Compose configuration includes PostgreSQL 17 and persistent appli
 - [x] Enter the separate REST key privately on the VPS and receive bounded storage evidence without exposing it to Codex.
 - [x] Validate one approved read-only REST account-list request: owner returned authenticated, 37 unique integer account IDs and matching reported total; application preserved, no ingestion.
 - [ ] Validate the new project's actual isolation, backup inclusion after installation and recovery capability. Existing screenshots do not prove a completed restore.
-- [ ] Prepare a concrete n8n reuse or deployment proposal after capacity review; obtain infrastructure approval before applying it.
+- [x] Prepare the capacity-reviewed n8n/infrastructure proposal, obtain approval and complete the pinned installation/activation.
 - [ ] Establish a logically separate personal warehouse, dedicated database roles, narrowly scoped ingestion writes, encryption, retention, deletion, backups, and restoration checks.
 - [ ] Reuse Nod's supported n8n and MCP features. Investigate supported deterministic access to existing app connections without extracting credentials.
-- [ ] Establish SQL MCP with actual database read-only grants, restricted views/functions, query timeout, result limits, and resource controls. Exclude Nod internals and secrets.
+- [x] Establish and validate private SQL MCP with database read-only grants, approved views/functions, query/result limits and resource controls. Alan internals and administrative credentials remain inaccessible; current financial coverage is account metadata only.
 - [ ] Implement deterministic ingestion with idempotent source IDs, pagination, retries, bounded polling, credential lifecycle, provenance, source versus retrieval timestamps, missing/revised record handling, and freshness monitoring. No model allowance consumption.
 
 ### Account observations and private SQL preparation
@@ -169,6 +169,7 @@ See [Private SQL and account observations](/deploy/private-sql-ingestion/) for c
 - [x] Implement and validate native n8n, private-container MCP and activation/stop-only recovery. Disposable [run 52766985267](https://github.com/lwhit24/alan/actions/runs/52766985267) at `1f892498` passed all 17 checks with none skipped; final-head checks gate the reviewed merge.
 - [x] Receive separate approval and successful completion of the one-time account-metadata ingestion, new scoped MCP bearer and private SQL service activation.
 - [x] Verify the private SQL service from Alan’s actual server before giving connection instructions.
+- [x] Establish the first working deterministic account-inventory path: REST → n8n → PostgreSQL → restricted SQL → iMessage.
 - [x] Receive owner iMessage acceptance: 37 warehouse accounts and unknown bank-source refresh time for all 37.
 - [ ] Reconcile intended bank, Personal/Joint and account/pot scope privately; 37 REST-authorised rows do not prove full intended coverage.
 - [ ] Prepare and separately approve the bounded balance/transaction contract probe before additional authenticated financial reads or persistence.
