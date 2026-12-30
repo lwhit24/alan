@@ -126,5 +126,25 @@ SELECT o.source_id,o.source_record_id AS account_id,o.retrieved_at,o.source_upda
        left(o.payload->>'currency',8) AS currency,
        left(o.payload->>'status',32) AS connection_status
 FROM latest l JOIN warehouse.observations o ON o.batch_id=l.batch_id;
+CREATE OR REPLACE VIEW analysis.ingestion_health WITH (security_barrier=true) AS
+SELECT s.source_id,s.provider,s.enabled,r.outcome,r.started_at AS last_attempt_at,
+       r.finished_at AS last_attempt_finished_at,r.record_count,r.error_class,
+       ok.finished_at AS last_successful_retrieval_at,
+       data.oldest_source_refresh_at,data.latest_source_refresh_at,data.records_without_source_freshness
+FROM warehouse.sources s
+LEFT JOIN LATERAL (SELECT x.* FROM warehouse.sync_runs x WHERE x.source_id=s.source_id ORDER BY x.started_at DESC,x.run_id DESC LIMIT 1) r ON true
+LEFT JOIN LATERAL (SELECT x.finished_at FROM warehouse.sync_runs x WHERE x.source_id=s.source_id AND x.outcome='success' ORDER BY x.finished_at DESC LIMIT 1) ok ON true
+LEFT JOIN LATERAL (
+  SELECT min(source_refreshed_at) AS oldest_source_refresh_at,max(source_refreshed_at) AS latest_source_refresh_at,
+         count(*) FILTER (WHERE source_refreshed_at IS NULL) AS records_without_source_freshness
+  FROM (
+    SELECT source_refreshed_at FROM warehouse.records WHERE source_id=s.source_id
+    UNION ALL
+    SELECT o.source_refreshed_at FROM warehouse.observations o JOIN (
+      SELECT DISTINCT ON (record_type) batch_id FROM warehouse.observation_batches
+      WHERE source_id=s.source_id AND coverage_complete ORDER BY record_type,retrieved_at DESC,batch_id DESC
+    ) latest ON latest.batch_id=o.batch_id
+  ) current_records
+) data ON true;
 GRANT SELECT ON analysis.observation_health,analysis.accounts_current TO alan_analyst;
 COMMIT;

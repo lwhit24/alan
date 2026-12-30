@@ -149,13 +149,25 @@ The repository Compose configuration includes PostgreSQL 17 and persistent appli
 - [x] Review the actual VPS capacity/container audit and owner-provided weekly backup evidence, including root-filesystem coverage of existing named volumes.
 - [x] Install the approved empty offline stack, original warehouse schema and scoped logins; receive pinned completion evidence with healthy services and preserved Alan.
 - [x] Enter the separate REST key privately on the VPS and receive bounded storage evidence without exposing it to Codex.
-- [ ] Validate a single read-only REST account-list request using the private key and confirmed provider endpoint.
+- [x] Validate one approved read-only REST account-list request: owner returned authenticated, 37 unique integer account IDs and matching reported total; application preserved, no ingestion.
 - [ ] Validate the new project's actual isolation, backup inclusion after installation and recovery capability. Existing screenshots do not prove a completed restore.
 - [ ] Prepare a concrete n8n reuse or deployment proposal after capacity review; obtain infrastructure approval before applying it.
 - [ ] Establish a logically separate personal warehouse, dedicated database roles, narrowly scoped ingestion writes, encryption, retention, deletion, backups, and restoration checks.
 - [ ] Reuse Nod's supported n8n and MCP features. Investigate supported deterministic access to existing app connections without extracting credentials.
 - [ ] Establish SQL MCP with actual database read-only grants, restricted views/functions, query timeout, result limits, and resource controls. Exclude Nod internals and secrets.
 - [ ] Implement deterministic ingestion with idempotent source IDs, pagination, retries, bounded polling, credential lifecycle, provenance, source versus retrieval timestamps, missing/revised record handling, and freshness monitoring. No model allowance consumption.
+
+### Account observations and private SQL preparation
+
+The owner confirmed REST API availability under the current plan and the base URL `https://www.lunchflow.app/api/v1`. The authenticated account listing validates only the accounts exposed to that key. Historical availability, full intended-account coverage, source freshness, account/pot relationships and pending/settled reconciliation remain open. The existing Lunch Flow MCP destination remains unchanged.
+
+PR #29 prepares append-only observation batches, an inactive native n8n ingestion workflow, a bounded fixed-endpoint account collector, restricted dynamic SQL MCP and a one-time activation helper. See [Private SQL and account observations](/deploy/private-sql-ingestion/) for the configuration, credential handling, resource limits, rollback and remaining acceptance. This package is not yet deployed or approved. The current empty personal stack remains installed and healthy according to the owner’s recovery receipt; the latest read-only application verification, [run 52726579415](https://github.com/lwhit24/alan/actions/runs/52726579415), confirmed `2a882720` healthy on 30 December.
+
+- [x] Establish a source-reviewed private MCP route from the deployed Alan server without public PostgreSQL or another hosted database.
+- [ ] Finish disposable native n8n and private-container MCP validation; merge the reviewed preparation after all checks.
+- [ ] Obtain separate approval for one account-metadata ingestion, new scoped MCP bearer and private SQL service activation.
+- [ ] Verify deployment from Alan’s actual server before giving connection instructions.
+- [ ] Validate the connected SQL tools through owner iMessage and reconcile intended account scope privately.
 
 ## Phase C: finances and health
 

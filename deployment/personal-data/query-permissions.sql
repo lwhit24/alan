@@ -47,7 +47,7 @@ BEGIN
       'bool_and','bool_or','every','date_trunc','date_part','extract','age','make_date','to_char',
       'lower','upper','length','char_length','substring','strpos','btrim','ltrim','rtrim','left','right',
       'round','abs','ceil','ceiling','floor','mod','sqrt','generate_series','jsonb_array_elements',
-      'jsonb_array_length','jsonb_typeof','jsonb_build_object','jsonb_agg'
+      'jsonb_array_length','jsonb_typeof','jsonb_build_object','jsonb_agg','json_agg'
     ]) LOOP
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO alan_analyst',routine);
   END LOOP;

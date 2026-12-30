@@ -375,7 +375,7 @@ test(
       'sleep',
       'infinity',
     );
-    const script = `import hashlib,hmac,json,runpy,shutil,sys,threading
+    const script = `import hashlib,hmac,json,runpy,shutil,sys,threading,contextlib,io
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
@@ -426,6 +426,13 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self,*args):
         pass
     def do_GET(self):
+        if self.path.startswith('/assets/'):
+            leaf=self.path.rsplit('/',1)[-1]
+            assert leaf in activation['PINS']
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write((source/leaf).read_bytes())
+            return
         assert self.headers.get('x-api-key')=='synthetic-private-lunchflow-key'
         api_requests.append(self.path)
         self.send_response(api_status)
@@ -528,6 +535,92 @@ try:
     except m['Refused'] as error:
         assert error.code=='installation_already_exists'
     assert first.record['secrets']==keys
+    activation=runpy.run_path(str(source/'activate.py'))
+    ag=activation['Activation'].__init__.__globals__
+    for key,leaf in [('CODE','activation-code'),('STATE','activation-state'),('CONFIG','activation-config')]:
+        ag[key]=root/leaf
+    ag['SOURCE']='http://127.0.0.1:'+str(server.server_port)+'/assets/'
+    runtime_image=sys.argv[5]
+    repository=source.parent.parent
+    original_docker=m['docker']
+    def runtime_docker(*args,**kwargs):
+        if args and args[0]=='create' and runtime_image in args:
+            index=args.index(runtime_image)
+            args=(*args[:index],'-v',str(repository)+':/app:ro',*args[index:])
+        return original_docker(*args,**kwargs)
+    m['docker']=runtime_docker
+    outbound=original_docker('network','create','--label','com.docker.compose.network=outbound','--label','com.docker.compose.project=activation-fixture',project+'-outbound').decode().strip()
+    backend=original_docker('network','create','--internal','--label','com.docker.compose.network=backend','--label','com.docker.compose.project=activation-fixture',project+'-backend').decode().strip()
+    original_docker('network','connect',backend,baseline_id)
+    server_fixture=original_docker('run','-d','--pull=never','--network',outbound,'--user=1000:1000','--workdir=/app','-v',str(repository)+':/app:ro',runtime_image,'sleep','infinity').decode().strip()
+    runtime_image=m['inspect_container'](server_fixture)['image']
+    application={'revision':'fixture','containers':{'server':m['preserved'](m['inspect_container'](server_fixture)),'postgres':m['preserved'](m['inspect_container'](baseline_id))}}
+    first.record['application_before']=application
+    first.record['provider_credentials']['lunchflow']['probe']['account_count']=37
+    m['production_snapshot']=lambda:application
+    activated=activation['Activation'](m,first)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            activated.prepare('0'*40,'2026-01-01')
+            original_key=(first.config/'secrets/lunchflow_api_key').read_text()
+            ag['bound_key'](first,m)
+            (first.config/'secrets/lunchflow_api_key').write_text('changed-synthetic-key')
+            try:
+                ag['bound_key'](first,m)
+                raise AssertionError('changed provider key accepted')
+            except activation['Refused'] as error:
+                assert error.code=='credential_changed'
+            (first.config/'secrets/lunchflow_api_key').write_text(original_key)
+            for name in ['workflow','collect','import','execute','sql']:
+                assert name not in activated.record['containers']
+            activated.create('workflow',outbound,runtime_image,['--read-only','--memory=256m','--cpus=.25','--pids-limit=64','--entrypoint=node','--workdir=/app','--mount','type=bind,src='+str(ag['CODE'])+',dst=/app/deployment/personal-data,readonly'],['/app/deployment/personal-data/observations-workflow.mjs'])
+            draft=activated.run('workflow')
+            assert not draft['active'] and len(draft['nodes'])==4
+            draft['id']=activated.record['workflow_id']
+            draft['nodes'][-1]['credentials']={'postgres':{'id':activated.record['credential_id'],'name':'Synthetic ingestion only'}}
+            credential=[{'id':activated.record['credential_id'],'name':'Synthetic ingestion only','type':'postgres','data':{'host':'warehouse','port':5432,'database':'personal','user':'personal_ingest','password':(first.config/'secrets/ingest_password').read_text(),'ssl':'disable'}}]
+            first.sql((ag['CODE']/'observations.sql').read_bytes())
+            first.sql((ag['CODE']/'query-permissions.sql').read_bytes())
+            sid=activated.record['source_id']
+            first.sql(("INSERT INTO warehouse.sources(source_id,provider) VALUES ('"+sid+"','synthetic')").encode())
+            assert activated.n8n('import',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':credential})=={'ok':True,'stage':'draft_imported'}
+            batch={'source_id':sid,'batch_id':activated.record['batch_id'],'record_type':'account','retrieved_at':'2026-01-01T00:00:00Z','complete':True,'scope':{'synthetic':True},'records':[{'source_record_id':str(n),'source_updated_at':None,'source_refreshed_at':None,'payload':{'id':n,'name':'synthetic-private-account'}} for n in range(37)]}
+            result=activated.n8n('execute',{'action':'execute','workflowId':draft['id'],'batch':batch})
+            assert result['ok'] and result['record_count']==37 and result['replayed'] is False
+            completed=activated.start_sql()
+            assert completed['private_sql_verified_from_alan'] and completed['account_count']==37
+            sql_info=json.loads(original_docker('inspect',activated.record['containers']['sql']['id']))[0]
+            assert not sql_info['HostConfig']['PortBindings'] and sql_info['HostConfig']['ReadonlyRootfs']
+            assert sql_info['HostConfig']['LogConfig']['Type']=='none'
+            for item in activated.record['containers'].values():
+                assert json.loads(original_docker('inspect',item['id']))[0]['HostConfig']['LogConfig']['Type']=='none'
+            del activated.record['containers']['workflow']
+            original_docker('rm','alan-personal-workflow')
+            try:
+                activated.prepare('0'*40,'2026-01-01')
+                raise AssertionError('activation replay accepted')
+            except activation['Refused'] as error:
+                assert error.code=='activation_state_exists'
+            current=activated.record['containers']['execute']
+            saved_image=current['image']
+            current['image']='sha256:'+'0'*64
+            try:
+                activated.stop()
+                raise AssertionError('changed worker accepted')
+            except activation['Refused'] as error:
+                assert error.code=='activation_container_changed'
+            current['image']=saved_image
+            activated.stop()
+            assert (ag['CONFIG']/'mcp_token').exists() and (ag['STATE']/'activation.json').exists()
+            assert 'synthetic-private-account' not in (ag['STATE']/'activation.json').read_text()
+            assert original_key not in (ag['STATE']/'activation.json').read_text()
+    finally:
+        for name in activated.record.get('containers',{}):
+            original_docker('rm','-f',activated.record['containers'][name]['id'])
+        original_docker('rm','-f',server_fixture)
+        original_docker('network','disconnect',backend,baseline_id)
+        original_docker('network','rm',backend,outbound)
+        m['docker']=original_docker
     first.stop()
     retained(first)
     assert all(not item['running'] for item in first.matching_containers().values())
@@ -644,6 +737,7 @@ finally:
       fixtures,
       project,
       baseline,
+      process.env.ALAN_TEST_SQL_IMAGE,
     ];
     try {
       const { stdout } = await exec(command, args, { timeout: 510000, maxBuffer: 1024 * 1024 });
@@ -1188,6 +1282,11 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
           CREATE ROLE outsider_restore LOGIN;
         `,
           );
+          await restoredQuery(
+            'postgres',
+            'personal_test',
+            await readFile(new URL('./query-permissions.sql', import.meta.url), 'utf8'),
+          );
           const health = await restoredQuery(
             'analyst_restore',
             'personal_test',
@@ -1200,6 +1299,8 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
             'CREATE TEMP TABLE forbidden(id int)',
             'SET ROLE alan_ingest',
             'DELETE FROM warehouse.records',
+            'SELECT * FROM pg_catalog.pg_class',
+            "SELECT pg_read_file('/etc/passwd')",
           ])
             await assert.rejects(
               restoredQuery('analyst_restore', 'personal_test', sql),
