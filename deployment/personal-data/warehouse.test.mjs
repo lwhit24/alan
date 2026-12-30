@@ -70,6 +70,115 @@ else:
   }
 });
 
+test('Lunch Flow probe bounds HTTP reads, refuses redirects and excludes private data', async () => {
+  const sentinel = 'synthetic-private-probe-key';
+  const privateValue = 'synthetic-private-account-field';
+  let mode = 'valid';
+  let forwarded = 0;
+  const destination = createServer((_request, response) => {
+    forwarded++;
+    response.end('{}');
+  });
+  await new Promise((resolve) => destination.listen(0, '127.0.0.1', resolve));
+  const server = createServer((request, response) => {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.url, '/accounts');
+    assert.equal(request.headers['x-api-key'], sentinel);
+    response.statusCode = mode === 'redirect' ? 302 : /^\d+$/.test(mode) ? Number(mode) : 200;
+    response.setHeader('Content-Type', mode === 'content-type' ? 'text/html' : 'application/json');
+    if (mode === 'redirect')
+      response.setHeader('Location', `http://127.0.0.1:${destination.address().port}/collect`);
+    if (mode === 'slow') {
+      response.write('{');
+      const timer = setTimeout(() => response.end('}'), 2000);
+      response.on('close', () => clearTimeout(timer));
+      return;
+    }
+    const value = {
+      accounts: [{ id: mode === 'string' ? 'opaque-synthetic-id' : 1, name: privateValue }],
+      total: mode === 'partial' ? 2 : 1,
+    };
+    if (mode === 'duplicate') value.accounts.push(value.accounts[0]);
+    if (mode === 'missing-total') delete value.total;
+    response.end(
+      mode === 'oversized'
+        ? Buffer.alloc(1048577)
+        : mode === 'invalid-json'
+          ? privateValue
+          : mode === 'missing-accounts'
+            ? JSON.stringify({ error: privateValue })
+            : response.statusCode !== 200
+              ? sentinel + privateValue
+              : JSON.stringify(value),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${server.address().port}/accounts`;
+  const script = `import json,runpy,sys
+m=runpy.run_path(sys.argv[1])
+try:
+    print(json.dumps(m['fetch_accounts'](sys.argv[2],sys.argv[3],timeout=0.5,deadline=0.2)))
+except BaseException as error:
+    print(json.dumps(m['failure_report'](error)))
+`;
+  try {
+    for (const scenario of [
+      'valid',
+      'string',
+      'partial',
+      'missing-total',
+      'redirect',
+      '401',
+      '403',
+      '429',
+      '500',
+      'missing-accounts',
+      'invalid-json',
+      'oversized',
+      'duplicate',
+      'content-type',
+      'slow',
+    ]) {
+      mode = scenario;
+      const { stdout, stderr } = await exec('python3', [
+        '-I',
+        '-c',
+        script,
+        fileURLToPath(new URL('./lunchflow-probe.py', import.meta.url)),
+        endpoint,
+        sentinel,
+      ]);
+      assert.equal(stderr, '');
+      assert(!stdout.includes(sentinel));
+      assert(!stdout.includes(privateValue));
+      const result = JSON.parse(stdout);
+      if (['valid', 'string', 'partial', 'missing-total'].includes(scenario)) {
+        assert.equal(result.ok, true);
+        assert.equal(result.account_count, 1);
+        assert.equal(result.account_id_type, scenario === 'string' ? 'string' : 'integer');
+        assert.equal(
+          result.reported_total_matches,
+          scenario === 'missing-total' ? null : scenario !== 'partial',
+        );
+      } else {
+        assert.equal(result.ok, false);
+        if (/^\d+$/.test(scenario)) assert.equal(result.http_status, Number(scenario));
+        if (scenario === 'redirect') assert.equal(result.code, 'redirect_refused');
+        if (scenario === 'slow') assert.equal(result.code, 'provider_deadline');
+        if (scenario === 'oversized') assert.equal(result.code, 'response_size_limit');
+      }
+    }
+    assert.equal(forwarded, 0);
+  } finally {
+    server.closeAllConnections();
+    destination.closeAllConnections();
+    await Promise.all([
+      new Promise((resolve) => server.close(resolve)),
+      new Promise((resolve) => destination.close(resolve)),
+    ]);
+  }
+});
+
 test('capacity report excludes host identities, paths, environment and unknown labels', async () => {
   const sentinel = 'private-owner-secret.example';
   const fixture = {
@@ -203,7 +312,7 @@ except m['Refused'] as error:
 
 test(
   'bounded installer preserves other containers, refuses replay and retains data on failure',
-  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 420000 },
+  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 540000 },
   async () => {
     const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
     const project = `alan-install-test-${randomUUID()}`;
@@ -217,11 +326,13 @@ test(
       'sleep',
       'infinity',
     );
-    const script = `import hashlib,hmac,json,runpy,shutil,sys
+    const script = `import hashlib,hmac,json,runpy,shutil,sys,threading
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
 recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
 credentials=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-credential.py')))
+api_probe=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-probe.py')))
 root=Path(sys.argv[2])
 project=sys.argv[3]
 baseline_id=sys.argv[4]
@@ -240,6 +351,7 @@ except SystemExit:
     pass
 package.chmod(0o700)
 assert credentials['load_installer'](package)['PINS']==m['PINS']
+assert api_probe['load_installer'](package)['PINS']==m['PINS']
 before=m['preserved'](m['inspect_container'](baseline_id))
 def unchanged():
     info=m['inspect_container'](baseline_id)
@@ -259,6 +371,21 @@ def retained(target):
 def analyst(target,sql):
     identity=target.matching_containers()['warehouse']['id']
     return m['docker']('exec',identity,'psql','-X','-U','personal_analyst','-d','personal','-At','-v','ON_ERROR_STOP=1','-c',sql)
+api_requests=[]
+api_status=200
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+    def do_GET(self):
+        assert self.headers.get('x-api-key')=='synthetic-private-lunchflow-key'
+        api_requests.append(self.path)
+        self.send_response(api_status)
+        self.send_header('Content-Type','application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({'accounts':[{'id':1,'name':'synthetic-private-api-account'}],'total':1}).encode())
+server=ThreadingHTTPServer(('127.0.0.1',0),Provider)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+endpoint='http://127.0.0.1:'+str(server.server_port)+'/accounts'
 first=engine(root/'first',project)
 second=engine(root/'second',project+'-failure')
 third=engine(root/'third',project+'-recovery')
@@ -301,6 +428,37 @@ try:
     except credentials['Refused'] as error:
         assert error.code=='provider_credential_exists'
     assert target.read_text()==sentinel
+    retained_verifier=metadata['verifier']
+    metadata['verifier']='0'*64
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('changed key binding accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='credential_binding_changed'
+    metadata['verifier']=retained_verifier
+    assert not api_requests and not metadata['used']
+    target.chmod(0o644)
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('unsafe key permissions accepted')
+    except m['Refused'] as error:
+        assert error.code=='file_permissions'
+    target.chmod(0o400)
+    assert not api_requests and not metadata['used']
+    result=api_probe['execute_probe'](first,unchanged,endpoint)
+    assert result['stage']=='authenticated' and result['application_preserved'] and result['credential_use_attempted']
+    assert result['account_count']==1 and result['reported_total_matches']
+    assert metadata['used'] and metadata['probe']['status']=='complete'
+    assert api_requests==['/accounts']
+    assert sentinel not in json.dumps(result) and 'synthetic-private-api-account' not in json.dumps(result)
+    assert sentinel not in first.journal.read_text() and 'synthetic-private-api-account' not in first.journal.read_text()
+    try:
+        api_probe['execute_probe'](first,unchanged,endpoint)
+        raise AssertionError('API probe replay accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    assert api_requests==['/accounts']
+    assert first.record['secrets']==original_secrets
     assert analyst(first,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
     try:
         analyst(first,'SELECT * FROM warehouse.records')
@@ -358,6 +516,23 @@ try:
         raise AssertionError('recovered analyst raw read accepted')
     except m['Refused']:
         pass
+    credentials['store_credential'](third,sentinel,unchanged)
+    api_status=429
+    try:
+        api_probe['execute_probe'](third,unchanged,endpoint)
+        raise AssertionError('provider HTTP failure accepted')
+    except api_probe['Refused'] as error:
+        report=api_probe['failure_report'](error)
+        assert report['http_status']==429 and report['credential_use_attempted']
+        assert sentinel not in json.dumps(report)
+    assert third.record['provider_credentials']['lunchflow']['probe']['status']=='failed'
+    assert api_requests==['/accounts','/accounts']
+    try:
+        api_probe['execute_probe'](third,unchanged,endpoint)
+        raise AssertionError('failed API probe retried')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    assert api_requests==['/accounts','/accounts']
     third.stop()
     try:
         recovery['recover'](third,files(third.config),unchanged,seen.append)
@@ -388,7 +563,7 @@ try:
     assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
     fourth.stop()
     unchanged()
-    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True,'private_credential_stored':True}))
+    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True,'private_credential_stored':True,'api_probe_bound_and_fenced':True}))
 except BaseException as error:
     if getattr(error,'stderr',None):
         print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
@@ -398,6 +573,8 @@ except BaseException as error:
                 print(json.dumps({'expected':target.record['containers'],'actual':{service:m['preserved'](info) for service,info in target.inventory().items()}}),file=sys.stderr)
     raise
 finally:
+    server.shutdown()
+    server.server_close()
     for target in [first,second,third,fourth]:
         if (target.code/'compose.yaml').exists():
             target.compose('down','--volumes','--remove-orphans',timeout=120)
@@ -413,11 +590,12 @@ finally:
       baseline,
     ];
     try {
-      const { stdout } = await exec(command, args, { timeout: 390000, maxBuffer: 1024 * 1024 });
+      const { stdout } = await exec(command, args, { timeout: 510000, maxBuffer: 1024 * 1024 });
       assert.equal(JSON.parse(stdout).original_unchanged, true);
       assert.equal(JSON.parse(stdout).recovery_completed, true);
       assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
       assert.equal(JSON.parse(stdout).private_credential_stored, true);
+      assert.equal(JSON.parse(stdout).api_probe_bound_and_fenced, true);
     } finally {
       await docker('rm', '-f', '-v', baseline);
       const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';

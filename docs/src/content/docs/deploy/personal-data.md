@@ -70,7 +70,7 @@ Hostinger whole-VPS restoration remains a separate owner action, with the accept
 
 ## Private Lunch Flow REST credential preparation
 
-The owner confirms that an API destination is available alongside MCP under the current Lunch Flow plan. A REST destination uses its own key and selected account permissions. Keep the working MCP destination and OAuth connection intact. Availability does not establish an existing REST key, authorised accounts or successful API authentication.
+The owner confirms that an API destination is available alongside MCP under the current Lunch Flow plan. A REST destination uses its own key and selected account permissions. Keep the working MCP destination and OAuth connection intact. The owner has now returned the pinned helper's successful `credential_stored` result, with `credential_used=false` and preserved application state. The key is stored privately on the VPS; no key was supplied to Codex. Account authorisation and successful API authentication are not yet validated. Do not repeat credential entry.
 
 `lunchflow-credential.py` prepares private credential entry in the existing VPS root console. This is a separate credential change requiring approval and an immutable checksum-verified command. Create only the separate REST destination, authorise the intended accounts, and enter its key at the hidden terminal prompt. Do not paste it into chat, a command argument, screenshots, workflow exports or Git. If the terminal cannot disable echo, the helper refuses. It also refuses piped input and arbitrary CLI arguments.
 
@@ -81,6 +81,22 @@ This step makes no provider request, imports no n8n credential, changes no netwo
 Successful output reports `stage=credential_stored` and `credential_used=false`. This proves private storage, not API authentication. The next development steps are a reviewed read-only provider contract probe, transactional n8n batch wiring, approved provider egress and restricted SQL transport. Provider revision timestamps and completeness must be established before ingestion. A retrieval time must not be relabelled as source revision time.
 
 The disposable test uses a real pseudoterminal to verify hidden entry without echo, and confirms noninteractive fallback refusal. Root lifecycle coverage verifies file ownership/mode, retained original secrets, bounded output and journal exclusion of the synthetic key, invalid-input rejection and overwrite refusal. No real provider credential or account is used.
+
+## One-shot REST authentication check
+
+`lunchflow-probe.py` prepares one explicitly approved account-list check from the existing VPS root console. Its CLI accepts only `--approve-api-probe`; there is no endpoint, credential, account or retry override. The production request is fixed to `https://www.lunchflow.app/api/v1/accounts`, which the owner confirmed from current API instructions. It uses `x-api-key`, normal HTTPS certificate verification and no redirect following. A single request has a 20-second socket timeout, a 45-second network deadline, a one-MiB response limit and a maximum of 1000 accounts. Preflight checks run before that network deadline begins.
+
+The helper verifies the original immutable installer and payload, completed journal, original private secrets, recorded healthy containers, original Alan snapshot and existing operations lock. The stored API-key file must remain root-owned, group zero, mode 0400, regular and bounded. Its salted PBKDF2 verifier must match the private journal's expected algorithm, iteration count and formats. A changed key, unsafe permission, unexpected state or prior probe refuses before a request.
+
+Before the HTTP request, the helper flushes a private attempt marker and marks the credential as used. Success and failure are recorded separately while the installation stays `complete`. A killed process can leave `attempting`; a failed journal write can leave uncertain audit state. Re-running always refuses an existing attempt, including failed or interrupted attempts. Never clear the marker, rotate the key or retry automatically; return the bounded result for a separately reviewed next action.
+
+Successful output reports `stage=authenticated`, the account count, a fixed identifier-type label and whether an available reported total matches the returned list. The helper accepts integer and opaque string identifiers without exposing them. Zero accounts can indicate an empty authorised destination. A matching total proves agreement with that response, not complete bank coverage, history, balances, consent health or transaction semantics. The response body, account names, IDs, institutions and key stay out of reports and the private journal. Only bounded audit fields are retained.
+
+Failure reports preserve HTTP status or a fixed transport/error class and numeric transport errno when available, without raw messages or response bodies. HTTP 401, 403 and 429 are not interpreted as billing failures. Redirects to any host are refused without forwarding the key. Unexpected content, malformed JSON, duplicate/invalid identifiers, oversized responses and timeout refuse acceptance. No unknown response shape becomes silent empty success.
+
+The account-list request runs on the host through this bounded owner-approved operation. It does not give n8n Internet access, expose a database/editor, register a source, fetch transactions or balances, write warehouse records, publish a workflow, change Alan or touch the working MCP connection. It does not claim a working ingestion pipeline. The next development dependency after authenticated listing is explicit provider observation/reconciliation semantics and transactional n8n batch wiring, followed by reviewed egress and restricted SQL transport.
+
+Disposable HTTP checks exercise real local requests with synthetic keys and account fields, including header placement, redirect non-forwarding, error/status retention, malformed/oversized responses and a network deadline. Root lifecycle checks verify the actual private-file/KDF binding, permissions, successful audit persistence, failed-request persistence and refusal of both successful and failed replay. Tests make no live provider request and do not use real accounts or credentials.
 
 ## Transactional batch staging
 
