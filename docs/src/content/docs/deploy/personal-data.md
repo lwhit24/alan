@@ -3,7 +3,7 @@ title: Personal data warehouse foundation
 description: Test isolated warehouse permissions and deterministic ingestion before production onboarding.
 ---
 
-The repository contains a testable personal data staging foundation. An owner-run installation reached container startup but was interrupted before completion. Its three containers were inspected as healthy, then stopped using the approved stop-only rollback. Credentials and volumes are retained; schema and scoped-login completion remain unconfirmed. It does not yet provide financial or health analytics.
+The empty offline personal-data stack is installed. After an interrupted startup and stop-only rollback, the owner approved and ran the pinned PR #26 recovery. Its final report confirmed healthy services, retained credentials, preserved Alan state and no real data ingested. The warehouse schema and scoped logins are installed. Lunch Flow REST ingestion and SQL access from Alan remain unconnected.
 
 ## Database permissions
 
@@ -14,7 +14,7 @@ The repository contains a testable personal data staging foundation. An owner-ru
 | `alan_ingest`  | Select, insert and update source registry, run ledger and staging records | Delete, DDL and administration                                  |
 | `alan_analyst` | Select the curated `analysis.ingestion_health` view                       | Raw staging reads, writes, schema creation and temporary tables |
 
-The bootstrap revokes public access to the target database and public schema. It is one-time: existing roles or schemas make the transaction fail. Do not apply it to Nod's database. Use a separate PostgreSQL instance pending capacity review, so an analytical login cannot discover Nod's internal databases. Database creation, scoped logins, private credential entry, backups and server/network configuration remain deployment work requiring approval.
+The bootstrap revokes public access to the target database and public schema. It is one-time: existing roles or schemas make the transaction fail. Do not apply it to Nod's database. The installed stack uses a separate PostgreSQL instance, so an analytical login cannot discover Nod's internal databases. Provider credentials, ingestion, SQL transport and server/network changes require their own review and approval.
 
 The staging table uses a composite source/type/record key. It keeps source revision, source refresh, retrieval and ingestion timestamps separately. Payloads remain private. The parameterised upsert accepts repeated or revised records and refuses older revisions or retrievals. Unknown source refresh remains null. Where a provider has no reliable revision timestamp, establish its reconciliation contract before ingestion.
 
@@ -58,7 +58,7 @@ The supported operations are `install`, `inspect` and explicitly approved `stop`
 
 ### Recovery after interrupted startup
 
-The owner reported a journal at `starting`, three matching healthy containers, complete files and no recorded failure. The approved stop command subsequently returned `stopped`, with credentials and volumes retained. Healthy containers alone do not prove completion of schema, login or application-preservation checks. Do not rerun the installer or remove its state.
+Before successful recovery, the owner reported a journal at `starting`, three matching healthy containers, complete files and no recorded failure. The approved stop command subsequently returned `stopped`, with credentials and volumes retained. The separately approved PR #26 recovery later returned `complete`, with healthy services, retained credentials, preserved application state and no real data ingested. Healthy containers alone do not prove completion of schema, login or application-preservation checks. Do not rerun the installer or remove its state.
 
 `recover.py` prepares a one-time recovery for this stopped state. It needs separate approval for the reviewed recovery and a checksum-verified immutable launcher. It verifies the original PR #24 installer checksum and all three original payload checksums, trusted files, secret hashes/permissions, journal binding, all recorded container identities/images/mounts, no extra project containers, the existing operations lock, the original application snapshot, the original host-capacity thresholds and the accepted backup age. It rejects recorded failures, any previous recovery attempt, incomplete files, running containers or changed application state before starting.
 
@@ -67,6 +67,20 @@ Only the recorded containers are started, using Compose `start` without pulling,
 Progress is emitted as flushed bounded JSON at each recovery stage. Any failure after recovery starts records the failed stage and attempts the same identity-fenced stop-only rollback, retaining volumes, credentials and journal. A second attempt refuses; review a failure separately. Recovery neither deletes nor restores data, imports provider credentials, enables egress, exposes SQL nor changes the working Lunch Flow MCP connection. Interrupting the console again leaves an uncertain operation requiring inspection; silence or a flashing cursor is not proof of a hang.
 
 Hostinger whole-VPS restoration remains a separate owner action, with the accepted weekly recovery trade-off. Local stop-only rollback does not restore Alan or rewind its conversations. The installer does not purchase services, change backup scheduling, modify firewall/SSH/Tailscale, expose PostgreSQL or attach n8n to Alan.
+
+## Private Lunch Flow REST credential preparation
+
+The owner confirms that an API destination is available alongside MCP under the current Lunch Flow plan. A REST destination uses its own key and selected account permissions. Keep the working MCP destination and OAuth connection intact. Availability does not establish an existing REST key, authorised accounts or successful API authentication.
+
+`lunchflow-credential.py` prepares private credential entry in the existing VPS root console. This is a separate credential change requiring approval and an immutable checksum-verified command. Create only the separate REST destination, authorise the intended accounts, and enter its key at the hidden terminal prompt. Do not paste it into chat, a command argument, screenshots, workflow exports or Git. If the terminal cannot disable echo, the helper refuses. It also refuses piped input and arbitrary CLI arguments.
+
+Before prompting and again before storage, the helper checks the original pinned installer and payload, completed installation journal, original secret hashes/permissions, recorded healthy containers, current Alan snapshot and existing operations lock. It refuses an existing key or credential record. It stores only a new root-owned mode-0400 file under the existing private secrets directory. The private journal records its hash and that it has not been used. Neither key nor hash appears in its bounded output. Original passwords and encryption keys remain unchanged.
+
+This step makes no provider request, imports no n8n credential, changes no network and starts no workflow. The key is not mounted into a running container. Its root-disk storage follows the accepted Hostinger weekly-backup recovery trade-off. If storage or journal persistence fails, retain the file and state for assessment; do not overwrite, delete or rotate automatically. Provider revocation and credential rotation require a separate reviewed action.
+
+Successful output reports `stage=credential_stored` and `credential_used=false`. This proves private storage, not API authentication. The next development steps are a reviewed read-only provider contract probe, transactional n8n batch wiring, approved provider egress and restricted SQL transport. Provider revision timestamps and completeness must be established before ingestion. A retrieval time must not be relabelled as source revision time.
+
+The disposable test uses a real pseudoterminal to verify hidden entry without echo, and confirms noninteractive fallback refusal. Root lifecycle coverage verifies file ownership/mode, retained original secrets, bounded output and journal exclusion of the synthetic key, invalid-input rejection and overwrite refusal. No real provider credential or account is used.
 
 ## Transactional batch staging
 
