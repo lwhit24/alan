@@ -114,7 +114,7 @@ def fetch_accounts(url, key, timeout=20, deadline=45):
 def read_bound_key(engine):
     require(engine.record.get('version') == 1 and engine.record.get('stage') == 'complete' and not engine.record.get('failed_stage'), 'installation_not_complete')
     metadata = engine.record.get('provider_credentials', {}).get('lunchflow')
-    require(isinstance(metadata, dict) and metadata.get('used') is False and not metadata.get('probe'), 'probe_not_eligible')
+    require(isinstance(metadata, dict) and metadata.get('used') is False and 'probe' not in metadata, 'probe_not_eligible')
     require(metadata.get('algorithm') == 'pbkdf2-sha256' and type(metadata.get('iterations')) is int and metadata['iterations'] == 600000, 'credential_verifier_contract')
     require(isinstance(metadata.get('salt'), str) and re.fullmatch('[a-f0-9]{32}', metadata['salt']) is not None and isinstance(metadata.get('verifier'), str) and re.fullmatch('[a-f0-9]{64}', metadata['verifier']) is not None, 'credential_verifier_format')
     engine.check_files()

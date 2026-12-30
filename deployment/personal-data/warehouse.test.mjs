@@ -428,6 +428,13 @@ try:
     except credentials['Refused'] as error:
         assert error.code=='provider_credential_exists'
     assert target.read_text()==sentinel
+    metadata['probe']={}
+    try:
+        api_probe['read_bound_key'](first)
+        raise AssertionError('empty prior probe marker accepted')
+    except api_probe['Refused'] as error:
+        assert error.code=='probe_not_eligible'
+    del metadata['probe']
     retained_verifier=metadata['verifier']
     metadata['verifier']='0'*64
     try:
