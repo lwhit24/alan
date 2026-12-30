@@ -15,6 +15,7 @@ import { stageBatch } from './ingest.mjs';
 import { observationsWorkflow } from './observations-workflow.mjs';
 import { accountBatch, collectAccounts } from './accounts-collector.mjs';
 import { createSqlMcp } from './sql-mcp.mjs';
+import { probeFinancialContract } from './financial-contract.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ownerFetch } from '../../src/providers/discovered/remote.ts';
@@ -357,6 +358,177 @@ except m['Refused'] as error:
   } finally {
     await rm(fixtures, { recursive: true, force: true });
   }
+});
+
+test('financial contract probe bounds real HTTP reads and preserves unknown financial semantics', async () => {
+  const key = 'synthetic-private-financial-key';
+  const secret = 'synthetic-private-financial-record';
+  const requests = [];
+  let mode = 'valid';
+  let forwarded = 0;
+  const sink = createServer((_request, response) => {
+    forwarded++;
+    response.end('{}');
+  });
+  await new Promise((resolve) => sink.listen(0, '127.0.0.1', resolve));
+  const server = createServer((request, response) => {
+    assert.equal(request.headers['x-api-key'], key);
+    const url = new URL(request.url, 'http://localhost');
+    requests.push(url.pathname + url.search);
+    response.statusCode = mode === 'http' ? 429 : mode === 'redirect' ? 302 : 200;
+    response.setHeader('Content-Type', mode === 'content' ? 'text/html' : 'application/json');
+    if (mode === 'redirect')
+      response.setHeader('Location', `http://127.0.0.1:${sink.address().port}/steal`);
+    if (mode === 'large') return response.end('x'.repeat(1048577));
+    if (mode === 'json') return response.end('not-json-' + secret);
+    if (url.pathname.endsWith('/balance'))
+      return response.end(
+        JSON.stringify({ balance: { amount: 123.45, currency: 'GBP' }, private_value: secret }),
+      );
+    const row = {
+      id: secret,
+      accountId: 1,
+      amount: -12.34,
+      currency: 'GBP',
+      date: '2026-12-29',
+      isPending: false,
+      description: secret,
+    };
+    const pending = { ...row, id: null, isPending: true };
+    const inclusive = url.searchParams.get('include_pending') === 'true';
+    const rows = [
+      row,
+      ...(inclusive ? [pending, { ...pending, description: secret + '-second' }] : []),
+    ];
+    if (mode === 'scope') rows[0].accountId = 2;
+    if (mode === 'duplicate') rows.push({ ...row });
+    if (mode === 'date') rows[0].date = '2026-12-01';
+    if (mode === 'flag') rows[0].isPending = undefined;
+    if (mode === 'settled-null') rows[0].id = null;
+    if (mode === 'pending-filter') rows[0].isPending = true;
+    response.end(
+      JSON.stringify({ transactions: rows, total: mode === 'coverage' ? 100 : rows.length }),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const input = { key, accountId: 1, from: '2026-12-24', to: '2026-12-30' };
+  const options = { base: `http://127.0.0.1:${server.address().port}/api/v1/` };
+  try {
+    const result = await probeFinancialContract(input, options);
+    assert.equal(result.requests_completed, 3);
+    assert.equal(result.including_pending.pending_count, 2);
+    assert.equal(result.including_pending.missing_id_count, 2);
+    assert.equal(result.balance.pending_inclusion, 'unknown');
+    assert.equal(result.balance.source_freshness, 'unknown');
+    assert.equal(result.pending_reconciliation_verified, false);
+    assert.equal(result.historical_coverage_verified, false);
+    assert(!JSON.stringify(result).includes(secret));
+    assert(!JSON.stringify(result).includes(key));
+    assert.deepEqual(requests, [
+      '/api/v1/accounts/1/balance',
+      '/api/v1/accounts/1/transactions?from=2026-12-24&to=2026-12-30&include_pending=false',
+      '/api/v1/accounts/1/transactions?from=2026-12-24&to=2026-12-30&include_pending=true',
+    ]);
+    for (const [choice, field, expected] of [
+      ['coverage', 'reported_total_matches', false],
+      ['duplicate', 'duplicate_id_count', 1],
+      ['date', 'outside_window_count', 1],
+      ['settled-null', 'unidentified_settled_count', 1],
+      ['pending-filter', 'unexpected_pending_count', 1],
+    ]) {
+      mode = choice;
+      assert.equal((await probeFinancialContract(input, options)).settled[field], expected);
+    }
+    for (const [choice, code] of [
+      ['scope', 'transaction_account_scope_mismatch'],
+      ['flag', 'transaction_fields_changed'],
+      ['redirect', 'provider_redirect_refused'],
+      ['large', 'response_size_limit'],
+      ['content', 'response_content_type'],
+      ['json', 'response_json_invalid'],
+      ['http', 'provider_http_error'],
+    ]) {
+      mode = choice;
+      await assert.rejects(probeFinancialContract(input, options), (error) => {
+        assert.equal(error.code, code);
+        assert(!JSON.stringify(error).includes(secret));
+        assert(!JSON.stringify(error).includes(key));
+        if (choice === 'http') assert.equal(error.http_status, 429);
+        return true;
+      });
+    }
+    assert.equal(forwarded, 0);
+    const before = requests.length;
+    for (const changes of [
+      { to: '2026-12-31' },
+      { from: '2026-02-30' },
+      { accountId: '../other' },
+      { key: key + '\n' },
+    ])
+      await assert.rejects(
+        probeFinancialContract({ ...input, ...changes }, options),
+        (error) => error.code === 'financial_probe_request_invalid',
+      );
+    assert.equal(requests.length, before);
+  } finally {
+    await Promise.all([
+      new Promise((resolve) => server.close(resolve)),
+      new Promise((resolve) => sink.close(resolve)),
+    ]);
+  }
+});
+
+test('financial account choice stays on the private terminal and refuses fallback', async () => {
+  const script = `import json,os,pty,runpy,select,signal,subprocess,sys,termios,time
+m=runpy.run_path(sys.argv[1])
+accounts=[{'account_id':str(n),'account_name':'synthetic-private-choice-\\x1b[2J','institution_name':'synthetic','currency':'GBP'} for n in [1,2]]
+pid,terminal=pty.fork()
+if pid==0:
+    selected=m['private_choice'](accounts)
+    print(json.dumps({'selection_matches':selected=='2'}),flush=True)
+    os._exit(0)
+output=b''
+sent=False
+finished=False
+try:
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        readable,_,_=select.select([terminal],[],[],0.1)
+        if readable:
+            try:
+                block=os.read(terminal,65536)
+            except OSError:
+                break
+            if not block:
+                break
+            output+=block
+        if not sent and not termios.tcgetattr(terminal)[3] & termios.ECHO:
+            os.write(terminal,b'2\\n')
+            sent=True
+        if b'"selection_matches": true' in output:
+            finished=True
+            break
+    if not finished:
+        os.kill(pid,signal.SIGKILL)
+    _,status=os.waitpid(pid,0)
+    assert finished and sent and os.waitstatus_to_exitcode(status)==0
+    assert b'\\x1b' not in output and b'\\\\u001b[2J' in output
+    assert b'Account number (hidden): 2' not in output
+finally:
+    os.close(terminal)
+code='import runpy,sys;m=runpy.run_path(sys.argv[1]);m["private_choice"]([])'
+result=subprocess.run(['python3','-I','-c',code,sys.argv[1]],input=b'2\\n',capture_output=True)
+assert result.returncode!=0 and b'private-choice' not in result.stdout and b'private-choice' not in result.stderr
+result=subprocess.run(['python3','-I',sys.argv[1],'--revision','0'*40,'--approve-financial-contract-probe'],input=b'2\\n',capture_output=True)
+assert json.loads(result.stdout)['code']=='financial_probe_approval_required'
+print(json.dumps({'private_selection_verified':True}))
+`;
+  const { stdout } = await exec('python3', [
+    '-c',
+    script,
+    fileURLToPath(new URL('./financial-probe.py', import.meta.url)),
+  ]);
+  assert.equal(JSON.parse(stdout).private_selection_verified, true);
 });
 
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
@@ -1661,6 +1833,59 @@ try:
                 assert 'synthetic-private-worker-value' not in json.dumps(error.__dict__)
             completed=activated.start_sql()
             assert completed['private_sql_verified_from_alan'] and completed['account_count']==37
+            financial=runpy.run_path(str(source/'financial-probe.py'))
+            fg=financial['Probe'].__init__.__globals__
+            fg['ACTIVATION']='0'*40
+            fg['STATE']=root/'financial-state'
+            fg['CODE']=root/'financial-code'
+            fa={**activation,'STATE':ag['STATE'],'CODE':ag['CODE'],'CONFIG':ag['CONFIG']}
+            first.sql(("UPDATE warehouse.sources SET provider='lunchflow' WHERE source_id='"+sid+"'").encode())
+            fp=financial['Probe'](fa,m,first)
+            prior,accounts=fp.context()
+            assert len(accounts)==37
+            first.sql(("UPDATE warehouse.sources SET enabled=false WHERE source_id='"+sid+"'").encode())
+            try:
+                fp.context()
+                raise AssertionError('paused source accepted for financial probe')
+            except financial['Refused'] as error:
+                assert error.code=='source_paused_or_missing'
+            first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
+            provider_code="""import{createServer}from'node:http';createServer((q,r)=>{const u=new URL(q.url,'http://private');r.setHeader('Content-Type','application/json');if(q.headers['x-api-key']!=='synthetic-private-lunchflow-key'){r.writeHead(401);r.end('{}');return}if(u.pathname.endsWith('/balance'))r.end(JSON.stringify({balance:{amount:100,currency:'GBP'}}));else{const row={id:'synthetic-financial-private',accountId:1,amount:-12.34,currency:'GBP',date:new Date().toISOString().slice(0,10),isPending:false,description:'synthetic-financial-private'};const rows=[row,...(u.searchParams.get('include_pending')==='true'?[{...row,id:null,isPending:true}]:[])];r.end(JSON.stringify({transactions:rows,total:rows.length}))}}).listen(8000,'0.0.0.0');"""
+            provider=original_docker('run','-d','--pull=never','--log-driver=none','--network',outbound,'--network-alias=financial-provider','--entrypoint=node',runtime_image,'-e',provider_code).decode().strip()
+            try:
+                payload=(source/'financial-contract.mjs').read_bytes().replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
+                fg['PAYLOAD_SHA256']=hashlib.sha256(payload).hexdigest()
+                try:
+                    fp.prepare('0'*40,prior,'1',payload+b'changed')
+                    raise AssertionError('changed financial source accepted')
+                except financial['Refused'] as error:
+                    assert error.code=='financial_payload_checksum'
+                request=fp.prepare('0'*40,prior,'1',payload)
+                first.sql(("UPDATE warehouse.sources SET enabled=false WHERE source_id='"+sid+"'").encode())
+                try:
+                    fp.execute(request)
+                    raise AssertionError('source pause after private choice ignored')
+                except financial['Refused'] as error:
+                    assert error.code=='source_paused_or_missing'
+                assert not fp.guard.matching('probe')['running']
+                first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
+                report=fp.execute(request)
+                assert report['requests_completed']==3 and report['including_pending']['missing_id_count']==1
+                assert not report['financial_data_stored'] and not report['pending_reconciliation_verified']
+                assert 'synthetic-financial-private' not in json.dumps(report)
+                assert original_key not in (fg['STATE']/'probe.json').read_text()
+                fp.stop()
+                assert activated.matching('sql')['running']
+                assert first.sql(b'SELECT count(*) FROM warehouse.observations').strip()==b'37'
+                try:
+                    fp.prepare('0'*40,prior,'1',payload)
+                    raise AssertionError('financial probe replay accepted')
+                except financial['Refused'] as error:
+                    assert error.code=='probe_state_exists'
+            finally:
+                original_docker('rm','-f',provider)
+                for item in (fp.record or {}).get('containers',{}).values():
+                    original_docker('rm','-f',item['id'])
             sql_info=json.loads(original_docker('inspect',activated.record['containers']['sql']['id']))[0]
             assert not sql_info['HostConfig']['PortBindings'] and sql_info['HostConfig']['ReadonlyRootfs']
             assert sql_info['HostConfig']['LogConfig']['Type']=='none'
