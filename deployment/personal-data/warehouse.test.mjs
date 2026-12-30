@@ -184,6 +184,13 @@ for name in ['install.py',*m['PINS']]:
     shutil.copyfile(source/name,package/name)
     (package/name).chmod(0o400)
 assert recovery['load_installer'](package)['PINS']==m['PINS']
+package.chmod(0o755)
+try:
+    recovery['load_installer'](package)
+    raise AssertionError('non-private recovery package accepted')
+except SystemExit:
+    pass
+package.chmod(0o700)
 before=m['preserved'](m['inspect_container'](baseline_id))
 def unchanged():
     info=m['inspect_container'](baseline_id)

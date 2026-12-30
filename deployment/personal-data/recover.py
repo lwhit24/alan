@@ -19,6 +19,8 @@ def load_installer(package):
         info = path.lstat()
         if path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
             raise SystemExit('Cached installer ownership or permissions changed.')
+    if package.stat().st_mode & 0o077:
+        raise SystemExit('Cached installer directory is not private.')
     if not package.is_dir() or not source.is_file() or source.stat().st_size > 65536:
         raise SystemExit('Cached installer type or size changed.')
     if hashlib.sha256(source.read_bytes()).hexdigest() != INSTALLER_SHA256:
