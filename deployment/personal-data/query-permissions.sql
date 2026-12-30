@@ -1,5 +1,17 @@
 BEGIN;
 DO $$
+DECLARE login text;
+BEGIN
+  FOR login IN SELECT rolname FROM pg_roles WHERE rolname IN ('personal_ingest','personal_analyst') LOOP
+    EXECUTE format('ALTER ROLE %I SET log_min_messages=panic',login);
+    EXECUTE format('ALTER ROLE %I SET log_min_error_statement=panic',login);
+    EXECUTE format('ALTER ROLE %I SET log_statement=none',login);
+    EXECUTE format('ALTER ROLE %I SET log_min_duration_statement=-1',login);
+    EXECUTE format('ALTER ROLE %I SET log_parameter_max_length_on_error=0',login);
+  END LOOP;
+END;
+$$;
+DO $$
 DECLARE item record;
 BEGIN
   FOR item IN SELECT n.nspname,c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

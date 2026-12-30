@@ -581,6 +581,7 @@ try:
             credential=[{'id':activated.record['credential_id'],'name':'Synthetic ingestion only','type':'postgres','data':{'host':'warehouse','port':5432,'database':'personal','user':'personal_ingest','password':(first.config/'secrets/ingest_password').read_text(),'ssl':'disable'}}]
             first.sql((ag['CODE']/'observations.sql').read_bytes())
             first.sql((ag['CODE']/'query-permissions.sql').read_bytes())
+            assert analyst(first,'SHOW log_min_messages').strip()==b'panic'
             sid=activated.record['source_id']
             first.sql(("INSERT INTO warehouse.sources(source_id,provider) VALUES ('"+sid+"','synthetic')").encode())
             assert activated.n8n('import',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':credential})=={'ok':True,'stage':'draft_imported'}
