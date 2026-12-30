@@ -53,6 +53,15 @@ code, findings = scan(f'{sql}; api_key = "{candidate}"')
 if code != 1 or not any(finding.get("RuleID") == "generic-api-key" for finding in findings):
     raise SystemExit("A generated secret beside the SQL assignment must fail secret scanning.")
 
+activation_path = "deployment/personal-data/activate.py"
+configuration = "'N8N_ENCRYPTION_KEY_FILE': '/run/secrets/n8n_encryption_key', 'N8N_DIAGNOSTICS_ENABLED': 'false',"
+code, findings = scan(configuration, activation_path)
+if code != 0 or findings:
+    raise SystemExit("The exact diagnostics variable name must pass secret scanning.")
+code, findings = scan(configuration.replace("N8N_DIAGNOSTICS_ENABLED", candidate), activation_path)
+if code != 1 or not any(finding.get("RuleID") == "generic-api-key" for finding in findings):
+    raise SystemExit("A secret replacing the diagnostics variable name must fail secret scanning.")
+
 analytics_path = "src/shared/posthog-host.json"
 analytics = (config.parent / analytics_path).read_text()
 code, findings = scan(analytics, analytics_path)

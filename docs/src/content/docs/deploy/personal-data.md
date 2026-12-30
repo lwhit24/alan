@@ -70,7 +70,7 @@ Hostinger whole-VPS restoration remains a separate owner action, with the accept
 
 ## Private Lunch Flow REST credential preparation
 
-The owner confirms that an API destination is available alongside MCP under the current Lunch Flow plan. A REST destination uses its own key and selected account permissions. Keep the working MCP destination and OAuth connection intact. The owner has now returned the pinned helper's successful `credential_stored` result, with `credential_used=false` and preserved application state. The key is stored privately on the VPS; no key was supplied to Codex. Account authorisation and successful API authentication are not yet validated. Do not repeat credential entry.
+The owner confirms that an API destination is available alongside MCP under the current Lunch Flow plan. A REST destination uses its own key and selected account permissions. Keep the working MCP destination and OAuth connection intact. The owner has now returned the pinned helper's successful `credential_stored` result, with `credential_used=false` and preserved application state. The key is stored privately on the VPS; no key was supplied to Codex. The owner subsequently returned a successful authenticated account-list receipt for 37 unique integer account IDs, with a matching total. Intended full account coverage remains unvalidated. Do not repeat credential entry.
 
 `lunchflow-credential.py` prepares private credential entry in the existing VPS root console. This is a separate credential change requiring approval and an immutable checksum-verified command. Create only the separate REST destination, authorise the intended accounts, and enter its key at the hidden terminal prompt. Do not paste it into chat, a command argument, screenshots, workflow exports or Git. If the terminal cannot disable echo, the helper refuses. It also refuses piped input and arbitrary CLI arguments.
 
@@ -78,7 +78,7 @@ Before prompting and again before storage, the helper checks the original pinned
 
 This step makes no provider request, imports no n8n credential, changes no network and starts no workflow. The key is not mounted into a running container. Its root-disk storage follows the accepted Hostinger weekly-backup recovery trade-off. If storage or journal persistence fails, retain the file and state for assessment; do not overwrite, delete or rotate automatically. Provider revocation and credential rotation require a separate reviewed action.
 
-Successful output reports `stage=credential_stored` and `credential_used=false`. This proves private storage, not API authentication. The next development steps are a reviewed read-only provider contract probe, transactional n8n batch wiring, approved provider egress and restricted SQL transport. Provider revision timestamps and completeness must be established before ingestion. A retrieval time must not be relabelled as source revision time.
+Successful output reports `stage=credential_stored` and `credential_used=false`. This proves private storage, not API authentication. The next development steps are a reviewed read-only provider contract probe, transactional n8n batch wiring, approved provider egress and restricted SQL transport. The observation-based continuation preserves unknown provider revision timestamps and requires explicit account-list coverage rather than inventing revisions. See [Private SQL and account observations](/deploy/private-sql-ingestion/). A retrieval time must not be relabelled as source revision time.
 
 The disposable test uses a real pseudoterminal to verify hidden entry without echo, and confirms noninteractive fallback refusal. Root lifecycle coverage verifies file ownership/mode, retained original secrets, bounded output and journal exclusion of the synthetic key, invalid-input rejection and overwrite refusal. No real provider credential or account is used.
 
@@ -169,3 +169,5 @@ Database grants enforce the write boundary even outside the adapter. The adapter
 
 - [Milestone 6 checklist](/deploy/milestone-six/)
 - [Approved deployment and operations](/deploy/automated-operations/)
+
+The owner ran the approved probe and returned `stage=authenticated`, `account_count=37`, `account_id_type=integer`, `reported_total_matches=true`, `application_preserved=true` and `real_data_ingested=false`. Do not rerun the one-shot probe. The [next ingestion package](/deploy/private-sql-ingestion/) reuses the privately stored key after verifying this receipt. No credential is available to the Codex session.
