@@ -1,4 +1,22 @@
 BEGIN;
+DO $$
+DECLARE item record;
+BEGIN
+  FOR item IN SELECT n.nspname,c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname IN ('pg_catalog','information_schema') AND EXISTS (
+      SELECT 1 FROM aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE a.grantee=0 AND a.privilege_type='SELECT'
+    ) LOOP
+    EXECUTE format('GRANT SELECT ON %I.%I TO alan_ingest,alan_observation_writer',item.nspname,item.relname);
+  END LOOP;
+  FOR item IN SELECT p.oid::regprocedure AS routine FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='pg_catalog' AND EXISTS (
+      SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE'
+    ) LOOP
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO alan_ingest,alan_observation_writer',item.routine);
+  END LOOP;
+END;
+$$;
+REVOKE CONNECT,TEMPORARY ON DATABASE postgres,template1 FROM PUBLIC;
 REVOKE SELECT ON ALL TABLES IN SCHEMA pg_catalog,information_schema FROM PUBLIC;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_catalog FROM PUBLIC;
 GRANT SELECT ON pg_catalog.pg_roles TO alan_analyst;

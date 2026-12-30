@@ -2,6 +2,9 @@ import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 
 let input;
+let stage = 'input_validation';
+let failedNode;
+let errorClass;
 try {
   const chunks = [];
   let size = 0;
@@ -19,6 +22,7 @@ try {
     throw new Error();
   await mkdir('/tmp/alan-personal-input', { mode: 0o700 });
   if (input.action === 'import') {
+    stage = 'draft_import';
     await writeFile('/tmp/alan-credentials.json', JSON.stringify(input.credentials), {
       mode: 0o600,
       flag: 'wx',
@@ -39,6 +43,7 @@ try {
     });
     process.stdout.write('{"ok":true,"stage":"draft_imported"}\n');
   } else if (input.action === 'execute') {
+    stage = 'workflow_execution';
     await writeFile('/tmp/alan-personal-input/batch.json', JSON.stringify(input.batch), {
       mode: 0o600,
       flag: 'wx',
@@ -50,6 +55,18 @@ try {
     }).toString();
     const start = output.indexOf('{');
     const result = JSON.parse(output.slice(start));
+    const failure = result.data?.resultData?.error;
+    const node = failure?.node?.name;
+    failedNode = [
+      'Read private snapshot',
+      'Extract observation batch',
+      'Stage observations',
+    ].includes(node)
+      ? node
+      : undefined;
+    errorClass = /^[A-Z0-9]{5}$/.test(failure?.code ?? '') ? failure.code : undefined;
+    if (failure) throw new Error();
+    stage = 'acknowledgement_validation';
     const row =
       result.data?.resultData?.runData?.['Stage observations']?.[0]?.data?.main?.[0]?.[0]?.json;
     if (
@@ -76,6 +93,9 @@ try {
     JSON.stringify({
       ok: false,
       code: 'n8n_operation_failed',
+      stage,
+      failed_node: failedNode,
+      error_class: errorClass,
       exit_status: Number.isInteger(error.status) ? error.status : null,
     }) + '\n',
   );
