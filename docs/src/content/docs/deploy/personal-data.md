@@ -3,7 +3,7 @@ title: Personal data warehouse foundation
 description: Test isolated warehouse permissions and deterministic ingestion before production onboarding.
 ---
 
-The empty offline personal-data stack is installed. After an interrupted startup and stop-only rollback, the owner approved and ran the pinned PR #26 recovery. Its final report confirmed healthy services, retained credentials, preserved Alan state and no real data ingested. The warehouse schema and scoped logins are installed. Lunch Flow REST ingestion and SQL access from Alan remain unconnected.
+The personal PostgreSQL/n8n foundation is installed. Following the approved PR #26 recovery, the owner approved and completed PR #29 activation, storing 37 account observations and starting restricted private SQL MCP. The owner’s iMessage acceptance returned 37 accounts and unknown bank-source refresh time for all 37. The workflow remains inactive, Alan was preserved and no transactions were ingested. Balance and transaction preparation is separate; further authenticated reads and persistence require their own approval. See [Private SQL and account observations](/deploy/private-sql-ingestion/).
 
 ## Database permissions
 
