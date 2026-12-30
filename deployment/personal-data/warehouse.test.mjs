@@ -109,13 +109,60 @@ test('capacity report excludes host identities, paths, environment and unknown l
   assert.equal(report.off_host_backup_verified, false);
 });
 
-test('installer refuses changed payloads, symlinks and unsafe permissions', async () => {
+test('installer guards files and private credential entry refuses terminal echo and fallback', async () => {
   const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-installer-guard-'));
-  const script = `import os,runpy,shutil,sys
+  const script = `import json,os,pty,runpy,select,shutil,signal,subprocess,sys,termios,time
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
 source=Path(sys.argv[1]).parent
 root=Path(sys.argv[2])
+credential_source=Path(sys.argv[1]).with_name('lunchflow-credential.py')
+credential=runpy.run_path(str(credential_source))
+sentinel=b'synthetic-private-terminal-key'
+pid,terminal=pty.fork()
+if pid==0:
+    try:
+        captured=credential['read_credential']()
+        assert captured.encode()==sentinel
+        print(json.dumps({'captured':True}),flush=True)
+        os._exit(0)
+    except BaseException:
+        os._exit(1)
+output=b''
+sent=False
+finished=False
+deadline=time.monotonic()+10
+try:
+    while time.monotonic()<deadline:
+        if not select.select([terminal],[],[],0.1)[0]:
+            continue
+        try:
+            block=os.read(terminal,4096)
+        except OSError:
+            break
+        if not block:
+            break
+        output+=block
+        if not sent and not termios.tcgetattr(terminal)[3] & termios.ECHO:
+            os.write(terminal,sentinel+b'\\n')
+            sent=True
+        if b'"captured": true' in output:
+            finished=True
+            break
+    if not finished:
+        os.kill(pid,signal.SIGKILL)
+    _,status=os.waitpid(pid,0)
+    assert sent and finished and os.waitstatus_to_exitcode(status)==0
+    assert sentinel not in output
+finally:
+    os.close(terminal)
+probe='import runpy,sys; m=runpy.run_path(sys.argv[1]); m["read_credential"]()'
+result=subprocess.run(['python3','-I','-c',probe,str(credential_source)],input=sentinel,capture_output=True)
+assert result.returncode!=0 and sentinel not in result.stdout and sentinel not in result.stderr
+for arguments in [[],['--approve-credential-entry'],['--approve-credential-entry='+sentinel.decode()]]:
+    result=subprocess.run(['python3','-I',str(credential_source),*arguments],input=sentinel,capture_output=True)
+    assert result.returncode!=0 and sentinel not in result.stdout and sentinel not in result.stderr
+    assert json.loads(result.stdout)['code'] in ['credential_entry_approval_required','root_console_required','interactive_root_console_required']
 for name in m['PINS']:
     shutil.copyfile(source/name,root/name)
 m['payload'](root)
@@ -170,10 +217,11 @@ test(
       'sleep',
       'infinity',
     );
-    const script = `import json,runpy,shutil,sys
+    const script = `import hashlib,hmac,json,runpy,shutil,sys
 from pathlib import Path
 m=runpy.run_path(sys.argv[1])
 recovery=runpy.run_path(str(Path(sys.argv[1]).with_name('recover.py')))
+credentials=runpy.run_path(str(Path(sys.argv[1]).with_name('lunchflow-credential.py')))
 root=Path(sys.argv[2])
 project=sys.argv[3]
 baseline_id=sys.argv[4]
@@ -191,6 +239,7 @@ try:
 except SystemExit:
     pass
 package.chmod(0o700)
+assert credentials['load_installer'](package)['PINS']==m['PINS']
 before=m['preserved'](m['inspect_container'](baseline_id))
 def unchanged():
     info=m['inspect_container'](baseline_id)
@@ -225,6 +274,33 @@ def interrupted_start(target):
 try:
     result=first.install(files(first.config),'0'*40,'2026-01-01',before,unchanged)
     assert result['stage']=='complete'
+    sentinel='synthetic-private-lunchflow-key'
+    original_secrets=first.record['secrets'].copy()
+    target=first.config/'secrets/lunchflow_api_key'
+    for invalid in ['',sentinel+'\\n','x'*4097,sentinel+'\\rheader']:
+        try:
+            credentials['store_credential'](first,invalid,unchanged)
+            raise AssertionError('unsafe credential accepted')
+        except credentials['Refused'] as error:
+            assert error.code=='invalid_credential'
+            assert sentinel not in json.dumps({'code':error.code})
+        assert not target.exists()
+    result=credentials['store_credential'](first,sentinel,unchanged)
+    assert result['credential_used'] is False
+    assert sentinel not in json.dumps(result) and sentinel not in first.journal.read_text()
+    assert target.read_text()==sentinel and target.stat().st_mode & 0o777==0o400 and target.stat().st_uid==0
+    assert first.record['secrets']==original_secrets
+    metadata=first.record['provider_credentials']['lunchflow']
+    assert metadata['algorithm']=='pbkdf2-sha256' and metadata['iterations']==600000
+    assert hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',target.read_bytes(),bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
+    assert not hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',b'wrong-synthetic-key',bytes.fromhex(metadata['salt']),metadata['iterations']).hex(),metadata['verifier'])
+    first.check_files()
+    try:
+        credentials['store_credential'](first,'replacement-is-forbidden',unchanged)
+        raise AssertionError('credential overwrite accepted')
+    except credentials['Refused'] as error:
+        assert error.code=='provider_credential_exists'
+    assert target.read_text()==sentinel
     assert analyst(first,'SELECT count(*) FROM analysis.ingestion_health').strip()==b'0'
     try:
         analyst(first,'SELECT * FROM warehouse.records')
@@ -312,7 +388,7 @@ try:
     assert fourth.sql(b"SELECT count(*) FROM pg_roles WHERE rolname IN ('alan_ingest','alan_analyst','personal_ingest','personal_analyst')").strip()==b'0'
     fourth.stop()
     unchanged()
-    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True}))
+    print(json.dumps({'ok':True,'replay_refused':True,'failure_stopped':True,'data_retained':True,'original_unchanged':True,'recovery_completed':True,'populated_recovery_refused':True,'private_credential_stored':True}))
 except BaseException as error:
     if getattr(error,'stderr',None):
         print(error.stderr.decode(errors='replace')[-6000:],file=sys.stderr)
@@ -341,6 +417,7 @@ finally:
       assert.equal(JSON.parse(stdout).original_unchanged, true);
       assert.equal(JSON.parse(stdout).recovery_completed, true);
       assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
+      assert.equal(JSON.parse(stdout).private_credential_stored, true);
     } finally {
       await docker('rm', '-f', '-v', baseline);
       const cleanup = 'import shutil,sys;shutil.rmtree(sys.argv[1])';
