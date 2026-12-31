@@ -179,7 +179,8 @@ See [Private SQL and account observations](/deploy/private-sql-ingestion/) for c
 
 PR #31 passed all 20 disposable warehouse/n8n/root lifecycle checks with none skipped in [run 52949271369](https://github.com/lwhit24/alan/actions/runs/52949271369), including exact persistence, execution-data cleanup, private SQL cutover and retained-data restoration. The owner approved and ran the pinned command, then returned a complete production receipt confirming the counts above, preserved application state and no active workflow. These are separate synthetic-test and owner-operated production evidence. The financial path has been verified from Alan’s server; the owner’s subsequent iMessage screenshot returned the expected counts and all unknown/unverified flags, completing the first financial REST → n8n → PostgreSQL → restricted SQL → iMessage path.
 
-- [ ] Prepare and separately approve a repeat capture for the retained account. Keep scheduling inactive and preserve the original trial journal, current SQL service and credential scope.
+- [x] Prepare, separately approve and complete the pinned PR #33 repeat at `ad988b33bb51ca6e54e99ef63d1998ff14b1259b`. The owner returned a new verified capture, exact ingestion-credential validation, no retained n8n execution data, preserved application/MCP URL/token and an inactive workflow. The latest visible window remains one financial account, one balance snapshot, five settled rows and zero pending rows.
+- [ ] Audit the stored inventory privately, compare it with intended banks, Personal/Joint, credit-card and pot coverage, and distinguish available relationship metadata from verified semantics before approving wider ingestion.
 
 ## Phase C: finances and health
 

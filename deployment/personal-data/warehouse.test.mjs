@@ -534,6 +534,74 @@ print(json.dumps({'private_selection_verified':True}))
   assert.equal(JSON.parse(stdout).private_selection_verified, true);
 });
 
+test('stored inventory audit separates private terminal labels from bounded diagnostics', async () => {
+  const script = `import datetime,json,os,pty,runpy,select,signal,subprocess,sys,time
+m=runpy.run_path(sys.argv[1])
+sentinel='synthetic-private-inventory-\\x1b[2J'
+snapshot={'transaction_read_only':'on','source_enabled':True,'inventory_retrieved_at':'2026-12-30T00:00:00Z','inventory':[{'account_id':'1','payload':{'id':1,'name':sentinel,'institution_name':sentinel,'currency':'GBP','connection_id':'synthetic-private-connection','ownership':'synthetic-private-owner','parent_account_id':'2'},'source_refreshed_at':None},{'account_id':'2','payload':{'id':2,'name':'synthetic-private-second','connection_id':'synthetic-private-connection','account_type':'synthetic-private-type'},'source_refreshed_at':None}],'financial':[{'account_id':'1','transaction_count':3,'settled_count':1,'pending_count':2}],'balance_snapshot_count':1,'stored_financial_capture_count':2}
+report=m['report_snapshot'](snapshot,datetime.datetime(2026,12,31,tzinfo=datetime.timezone.utc))
+assert report['inventory_account_count']==2 and report['financial_account_count']==1 and report['accounts_without_financial_capture']==1
+assert report['distinct_stored_connection_values']==1 and report['accounts_with_ownership_metadata']==1 and report['accounts_with_candidate_parent_metadata']==1
+assert report['stored_financial_capture_count']==2 and report['visible_settled_transaction_count']==1 and report['visible_pending_transaction_count']==2
+assert report['inventory_snapshot_age_band']=='one_to_seven_days'
+assert not report['live_rest_inventory_verified'] and not report['intended_account_coverage_verified'] and not report['account_pot_relationships_verified']
+assert 'synthetic-private' not in json.dumps(report)
+assert m['age_band']('2027-01-01T00:00:00Z',datetime.datetime(2026,12,31,tzinfo=datetime.timezone.utc))=='future'
+invalid={**snapshot,'transaction_read_only':'off'}
+try:
+    m['report_snapshot'](invalid)
+    raise AssertionError('non-read-only audit accepted')
+except m['Refused'] as error:
+    assert error.code=='read_only_snapshot_contract'
+public_read,public_write=os.pipe()
+pid,terminal=pty.fork()
+if pid==0:
+    os.close(public_read)
+    os.dup2(public_write,1)
+    os.close(public_write)
+    m['private_review'](snapshot)
+    print(json.dumps(report),flush=True)
+    os._exit(0)
+os.close(public_write)
+private=b''
+finished=False
+try:
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+        ready,_,_=select.select([terminal],[],[],0.1)
+        if ready:
+            try:
+                block=os.read(terminal,65536)
+            except OSError:
+                finished=True
+                break
+            if not block:
+                finished=True
+                break
+            private+=block
+    if not finished:
+        os.kill(pid,signal.SIGKILL)
+    _,status=os.waitpid(pid,0)
+    public=os.read(public_read,65536)
+    assert finished and os.waitstatus_to_exitcode(status)==0
+    assert b'synthetic-private-inventory' in private and b'\\u001b[2J' in private and b'\\x1b' not in private
+    assert b'synthetic-private' not in public and json.loads(public)==report
+finally:
+    os.close(terminal)
+    os.close(public_read)
+code='import runpy,sys;m=runpy.run_path(sys.argv[1]);m["private_review"]({})'
+result=subprocess.run(['python3','-I','-c',code,sys.argv[1]],input=b'',capture_output=True)
+assert result.returncode!=0 and b'private_terminal_required' in result.stderr and b'synthetic-private' not in result.stdout
+print(json.dumps({'bounded_report_and_private_terminal_verified':True}))
+`;
+  const { stdout } = await exec('python3', [
+    '-c',
+    script,
+    fileURLToPath(new URL('./audit-inventory.py', import.meta.url)),
+  ]);
+  assert.equal(JSON.parse(stdout).bounded_report_and_private_terminal_verified, true);
+});
+
 test('personal warehouse enforces real database isolation and repeatable ingestion', async (t) => {
   const container = await docker(
     'run',
@@ -1113,6 +1181,47 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
             'INSERT INTO warehouse.financial_captures SELECT * FROM warehouse.financial_captures',
           ),
           (error) => error.code === '42501',
+        );
+      },
+    );
+    await t.test(
+      'inventory audit uses a real read-only snapshot without exposing stored labels',
+      async () => {
+        const { stdout: query } = await exec('python3', [
+          '-c',
+          'import runpy,sys;m=runpy.run_path(sys.argv[1]);print(m["snapshot_query"](sys.argv[2]))',
+          fileURLToPath(new URL('./audit-inventory.py', import.meta.url)),
+          '00000000-0000-4000-8000-000000000005',
+        ]);
+        const before = (await admin.query('SELECT count(*) FROM warehouse.observation_batches'))
+          .rows[0].count;
+        const results = await admin.query(query);
+        const snapshot = results.find((result) => result.rows[0]?.snapshot)?.rows[0].snapshot;
+        assert.equal(snapshot.transaction_read_only, 'on');
+        const reportCode = `import json,runpy,sys;m=runpy.run_path(sys.argv[1]);print(json.dumps(m['report_snapshot'](json.load(sys.stdin))))`;
+        const child = spawn('python3', [
+          '-c',
+          reportCode,
+          fileURLToPath(new URL('./audit-inventory.py', import.meta.url)),
+        ]);
+        const chunks = [];
+        child.stdout.on('data', (part) => chunks.push(part));
+        child.stdin.end(JSON.stringify(snapshot));
+        assert.equal(await new Promise((resolve) => child.on('close', resolve)), 0);
+        const report = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        assert.equal(report.inventory_account_count, 1);
+        assert.equal(report.financial_account_count, 1);
+        assert.equal(report.stored_financial_capture_count, 2);
+        assert.equal(report.visible_settled_transaction_count, 1);
+        assert.equal(report.visible_pending_transaction_count, 2);
+        assert.equal(report.accounts_without_financial_capture, 0);
+        assert.equal(report.provider_requests_made, 0);
+        assert.equal(report.financial_records_written, 0);
+        assert.equal(report.account_pot_relationships_verified, false);
+        assert(!JSON.stringify(report).includes('synthetic'));
+        assert.equal(
+          (await admin.query('SELECT count(*) FROM warehouse.observation_batches')).rows[0].count,
+          before,
         );
       },
     );
@@ -2201,6 +2310,21 @@ try:
                         assert original_key not in metadata and 'synthetic-financial-private' not in metadata
                         assert (first.config/'secrets/ingest_password').read_text() not in metadata
                 assert original_key not in json.dumps(repeated_receipt) and 'synthetic-financial-private' not in json.dumps(repeated_receipt)
+                audit=runpy.run_path(str(source/'audit-inventory.py'))
+                audit_globals=audit['read_source'].__globals__
+                audit_globals['CAPTURE_REVISION']='0'*40
+                audited_source=audit['read_source'](m,pg['STATE']/'installation.json')
+                assert audited_source==sid
+                snapshot=audit['read_snapshot'](m,first,audited_source)
+                audit_report=audit['report_snapshot'](snapshot)
+                assert audit_report['inventory_account_count']==37 and audit_report['financial_account_count']==1
+                assert audit_report['accounts_without_financial_capture']==36 and audit_report['stored_financial_capture_count']==3
+                assert audit_report['visible_settled_transaction_count']==1 and audit_report['visible_pending_transaction_count']==1
+                assert audit_report['read_only_verified'] and audit_report['provider_requests_made']==0 and audit_report['financial_records_written']==0
+                assert not audit_report['provider_credential_used'] and not audit_report['credential_decryption_performed']
+                assert original_key not in json.dumps(audit_report) and 'synthetic-private' not in json.dumps(audit_report)
+                assert (pg['STATE']/'installation.json').read_bytes()==installed_receipt
+                assert install.matching('financial-sql')['running']
                 install.rollback(fa)
                 assert activated.matching('sql')['running']
                 assert all(not install.matching(name)['running'] for name in install.record['containers'])
