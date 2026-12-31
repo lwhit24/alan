@@ -78,6 +78,7 @@ def repeat_class(capture, working, original, previous):
                 m['trusted'](path, directory=True, private=True)
             for path in [capture['CODE'], original['CODE']]:
                 m['trusted'](path, directory=True)
+            require(all(os.stat(path).st_dev == os.stat('/').st_dev for path in [capture['STATE'], capture['CODE'], original['STATE'], original['CONFIG'], original['CODE'], self.engine.code, self.engine.config, self.engine.state]), 'capture_context_backup_filesystem')
             journal = capture['STATE'] / 'installation.json'
             m['trusted'](journal, private=True)
             content = journal.read_bytes()
@@ -166,6 +167,7 @@ def repeat_class(capture, working, original, previous):
             require(os.stat(RUNS.parent).st_dev == os.stat('/').st_dev, 'capture_backup_filesystem')
             if RUNS.exists() or RUNS.is_symlink():
                 self.m['trusted'](RUNS, directory=True, private=True)
+                require(os.stat(RUNS).st_dev == os.stat('/').st_dev, 'capture_backup_filesystem')
             info = json.loads(self.docker('info', '--format', '{"root":{{json .DockerRootDir}},"cpus":{{.NCPU}}}'))
             memory = {line.split(':')[0]: int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()}
             require(info['cpus'] >= 4 and memory['MemAvailable'] >= 5120 * 1024, 'capture_memory_cpu_headroom')
