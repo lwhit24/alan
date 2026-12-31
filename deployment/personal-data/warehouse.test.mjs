@@ -2083,6 +2083,8 @@ try:
                 assert financial_done['financial_accounts']==1 and financial_done['balance_observations']==1
                 assert financial_done['settled_count']==1 and financial_done['pending_count']==1
                 assert financial_done['mcp_url_and_token_preserved'] and financial_done['private_sql_verified_from_alan']
+                n8n_db=first.matching_containers()['n8n-db']['id']
+                assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c',"SELECT count(*) FROM execution_data WHERE data::text LIKE '%synthetic-financial-private%'").strip()==b'0'
                 assert not activated.matching('sql')['running']
                 assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
                 assert first.sql(b'SELECT source_amount::text FROM analysis.balances_latest').strip()==b'100.000000000000000001'
