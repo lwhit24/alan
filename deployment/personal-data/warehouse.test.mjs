@@ -2042,6 +2042,7 @@ try:
             first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
             provider_code="""import{createServer}from'node:http';createServer((q,r)=>{const u=new URL(q.url,'http://private');r.setHeader('Content-Type','application/json');if(q.headers['x-api-key']!=='synthetic-private-lunchflow-key'){r.writeHead(401);r.end('{}');return}if(u.pathname.endsWith('/balance'))r.end('{"balance":{"amount":100.000000000000000001,"currency":"GBP"}}');else{const date=new Date().toISOString().slice(0,10);const row='{"id":"synthetic-financial-private","accountId":1,"amount":-12.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":false}';const pending='{"id":null,"accountId":1,"amount":-2.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":true}';const rows=[row,...(u.searchParams.get('include_pending')==='true'?[pending]:[])];r.end('{"transactions":['+rows.join(',')+'],"total":'+rows.length+'}')}}).listen(8000,'0.0.0.0');"""
             provider=original_docker('run','-d','--pull=never','--log-driver=none','--network',outbound,'--network-alias=financial-provider','--entrypoint=node',runtime_image,'-e',provider_code).decode().strip()
+            financial_install=None
             try:
                 payload=(source/'financial-contract.mjs').read_bytes().replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
                 fg['PAYLOAD_SHA256']=hashlib.sha256(payload).hexdigest()
@@ -2079,6 +2080,7 @@ try:
                 legacy={name:((source/name).read_bytes(),hashlib.sha256((source/name).read_bytes()).hexdigest()) for name in ['query.mjs','financial-contract.mjs']}
                 cls=persistent['installation_class'](working)
                 install=cls(m,first)
+                financial_install=install
                 install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
                 financial_done=install.install(fp,fa)
                 assert financial_done['financial_accounts']==1 and financial_done['balance_observations']==1
@@ -2102,14 +2104,15 @@ try:
                     raise AssertionError('financial installation replay accepted')
                 except persistent['Refused'] as error:
                     assert error.code=='financial_installation_exists'
-                for item in install.record['containers'].values():
-                    original_docker('rm','-f',item['id'])
                 try:
                     fp.prepare('0'*40,prior,'1',payload)
                     raise AssertionError('financial probe replay accepted')
                 except financial['Refused'] as error:
                     assert error.code=='probe_state_exists'
             finally:
+                if financial_install and financial_install.record:
+                    for item in financial_install.record['containers'].values():
+                        original_docker('rm','-f',item['id'])
                 original_docker('rm','-f',provider)
                 for item in (fp.record or {}).get('containers',{}).values():
                     original_docker('rm','-f',item['id'])
