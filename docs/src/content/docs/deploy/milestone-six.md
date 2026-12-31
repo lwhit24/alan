@@ -154,7 +154,7 @@ The repository Compose configuration includes PostgreSQL 17 and persistent appli
 - [x] Prepare the capacity-reviewed n8n/infrastructure proposal, obtain approval and complete the pinned installation/activation.
 - [ ] Establish a logically separate personal warehouse, dedicated database roles, narrowly scoped ingestion writes, encryption, retention, deletion, backups, and restoration checks.
 - [ ] Reuse Nod's supported n8n and MCP features. Investigate supported deterministic access to existing app connections without extracting credentials.
-- [x] Establish and validate private SQL MCP with database read-only grants, approved views/functions, query/result limits and resource controls. Alan internals and administrative credentials remain inaccessible; current financial coverage is account metadata only.
+- [x] Establish and validate private SQL MCP with database read-only grants, approved views/functions, query/result limits and resource controls. Alan internals and administrative credentials remain inaccessible; current coverage includes the 37-account inventory and one account with a balance snapshot and five settled transactions; financial iMessage acceptance is pending.
 - [ ] Implement deterministic ingestion with idempotent source IDs, pagination, retries, bounded polling, credential lifecycle, provenance, source versus retrieval timestamps, missing/revised record handling, and freshness monitoring. No model allowance consumption.
 
 ### Account observations and private SQL preparation
@@ -173,7 +173,11 @@ See [Private SQL and account observations](/deploy/private-sql-ingestion/) for c
 - [x] Receive owner iMessage acceptance: 37 warehouse accounts and unknown bank-source refresh time for all 37.
 - [ ] Reconcile intended bank, Personal/Joint and account/pot scope privately; 37 REST-authorised rows do not prove full intended coverage.
 - [x] Complete the separately approved PR #30 financial contract probe: one privately selected account, three read-only requests, five settled rows in each transaction response, matching totals, no missing/duplicate IDs or outside-window rows, and zero pending rows. Alan was preserved and no financial records were stored.
-- [ ] Prepare and separately approve persistent balance/transaction observations. Pending transitions, full history, provider amount semantics, currency precision and account/pot relations remain unverified.
+- [x] Prepare, separately approve and deploy PR #31 at `a8865c3489c91d66100b23d75ded29043c3b9738`: one account, one balance snapshot and five settled transactions, with no pending rows; private SQL verified from Alan, original MCP URL/token preserved and workflow inactive.
+- [ ] Receive financial iMessage acceptance through the existing Personal Warehouse SQL connection: 37 inventory accounts, one financially covered account, one balance snapshot, five settled rows, zero pending rows, unknown freshness/balance inclusion and unverified history/reconciliation. No expenditure model is enabled.
+- [ ] Verify pending transitions, full history, provider amount semantics, currency precision and account/pot relations before enabling financial interpretation or wider ingestion.
+
+PR #31 passed all 20 disposable warehouse/n8n/root lifecycle checks with none skipped in [run 52949271369](https://github.com/lwhit24/alan/actions/runs/52949271369), including exact persistence, execution-data cleanup, private SQL cutover and retained-data restoration. The owner approved and ran the pinned command, then returned a complete production receipt confirming the counts above, preserved application state and no active workflow. These are separate synthetic-test and owner-operated production evidence. The financial path has been verified from Alan’s server; its iMessage acceptance remains open.
 
 ## Phase C: finances and health
 
