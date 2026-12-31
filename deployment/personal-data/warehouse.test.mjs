@@ -2078,7 +2078,7 @@ try:
                 legacy={name:((source/name).read_bytes(),hashlib.sha256((source/name).read_bytes()).hexdigest()) for name in ['query.mjs','financial-contract.mjs']}
                 cls=persistent['installation_class'](working)
                 install=cls(m,first)
-                install.prepare('0'*40,prior,'1',fp,payloads,legacy)
+                install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
                 financial_done=install.install(fp,fa)
                 assert financial_done['financial_accounts']==1 and financial_done['balance_observations']==1
                 assert financial_done['settled_count']==1 and financial_done['pending_count']==1
@@ -2093,7 +2093,7 @@ try:
                 assert all(not install.matching(name)['running'] for name in install.record['containers'])
                 assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
                 try:
-                    install.prepare('0'*40,prior,'1',fp,payloads,legacy)
+                    install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
                     raise AssertionError('financial installation replay accepted')
                 except persistent['Refused'] as error:
                     assert error.code=='financial_installation_exists'

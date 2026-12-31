@@ -50,6 +50,12 @@ def load_probe():
     return namespace
 
 
+def accepted_backup(value):
+    backup = datetime.date.fromisoformat(value)
+    require(0 <= (datetime.datetime.now(datetime.timezone.utc).date()-backup).days <= 8, 'backup_date_stale')
+    return value
+
+
 def installation_class(working):
     working['Activation'].__init__.__globals__['CODE'] = CODE
 
@@ -101,8 +107,9 @@ def installation_class(working):
                 raise error
             return output
 
-        def prepare(self, revision, prior, account, context, source_files, legacy):
+        def prepare(self, revision, prior, account, context, source_files, legacy, backup_date):
             m = self.m
+            accepted_backup(backup_date)
             require(set(source_files) == set(PINS) and all(hashlib.sha256(value).hexdigest() == PINS[name] for name,value in source_files.items()), 'financial_payload_checksum')
             require(context.m['production_snapshot']() == prior['application_before'], 'application_changed')
             for path in [STATE,CODE]:
@@ -118,7 +125,7 @@ def installation_class(working):
             require(self.engine.sql(b"SELECT to_regclass('warehouse.financial_captures') IS NULL AND to_regprocedure('warehouse.stage_financial_capture(jsonb)') IS NULL").strip() == b't', 'financial_schema_exists')
             require(len(legacy) == 2 and all(hashlib.sha256(value).hexdigest() == checksum for value,checksum in legacy.values()), 'financial_legacy_checksum')
             m['directory_new'](STATE)
-            self.record = {'version':1,'revision':revision,'application_before':prior['application_before'],'containers':{},'files':{},'source_id':prior['source_id'],'account_id':str(account),'batch_id':str(uuid.uuid4()),'workflow_id':'AlanFinancial'+secrets.token_hex(8),'credential_id':prior['credential_id'],'warehouse_network':prior['warehouse_network'],'n8n_network':prior['n8n_network'],'outbound_network':prior['outbound_network'],'n8n_volume':prior['n8n_volume'],'runtime_image':prior['runtime_image'],'old_sql':prior['containers']['sql'],'old_sql_stop_attempted':False}
+            self.record = {'version':1,'revision':revision,'backup_date':backup_date,'application_before':prior['application_before'],'containers':{},'files':{},'source_id':prior['source_id'],'account_id':str(account),'batch_id':str(uuid.uuid4()),'workflow_id':'AlanFinancial'+secrets.token_hex(8),'credential_id':prior['credential_id'],'warehouse_network':prior['warehouse_network'],'n8n_network':prior['n8n_network'],'outbound_network':prior['outbound_network'],'n8n_volume':prior['n8n_volume'],'runtime_image':prior['runtime_image'],'old_sql':prior['containers']['sql'],'old_sql_stop_attempted':False}
             self.save('financial_preparing')
             m['directory_new'](CODE)
             os.chmod(CODE,0o755)
@@ -185,14 +192,15 @@ def installation_class(working):
             before = self.networks(identity)
             outbound = json.loads(self.docker('network','inspect',self.record['outbound_network']))[0]['Name']
             disconnected = {name:value for name,value in before.items() if name != outbound}
-            after = {**before,outbound:{'id':self.record['outbound_network'],'aliases':sorted([CANDIDATE,'alan-personal-sql'])}}
+            aliases = sorted(set(before[outbound]['aliases']) | {CANDIDATE,'alan-personal-sql'})
+            after = {**before,outbound:{'id':self.record['outbound_network'],'aliases':aliases}}
             self.record['gateway_network_variants'] = [before,disconnected,after]
             self.record['old_sql_stop_attempted'] = True
             self.save('financial_gateway_switching')
             self.docker('stop','--time=30',old.matching('sql')['id'],timeout=60)
             require(not old.matching('sql')['running'], 'original_sql_still_running')
             self.docker('network','disconnect',self.record['outbound_network'],identity)
-            self.docker('network','connect','--alias='+CANDIDATE,'--alias=alan-personal-sql',self.record['outbound_network'],identity)
+            self.docker('network','connect',*['--alias='+alias for alias in aliases],self.record['outbound_network'],identity)
             self.remember('financial-sql',identity)
             self.save('financial_endpoint_verifying')
             self.verify_sql('http://alan-personal-sql:8080',original)
@@ -239,10 +247,12 @@ def installation_class(working):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--revision',required=True)
+    parser.add_argument('--backup-date',required=True)
     parser.add_argument('--approve-persistent-financial-trial',action='store_true')
     args = parser.parse_args()
     require(os.geteuid() == 0 and sys.stdin.isatty() and args.approve_persistent_financial_trial, 'financial_persistence_approval_required')
     require(re.fullmatch('[a-f0-9]{40}',args.revision), 'financial_revision')
+    accepted_backup(args.backup_date)
     previous = load_probe()
     original = previous['load_activation']()
     working = previous['load_activation']()
@@ -275,7 +285,7 @@ def main():
         cls = installation_class(working)
         installation = cls(m,engine)
         try:
-            installation.prepare(args.revision,prior,account,context,source_files,legacy)
+            installation.prepare(args.revision,prior,account,context,source_files,legacy,args.backup_date)
             return installation.install(context,original)
         except BaseException as error:
             if installation.record:
