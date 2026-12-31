@@ -2085,6 +2085,7 @@ try:
                 assert financial_done['mcp_url_and_token_preserved'] and financial_done['private_sql_verified_from_alan']
                 n8n_db=first.matching_containers()['n8n-db']['id']
                 assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c',"SELECT count(*) FROM execution_data WHERE data::text LIKE '%synthetic-financial-private%'").strip()==b'0'
+                assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c','SELECT count(*) FROM execution_data d JOIN execution_entity e ON e.id=d."executionId" WHERE e."workflowId"=\''+install.record['workflow_id']+'\'').strip()==b'0'
                 assert not activated.matching('sql')['running']
                 assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
                 assert first.sql(b'SELECT source_amount::text FROM analysis.balances_latest').strip()==b'100.000000000000000001'
