@@ -19,6 +19,7 @@ CAPTURE_REVISION = 'a8865c3489c91d66100b23d75ded29043c3b9738'
 CAPTURE_SHA256 = 'ea2f0ccee7ff6510b6970c5922cc685ea12dc5638b88f4c5447331e8a5c25837'
 CONTRACT_SHA256 = 'c58da7d1d2042290cc5e5fddbfc4347cbe4a6525b0286f7a383d7f20d0d65146'
 RUNS = Path('/var/lib/alan-financial-runs')
+PAYLOAD_SHA256 = 'd06ac3054b29a68a90b6fe2cee1050aca871278d0a8a14d5a4fcb30463288d29'
 
 
 class Refused(Exception):
@@ -42,6 +43,15 @@ def load_capture():
     return namespace
 
 
+def download_payload(revision):
+    url = 'https://raw.githubusercontent.com/lwhit24/alan/' + revision + '/deployment/personal-data/repeat-n8n-run.mjs'
+    with urllib.request.urlopen(url, timeout=30) as response:
+        require(response.geturl() == url, 'source_redirect_refused')
+        body = response.read(65537)
+    require(len(body) <= 65536 and hashlib.sha256(body).hexdigest() == PAYLOAD_SHA256, 'repeat_worker_checksum')
+    return body
+
+
 def repeat_class(capture, working, original, previous):
     base = capture['installation_class'](working)
 
@@ -63,6 +73,31 @@ def repeat_class(capture, working, original, previous):
             path = capture['STATE'] / 'installation.json'
             self.m['trusted'](path, private=True)
             require(hashlib.sha256(path.read_bytes()).hexdigest() == self.baseline_hash, 'capture_journal_changed')
+            if self.record:
+                worker = self.operation_path / 'repeat-n8n-run.mjs'
+                self.m['trusted'](worker)
+                require(hashlib.sha256(worker.read_bytes()).hexdigest() == PAYLOAD_SHA256, 'repeat_worker_changed')
+
+        def create(self, name, network_id, image, arguments, command):
+            if command == ['/runner.mjs']:
+                require(image == self.m['IMAGES']['n8n'], 'repeat_worker_image_changed')
+                old = 'type=bind,src=' + str(capture['CODE'] / 'n8n-observe-run.mjs') + ',dst=/runner.mjs,readonly'
+                require(arguments.count(old) == 1, 'repeat_worker_mount_changed')
+                new = 'type=bind,src=' + str(self.operation_path / 'repeat-n8n-run.mjs') + ',dst=/runner.mjs,readonly'
+                arguments = [new if value == old else value for value in arguments]
+                arguments += ['--mount', 'type=bind,src=' + str(capture['CODE'] / 'n8n-observe-run.mjs') + ',dst=/legacy-runner.mjs,readonly']
+            return super().create(name, network_id, image, arguments, command)
+
+        def n8n(self, name, value):
+            result = super().n8n(name, {**value, 'credentialId': self.record['credential_id'], 'ingestPassword': (self.engine.config / 'secrets/ingest_password').read_text()})
+            if result.get('ok') is False:
+                code = result.get('code')
+                require(code in {'ingestion_credential_changed', 'credential_verification_failed', 'n8n_operation_failed'}, 'repeat_worker_error_contract')
+                error = Refused(code)
+                if type(result.get('exit_status')) is int and 0 <= result['exit_status'] <= 255:
+                    error.exit_status = result['exit_status']
+                raise error
+            return result
 
         def preserved_services(self):
             self.files()
@@ -101,7 +136,7 @@ def repeat_class(capture, working, original, previous):
             source = str(uuid.UUID(current['source_id']))
             account = current['account_id']
             require(isinstance(account, str) and re.fullmatch('[0-9]{1,16}', account) and int(account) <= 9007199254740991, 'capture_account_contract')
-            require(re.fullmatch('[A-Za-z0-9_-]{1,64}', current['workflow_id']), 'capture_workflow_contract')
+            require(all(re.fullmatch('[A-Za-z0-9_-]{1,64}', current[name]) for name in ['workflow_id', 'credential_id']), 'capture_workflow_contract')
             self.current = current
             self.baseline_hash = digest
             self.guard = base(m, self.engine)
@@ -148,6 +183,13 @@ def repeat_class(capture, working, original, previous):
             identity = self.current['workflow_id']
             statement = "SELECT json_build_object('id',id,'name',name,'active',active,'nodes',nodes,'connections',connections,'settings',settings,'pinData',coalesce(\"pinData\"::jsonb,'{}'::jsonb),'staticData',coalesce(\"staticData\"::jsonb,'{}'::jsonb)) FROM workflow_entity WHERE id='" + identity + "'"
             actual = json.loads(self.workflow_query(statement))
+            credential = json.loads(self.workflow_query("SELECT json_build_object('name',name,'type',type,'data',data) FROM credentials_entity WHERE id='" + self.current['credential_id'] + "'"))
+            require(credential.get('type') == 'postgres' and isinstance(credential.get('name'), str) and 1 <= len(credential['name']) <= 128 and isinstance(credential.get('data'), str), 'ingestion_credential_changed')
+            digest = hashlib.sha256(credential['data'].encode()).hexdigest()
+            require(self.record.get('credential_sha256', digest) == digest, 'ingestion_credential_changed')
+            self.record['credential_sha256'] = digest
+            expected = copy.deepcopy(expected)
+            expected['nodes'][-1]['credentials']['postgres']['name'] = credential['name']
             require(actual == {**expected, 'pinData': {}, 'staticData': {}}, 'financial_workflow_changed')
             retained = 'SELECT count(*) FROM execution_data d JOIN execution_entity e ON e.id=d."executionId" WHERE e."workflowId"=' + "'" + identity + "'"
             require(self.workflow_query(retained).strip() == b'0', 'financial_execution_data_retained')
@@ -182,9 +224,11 @@ def repeat_class(capture, working, original, previous):
             require(not self.docker('ps', '-aq', '--filter', 'name=^/alan-personal-' + prefix).strip(), 'capture_container_collision')
             if not RUNS.exists():
                 self.m['directory_new'](RUNS)
+            source = download_payload(revision)
             self.m['directory_new'](self.operation_path)
+            self.m['write_new'](self.operation_path / 'repeat-n8n-run.mjs', source, 0o444)
             self.record = {name: copy.deepcopy(current[name]) for name in ['source_id', 'account_id', 'workflow_id', 'credential_id', 'application_before', 'warehouse_network', 'n8n_network', 'outbound_network', 'n8n_volume', 'runtime_image', 'files']}
-            self.record.update({'version': 1, 'revision': revision, 'operation_id': operation_id, 'batch_id': str(uuid.uuid4()), 'prefix': prefix, 'backup_date': backup_date, 'baseline_sha256': self.baseline_hash, 'containers': {}, 'requests_may_have_been_attempted': False, 'persistence_attempted': False})
+            self.record.update({'version': 1, 'revision': revision, 'operation_id': operation_id, 'batch_id': str(uuid.uuid4()), 'prefix': prefix, 'backup_date': backup_date, 'baseline_sha256': self.baseline_hash, 'worker_sha256': PAYLOAD_SHA256, 'containers': {}, 'requests_may_have_been_attempted': False, 'persistence_attempted': False})
             self.save('capture_reserved')
 
         def execute(self):
@@ -196,6 +240,9 @@ def repeat_class(capture, working, original, previous):
             workflow = self.run(prefix + 'workflow')
             workflow['id'] = self.record['workflow_id']
             workflow['nodes'][-1]['credentials'] = {'postgres': {'id': self.record['credential_id'], 'name': 'Personal warehouse ingestion'}}
+            self.check_workflow(workflow)
+            self.save('capture_credential_verifying')
+            require(self.n8n(prefix + 'credential', {'action': 'check', 'workflowId': self.record['workflow_id']}) == {'ok': True, 'stage': 'ingestion_credential_verified'}, 'ingestion_credential_verification_failed')
             self.check_workflow(workflow)
             self.context()
             today = datetime.datetime.now(datetime.timezone.utc).date()
@@ -220,7 +267,7 @@ def repeat_class(capture, working, original, previous):
             self.verify_endpoint()
             self.preserved_services()
             self.save('complete')
-            return {'ok': True, 'stage': 'complete', 'application_preserved': True, 'account_count': 37, 'financial_accounts': 1, 'balance_observations': 1, **self.record['counts'], 'new_capture_verified': True, 'private_sql_verified_from_alan': True, 'mcp_url_and_token_preserved': True, 'financial_data_ingested': True, 'workflow_active': False, 'execution_data_retained': False, 'source_freshness': 'unknown', 'balance_pending_inclusion': 'unknown', 'historical_coverage_verified': False, 'pending_reconciliation_verified': False, 'account_pot_relationships_verified': False, 'currency_precision_verified': False, 'expenditure_model_enabled': False}
+            return {'ok': True, 'stage': 'complete', 'application_preserved': True, 'account_count': 37, 'financial_accounts': 1, 'balance_observations': 1, **self.record['counts'], 'new_capture_verified': True, 'private_sql_verified_from_alan': True, 'mcp_url_and_token_preserved': True, 'financial_data_ingested': True, 'workflow_active': False, 'execution_data_retained': False, 'ingestion_credential_verified': True, 'source_freshness': 'unknown', 'balance_pending_inclusion': 'unknown', 'historical_coverage_verified': False, 'pending_reconciliation_verified': False, 'account_pot_relationships_verified': False, 'currency_precision_verified': False, 'expenditure_model_enabled': False}
 
         def perform(self, revision, operation_id, backup_date):
             require(self.record is None, 'capture_operation_exists')
@@ -269,6 +316,7 @@ def main():
             return operation.perform(args.revision, args.operation_id, args.backup_date)
         except BaseException as error:
             error.persistence_attempted = bool(getattr(error, 'persistence_attempted', False) or (operation.record and operation.record['persistence_attempted']))
+            error.failed_stage = operation.record.get('failed_stage') if operation.record else None
             raise
 
 
@@ -281,7 +329,9 @@ if __name__ == '__main__':
         print(json.dumps(main(), sort_keys=True), flush=True)
     except BaseException as error:
         result = {'ok': False, 'code': getattr(error, 'code', type(error).__name__), 'automatic_retry_supported': False, 'credentials_and_data_retained': True, 'financial_data_may_be_stored': bool(getattr(error, 'persistence_attempted', False))}
-        for field in ['worker_code', 'http_status', 'sqlstate']:
+        if getattr(error, 'failed_stage', None) in {'capture_reserved', 'capture_workflow_verifying', 'capture_credential_verifying', 'capture_collection_attempting', 'capture_staging'}:
+            result['failed_stage'] = error.failed_stage
+        for field in ['worker_code', 'http_status', 'sqlstate', 'exit_status']:
             if getattr(error, field, None) is not None:
                 result[field] = getattr(error, field)
         print(json.dumps(result, sort_keys=True), flush=True)

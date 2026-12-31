@@ -2100,6 +2100,7 @@ try:
                 repeat_globals=repeat['repeat_class'].__globals__
                 repeat_globals['CAPTURE_REVISION']='0'*40
                 repeat_globals['RUNS']=root/'persistent-financial-area'/'runs'
+                repeat_globals['download_payload']=lambda revision:(source/'repeat-n8n-run.mjs').read_bytes()
                 capture_context={**persistent,'STATE':pg['STATE'],'CODE':pg['CODE'],'PINS':pg['PINS']}
                 previous_context={**financial,'ACTIVATION':fg['ACTIVATION']}
                 def repeat_operation():
@@ -2135,7 +2136,7 @@ try:
                 completed_repeat=repeat_operation()
                 repeated_receipt=completed_repeat.perform('1'*40,'10000000-0000-4000-8000-000000000002',backup_date)
                 assert repeated_receipt['new_capture_verified'] and repeated_receipt['settled_count']==1 and repeated_receipt['pending_count']==1
-                assert not repeated_receipt['workflow_active'] and not repeated_receipt['execution_data_retained']
+                assert not repeated_receipt['workflow_active'] and not repeated_receipt['execution_data_retained'] and repeated_receipt['ingestion_credential_verified']
                 assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'2'
                 assert first.sql(b'SELECT count(*) FROM analysis.settled_transactions_latest_window').strip()==b'1'
                 saved_operation=(completed_repeat.operation_path/'operation.json').read_bytes()
@@ -2159,12 +2160,28 @@ try:
                 finally:
                     changed_workflow.workflow_query('UPDATE workflow_entity SET settings='+chr(39)+saved_settings+chr(39)+'::json WHERE id='+quoted_workflow)
                 assert changed_workflow.record['stage']=='stopped_after_failure' and not changed_workflow.record['requests_may_have_been_attempted']
+                saved_ciphertext=completed_repeat.workflow_query('SELECT data FROM credentials_entity WHERE id='+chr(39)+install.record['credential_id']+chr(39)).decode().strip()
+                bad_credentials=json.loads(json.dumps(credential))
+                bad_credentials[0]['data']['user']='warehouse_admin'
+                assert activated.n8n('fixture-credential-drift',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':bad_credentials})=={'ok':True,'stage':'draft_imported'}
+                altered_credential=repeat_operation()
+                try:
+                    altered_credential.perform('1'*40,'10000000-0000-4000-8000-000000000005',backup_date)
+                    raise AssertionError('unrestricted ingestion credential accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='ingestion_credential_changed'
+                finally:
+                    escaped_ciphertext=saved_ciphertext.replace(chr(39),chr(39)+chr(39))
+                    completed_repeat.workflow_query('UPDATE credentials_entity SET data='+chr(39)+escaped_ciphertext+chr(39)+' WHERE id='+chr(39)+install.record['credential_id']+chr(39))
+                assert altered_credential.record['stage']=='stopped_after_failure' and not altered_credential.record['requests_may_have_been_attempted']
                 uncertain=repeat_operation()
                 execute_once=uncertain.n8n
                 def lose_acknowledgement(name,value):
                     result=execute_once(name,value)
                     assert result['ok']
-                    raise repeat['Refused']('synthetic_acknowledgement_lost')
+                    if value['action']=='execute':
+                        raise repeat['Refused']('synthetic_acknowledgement_lost')
+                    return result
                 uncertain.n8n=lose_acknowledgement
                 try:
                     uncertain.perform('1'*40,'10000000-0000-4000-8000-000000000004',backup_date)
@@ -2182,6 +2199,7 @@ try:
                     if operation.record:
                         metadata=(operation.operation_path/'operation.json').read_text()
                         assert original_key not in metadata and 'synthetic-financial-private' not in metadata
+                        assert (first.config/'secrets/ingest_password').read_text() not in metadata
                 assert original_key not in json.dumps(repeated_receipt) and 'synthetic-financial-private' not in json.dumps(repeated_receipt)
                 install.rollback(fa)
                 assert activated.matching('sql')['running']
