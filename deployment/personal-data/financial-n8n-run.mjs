@@ -67,7 +67,12 @@ try {
     const output = execFileSync('n8n', ['execute', `--id=${input.workflowId}`, '--rawOutput'], {
       timeout: 90000,
       maxBuffer: 16000000,
-      env: { ...process.env, N8N_LOG_LEVEL: 'info', N8N_LOG_OUTPUT: 'console' },
+      env: {
+        ...process.env,
+        N8N_LOG_LEVEL: 'info',
+        N8N_LOG_OUTPUT: 'console',
+        EXECUTIONS_DATA_PRUNE: 'false',
+      },
       stdio: 'pipe',
     }).toString();
     stage = 'execution_result_parsing';

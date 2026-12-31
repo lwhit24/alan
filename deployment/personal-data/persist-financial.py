@@ -19,7 +19,7 @@ from pathlib import Path
 
 PROBE_REVISION = '13156e42b7e259ff2b0d863cf0f7dc0f13a03c76'
 PROBE_SHA256 = 'dc2ebd0c9bc90b37e740c8fcd0dae87e5ecad249be489abf0f2ce6729524dba2'
-PINS = {'financial.sql': 'fb76e5c412ff065a6e3938b5caa19442f5eff104bcd60c08ad8a6457f5c8ced7', 'financial-collector.mjs': 'a060f0fc6008cc093e5b0d02f7aede4cbb9c4e97ed0ddc31b86698080d2e8532', 'financial-workflow.mjs': '045ebdc8c7af2a4f781085089a2c06d73cfe5b13c0910214a30c98529c9b54c4', 'financial-n8n-run.mjs': '853610c6bc1cbf352030db67d67544c4937e729570d365723047cd93775aeba0', 'sql-mcp-financial.mjs': '720622bb38081c0fa7b81513b7334d85a9e1e82fb43e55d85f6d623b86c74ebd'}
+PINS = {'financial.sql': 'fb76e5c412ff065a6e3938b5caa19442f5eff104bcd60c08ad8a6457f5c8ced7', 'financial-collector.mjs': 'a060f0fc6008cc093e5b0d02f7aede4cbb9c4e97ed0ddc31b86698080d2e8532', 'financial-workflow.mjs': '045ebdc8c7af2a4f781085089a2c06d73cfe5b13c0910214a30c98529c9b54c4', 'financial-n8n-run.mjs': '959cd58666a872c575e109069714cf13271e0fafc04051576a126dc3ec33acb5', 'sql-mcp-financial.mjs': '720622bb38081c0fa7b81513b7334d85a9e1e82fb43e55d85f6d623b86c74ebd'}
 STATE = Path('/var/lib/alan-financial-ingest')
 CODE = Path('/opt/alan-financial-ingest')
 CANDIDATE = 'alan-financial-sql-candidate'
