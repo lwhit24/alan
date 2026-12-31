@@ -107,6 +107,13 @@ try {
     );
   }
 } catch (error) {
+  let errorClass;
+  if (stage === 'workflow_execution') {
+    try {
+      const failure = JSON.parse(error.stdout.toString('utf8'));
+      if (/^[A-Z0-9]{5}$/.test(failure.error_class)) errorClass = failure.error_class;
+    } catch {}
+  }
   process.stdout.write(
     JSON.stringify({
       ok: false,
@@ -118,6 +125,7 @@ try {
             : 'credential_verification_failed',
       stage,
       exit_status: Number.isInteger(error.status) ? error.status : null,
+      error_class: errorClass,
     }) + '\n',
   );
 } finally {

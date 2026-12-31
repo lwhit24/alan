@@ -19,7 +19,7 @@ CAPTURE_REVISION = 'a8865c3489c91d66100b23d75ded29043c3b9738'
 CAPTURE_SHA256 = 'ea2f0ccee7ff6510b6970c5922cc685ea12dc5638b88f4c5447331e8a5c25837'
 CONTRACT_SHA256 = 'c58da7d1d2042290cc5e5fddbfc4347cbe4a6525b0286f7a383d7f20d0d65146'
 RUNS = Path('/var/lib/alan-financial-runs')
-PAYLOAD_SHA256 = 'd06ac3054b29a68a90b6fe2cee1050aca871278d0a8a14d5a4fcb30463288d29'
+PAYLOAD_SHA256 = 'd85efaffa868894675ef4cea82e44c8077f995bb9aea47bdc9df1c737eaf8f62'
 
 
 class Refused(Exception):
@@ -96,6 +96,8 @@ def repeat_class(capture, working, original, previous):
                 error = Refused(code)
                 if type(result.get('exit_status')) is int and 0 <= result['exit_status'] <= 255:
                     error.exit_status = result['exit_status']
+                if re.fullmatch('[A-Z0-9]{5}', result.get('error_class') or ''):
+                    error.sqlstate = result['error_class']
                 raise error
             return result
 
