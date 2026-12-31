@@ -210,16 +210,20 @@ def installation_class(working):
             self.save('complete')
             return {'ok':True,'stage':'complete','application_preserved':True,'account_count':37,'financial_accounts':1,'balance_observations':1,**self.record['counts'],'private_sql_verified_from_alan':True,'mcp_url_and_token_preserved':True,'workflow_active':False,'financial_data_ingested':True,'source_freshness':'unknown','balance_pending_inclusion':'unknown','historical_coverage_verified':False,'pending_reconciliation_verified':False,'account_pot_relationships_verified':False,'currency_precision_verified':False,'expenditure_model_enabled':False}
 
-        def verify_sql(self, origin, original):
+        def verify_sql(self, origin, original, financial=True):
             source = str(uuid.UUID(self.record['source_id']))
             account = self.record['account_id']
             require(re.fullmatch('[0-9]{1,16}',account), 'financial_account_contract')
             sql = "SELECT (SELECT count(*) FROM analysis.accounts_current) AS accounts,(SELECT count(*) FROM analysis.balances_latest WHERE source_id='"+source+"' AND account_id='"+account+"') AS balances,(SELECT count(*) FROM analysis.settled_transactions_latest_window WHERE source_id='"+source+"' AND account_id='"+account+"') AS settled,(SELECT count(*) FROM analysis.pending_transactions_latest_window WHERE source_id='"+source+"' AND account_id='"+account+"') AS pending"
             expected = {'accounts':'37','balances':'1','settled':str(self.record['counts']['settled_count']),'pending':str(self.record['counts']['pending_count'])}
-            script = "import{Client}from'@modelcontextprotocol/sdk/client/index.js';import{StreamableHTTPClientTransport}from'@modelcontextprotocol/sdk/client/streamableHttp.js';import{ownerFetch}from'/app/src/providers/discovered/remote.ts';let raw='';for await(const chunk of process.stdin)raw+=chunk;const i=JSON.parse(raw);const c=new Client({name:'financial-warehouse-verifier',version:'1'});const deadline=setTimeout(()=>process.exit(1),12000);deadline.unref();try{await c.connect(new StreamableHTTPClientTransport(new URL(i.origin+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+i.token}},fetch:ownerFetch(i.origin)}),{timeout:3000});const s=await c.callTool({name:'warehouse_schema',arguments:{}},undefined,{timeout:3000});const schema=JSON.parse(s.content[0].text);if(!schema.views.balances_latest||!schema.views.pending_transactions_latest_window)throw Error();const r=await c.callTool({name:'query_warehouse',arguments:{sql:i.sql}},undefined,{timeout:3000});const result=JSON.parse(r.content[0].text);if(r.isError||JSON.stringify(result.rows[0])!==JSON.stringify(i.expected))throw Error();await c.close();clearTimeout(deadline);console.log('{\"ok\":true,\"financial_sql_verified\":true}')}catch{console.log('{\"ok\":false,\"code\":\"financial_sql_verification_failed\"}');process.exitCode=1}"
-            payload = {'origin':origin,'token':(original['CONFIG']/'mcp_token').read_text(),'sql':sql,'expected':expected}
+            if not financial:
+                sql = 'SELECT count(*) AS accounts FROM analysis.accounts_current'
+                expected = {'accounts':'37'}
+            script = "import{Client}from'@modelcontextprotocol/sdk/client/index.js';import{StreamableHTTPClientTransport}from'@modelcontextprotocol/sdk/client/streamableHttp.js';import{ownerFetch}from'/app/src/providers/discovered/remote.ts';let raw='';for await(const chunk of process.stdin)raw+=chunk;const i=JSON.parse(raw);const c=new Client({name:'financial-warehouse-verifier',version:'1'});const deadline=setTimeout(()=>process.exit(1),12000);deadline.unref();try{await c.connect(new StreamableHTTPClientTransport(new URL(i.origin+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+i.token}},fetch:ownerFetch(i.origin)}),{timeout:3000});const s=await c.callTool({name:'warehouse_schema',arguments:{}},undefined,{timeout:3000});const schema=JSON.parse(s.content[0].text);if(!schema.views.accounts_current||(i.financial&&(!schema.views.balances_latest||!schema.views.pending_transactions_latest_window)))throw Error();const r=await c.callTool({name:'query_warehouse',arguments:{sql:i.sql}},undefined,{timeout:3000});const result=JSON.parse(r.content[0].text);if(r.isError||JSON.stringify(result.rows[0])!==JSON.stringify(i.expected))throw Error();await c.close();clearTimeout(deadline);console.log('{\"ok\":true,\"financial_sql_verified\":true}')}catch{console.log('{\"ok\":false,\"code\":\"financial_sql_verification_failed\"}');process.exitCode=1}"
+            payload = {'financial':financial,'origin':origin,'token':(original['CONFIG']/'mcp_token').read_text(),'sql':sql,'expected':expected}
             for attempt in range(10):
-                require(self.matching('financial-sql')['running'], 'financial_sql_not_running')
+                if financial:
+                    require(self.matching('financial-sql')['running'], 'financial_sql_not_running')
                 try:
                     result = self.docker('exec','-i','--workdir=/app',self.record['application_before']['containers']['server']['id'],'env','-i','PATH=/usr/local/bin:/usr/bin:/bin','NODE_ENV=production','node','--input-type=module','-e',script,data=json.dumps(payload).encode(),timeout=15)
                     require(json.loads(result) == {'ok':True,'financial_sql_verified':True}, 'financial_sql_verification_failed')
@@ -238,6 +242,7 @@ def installation_class(working):
                 if not current['running']:
                     self.docker('start',current['id'])
                 require(old.matching('sql')['running'], 'original_sql_restore_failed')
+                self.verify_sql('http://alan-personal-sql:8080',original,financial=False)
             require(self.m['production_snapshot']() == self.record['application_before'], 'application_changed_after_failure')
             self.save('stopped_after_failure')
 
