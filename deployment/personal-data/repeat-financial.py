@@ -120,6 +120,7 @@ def repeat_class(capture, working, original, previous):
             require(self.engine.sql(("SELECT enabled FROM warehouse.sources WHERE source_id='" + source + "' AND provider='lunchflow'").encode()).strip() == b't', 'source_paused_or_missing')
             inventory = json.loads(self.engine.sql(("SELECT json_build_object('inventory',count(*),'selected',count(*) FILTER (WHERE account_id='" + account + "')) FROM analysis.accounts_current WHERE source_id='" + source + "'").encode()))
             require(inventory == {'inventory': 37, 'selected': 1}, 'selected_account_inventory_changed')
+            require(self.engine.sql(b'SELECT (SELECT count(*) FROM analysis.financial_coverage)=1 AND (SELECT count(*) FROM analysis.balances_latest)=1').strip() == b't', 'financial_account_scope_changed')
             initial = str(uuid.UUID(current['batch_id']))
             require(self.engine.sql(("SELECT count(*) FROM warehouse.financial_captures WHERE capture_id='" + initial + "' AND source_id='" + source + "' AND account_id='" + account + "'").encode()).strip() == b'1', 'initial_capture_binding_changed')
             function = json.loads(self.engine.sql(b"SELECT json_build_object('body',prosrc,'owner',pg_get_userbyid(proowner),'security_definer',prosecdef,'configuration',proconfig) FROM pg_proc WHERE oid='warehouse.stage_financial_capture(jsonb)'::regprocedure"))
