@@ -1787,7 +1787,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
 
 test(
   'bounded installer preserves other containers, refuses replay and retains data on failure',
-  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 540000 },
+  { skip: !process.env.ALAN_TEST_N8N_IMAGE, timeout: 660000 },
   async () => {
     const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-install-fixture-'));
     const project = `alan-install-test-${randomUUID()}`;
@@ -2043,6 +2043,7 @@ try:
             provider_code="""import{createServer}from'node:http';createServer((q,r)=>{const u=new URL(q.url,'http://private');r.setHeader('Content-Type','application/json');if(q.headers['x-api-key']!=='synthetic-private-lunchflow-key'){r.writeHead(401);r.end('{}');return}if(u.pathname.endsWith('/balance'))r.end('{"balance":{"amount":100.000000000000000001,"currency":"GBP"}}');else{const date=new Date().toISOString().slice(0,10);const row='{"id":"synthetic-financial-private","accountId":1,"amount":-12.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":false}';const pending='{"id":null,"accountId":1,"amount":-2.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":true}';const rows=[row,...(u.searchParams.get('include_pending')==='true'?[pending]:[])];r.end('{"transactions":['+rows.join(',')+'],"total":'+rows.length+'}')}}).listen(8000,'0.0.0.0');"""
             provider=original_docker('run','-d','--pull=never','--log-driver=none','--network',outbound,'--network-alias=financial-provider','--entrypoint=node',runtime_image,'-e',provider_code).decode().strip()
             financial_install=None
+            repeated=[]
             try:
                 payload=(source/'financial-contract.mjs').read_bytes().replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
                 fg['PAYLOAD_SHA256']=hashlib.sha256(payload).hexdigest()
@@ -2095,10 +2096,115 @@ try:
                 assert first.sql(b'SELECT source_amount::text FROM analysis.balances_latest').strip()==b'100.000000000000000001'
                 assert first.sql(b'SELECT source_amount::text FROM analysis.settled_transactions_latest_window').strip()==b'-12.340000000000000001'
                 assert original_key not in (pg['STATE']/'installation.json').read_text()
+                repeat=runpy.run_path(str(source/'repeat-financial.py'))
+                repeat_globals=repeat['repeat_class'].__globals__
+                repeat_globals['CAPTURE_REVISION']='0'*40
+                repeat_globals['RUNS']=root/'persistent-financial-area'/'runs'
+                repeat_globals['download_payload']=lambda revision:(source/'repeat-n8n-run.mjs').read_bytes()
+                capture_context={**persistent,'STATE':pg['STATE'],'CODE':pg['CODE'],'PINS':pg['PINS']}
+                previous_context={**financial,'ACTIVATION':fg['ACTIVATION']}
+                def repeat_operation():
+                    context=repeat['repeat_class'](capture_context,runpy.run_path(str(source/'activate.py')),fa,previous_context)(m,first)
+                    repeated.append(context)
+                    return context
+                backup_date=__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat()
+                installed_receipt=(pg['STATE']/'installation.json').read_bytes()
+                paused=repeat_operation()
+                first.sql(("UPDATE warehouse.sources SET enabled=false WHERE source_id='"+sid+"'").encode())
+                try:
+                    paused.perform('1'*40,'10000000-0000-4000-8000-000000000001',backup_date)
+                    raise AssertionError('paused repeated capture accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='source_paused_or_missing'
+                assert paused.record is None
+                first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
+                for mutation in ['gateway','account']:
+                    tampered=repeat_operation()
+                    altered=json.loads(installed_receipt)
+                    if mutation=='gateway':
+                        altered['containers']['financial-sql']['networks']={}
+                    else:
+                        altered['account_id']='2'
+                    m['atomic'](pg['STATE']/'installation.json',altered)
+                    try:
+                        tampered.context()
+                        raise AssertionError('changed financial context accepted')
+                    except BaseException as error:
+                        assert getattr(error,'code',None) in ['current_sql_service_changed','initial_capture_binding_changed']
+                    finally:
+                        (pg['STATE']/'installation.json').write_bytes(installed_receipt)
+                completed_repeat=repeat_operation()
+                repeated_receipt=completed_repeat.perform('1'*40,'10000000-0000-4000-8000-000000000002',backup_date)
+                assert repeated_receipt['new_capture_verified'] and repeated_receipt['settled_count']==1 and repeated_receipt['pending_count']==1
+                assert not repeated_receipt['workflow_active'] and not repeated_receipt['execution_data_retained'] and repeated_receipt['ingestion_credential_verified']
+                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'2'
+                assert first.sql(b'SELECT count(*) FROM analysis.settled_transactions_latest_window').strip()==b'1'
+                saved_operation=(completed_repeat.operation_path/'operation.json').read_bytes()
+                replay=repeat_operation()
+                try:
+                    replay.perform('1'*40,'10000000-0000-4000-8000-000000000002',backup_date)
+                    raise AssertionError('repeated operation accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='capture_operation_exists'
+                assert replay.record is None and (completed_repeat.operation_path/'operation.json').read_bytes()==saved_operation
+                changed_workflow=repeat_operation()
+                quoted_workflow=chr(39)+install.record['workflow_id']+chr(39)
+                saved_settings=changed_workflow.workflow_query('SELECT settings::text FROM workflow_entity WHERE id='+quoted_workflow).decode().strip()
+                modified_settings=json.dumps({**json.loads(saved_settings),'saveDataSuccessExecution':'all'})
+                changed_workflow.workflow_query('UPDATE workflow_entity SET settings='+chr(39)+modified_settings+chr(39)+'::json WHERE id='+quoted_workflow)
+                try:
+                    changed_workflow.perform('1'*40,'10000000-0000-4000-8000-000000000003',backup_date)
+                    raise AssertionError('workflow drift accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='financial_workflow_changed'
+                finally:
+                    changed_workflow.workflow_query('UPDATE workflow_entity SET settings='+chr(39)+saved_settings+chr(39)+'::json WHERE id='+quoted_workflow)
+                assert changed_workflow.record['stage']=='stopped_after_failure' and not changed_workflow.record['requests_may_have_been_attempted']
+                saved_ciphertext=completed_repeat.workflow_query('SELECT data FROM credentials_entity WHERE id='+chr(39)+install.record['credential_id']+chr(39)).decode().strip()
+                bad_credentials=json.loads(json.dumps(credential))
+                bad_credentials[0]['data']['user']='warehouse_admin'
+                assert activated.n8n('fixture-credential-drift',{'action':'import','workflowId':draft['id'],'workflow':draft,'credentials':bad_credentials})=={'ok':True,'stage':'draft_imported'}
+                altered_credential=repeat_operation()
+                try:
+                    altered_credential.perform('1'*40,'10000000-0000-4000-8000-000000000005',backup_date)
+                    raise AssertionError('unrestricted ingestion credential accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='ingestion_credential_changed'
+                finally:
+                    escaped_ciphertext=saved_ciphertext.replace(chr(39),chr(39)+chr(39))
+                    completed_repeat.workflow_query('UPDATE credentials_entity SET data='+chr(39)+escaped_ciphertext+chr(39)+' WHERE id='+chr(39)+install.record['credential_id']+chr(39))
+                assert altered_credential.record['stage']=='stopped_after_failure' and not altered_credential.record['requests_may_have_been_attempted']
+                uncertain=repeat_operation()
+                execute_once=uncertain.n8n
+                def lose_acknowledgement(name,value):
+                    result=execute_once(name,value)
+                    assert result['ok']
+                    if value['action']=='execute':
+                        raise repeat['Refused']('synthetic_acknowledgement_lost')
+                    return result
+                uncertain.n8n=lose_acknowledgement
+                try:
+                    uncertain.perform('1'*40,'10000000-0000-4000-8000-000000000004',backup_date)
+                    raise AssertionError('lost acknowledgement accepted')
+                except repeat['Refused'] as error:
+                    assert error.code=='synthetic_acknowledgement_lost'
+                assert uncertain.record['persistence_attempted'] and uncertain.record['stage']=='stopped_after_failure'
+                assert all(not uncertain.matching(name)['running'] for name in uncertain.record['containers'])
+                assert install.matching('financial-sql')['running'] and not activated.matching('sql')['running']
+                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'3'
+                assert first.sql(b'SELECT count(*) FROM analysis.settled_transactions_latest_window').strip()==b'1'
+                assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c',retained_query).strip()==b'0'
+                assert (pg['STATE']/'installation.json').read_bytes()==installed_receipt
+                for operation in repeated:
+                    if operation.record:
+                        metadata=(operation.operation_path/'operation.json').read_text()
+                        assert original_key not in metadata and 'synthetic-financial-private' not in metadata
+                        assert (first.config/'secrets/ingest_password').read_text() not in metadata
+                assert original_key not in json.dumps(repeated_receipt) and 'synthetic-financial-private' not in json.dumps(repeated_receipt)
                 install.rollback(fa)
                 assert activated.matching('sql')['running']
                 assert all(not install.matching(name)['running'] for name in install.record['containers'])
-                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
+                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'3'
                 try:
                     install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
                     raise AssertionError('financial installation replay accepted')
@@ -2110,6 +2216,9 @@ try:
                 except financial['Refused'] as error:
                     assert error.code=='probe_state_exists'
             finally:
+                for operation in repeated:
+                    for item in (operation.record or {}).get('containers',{}).values():
+                        original_docker('rm','-f',item['id'])
                 if financial_install and financial_install.record:
                     for item in financial_install.record['containers'].values():
                         original_docker('rm','-f',item['id'])
@@ -2267,7 +2376,7 @@ finally:
       process.env.ALAN_TEST_SQL_IMAGE,
     ];
     try {
-      const { stdout } = await exec(command, args, { timeout: 510000, maxBuffer: 1024 * 1024 });
+      const { stdout } = await exec(command, args, { timeout: 630000, maxBuffer: 1024 * 1024 });
       assert.equal(JSON.parse(stdout).original_unchanged, true);
       assert.equal(JSON.parse(stdout).recovery_completed, true);
       assert.equal(JSON.parse(stdout).populated_recovery_refused, true);
