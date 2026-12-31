@@ -122,6 +122,11 @@ def installation_class(working):
             require(info['cpus'] >= 4 and memory['MemAvailable'] >= 5120 * 1024, 'financial_memory_cpu_headroom')
             disk = os.statvfs(info['root'])
             require(disk.f_bavail * disk.f_frsize >= 10 * 1024**3 and os.stat(info['root']).st_dev == os.stat('/').st_dev, 'financial_storage_headroom')
+            for service in self.engine.matching_containers().values():
+                for mount in service['mounts']:
+                    if mount['Type'] == 'volume':
+                        volume = json.loads(self.docker('volume','inspect',mount['Name']))[0]
+                        require(volume['Driver'] == 'local' and not volume.get('Options') and volume['Mountpoint'] == mount['Source'] and os.stat(volume['Mountpoint']).st_dev == os.stat('/').st_dev, 'financial_volume_backup_filesystem')
             require(self.engine.sql(b"SELECT to_regclass('warehouse.financial_captures') IS NULL AND to_regprocedure('warehouse.stage_financial_capture(jsonb)') IS NULL").strip() == b't', 'financial_schema_exists')
             require(len(legacy) == 2 and all(hashlib.sha256(value).hexdigest() == checksum for value,checksum in legacy.values()), 'financial_legacy_checksum')
             m['directory_new'](STATE)
