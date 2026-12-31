@@ -2069,8 +2069,9 @@ try:
                 assert first.sql(b'SELECT count(*) FROM warehouse.observations').strip()==b'37'
                 persistent=runpy.run_path(str(source/'persist-financial.py'))
                 pg=persistent['installation_class'].__globals__
-                pg['STATE']=root/'persistent-financial-state'
-                pg['CODE']=root/'persistent-financial-code'
+                m['directory_new'](root/'persistent-financial-area')
+                pg['STATE']=root/'persistent-financial-area'/'state'
+                pg['CODE']=root/'persistent-financial-area'/'code'
                 working=runpy.run_path(str(source/'activate.py'))
                 payloads={name:(source/name).read_bytes() for name in persistent['PINS']}
                 payloads['financial-collector.mjs']=payloads['financial-collector.mjs'].replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
