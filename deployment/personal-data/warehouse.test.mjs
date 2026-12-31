@@ -16,6 +16,9 @@ import { observationsWorkflow } from './observations-workflow.mjs';
 import { accountBatch, collectAccounts } from './accounts-collector.mjs';
 import { createSqlMcp } from './sql-mcp.mjs';
 import { probeFinancialContract } from './financial-contract.mjs';
+import { collectFinancialCapture } from './financial-collector.mjs';
+import { financialWorkflow } from './financial-workflow.mjs';
+import { createSqlMcp as createFinancialSqlMcp } from './sql-mcp-financial.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ownerFetch } from '../../src/providers/discovered/remote.ts';
@@ -605,6 +608,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
       'CREATE ROLE analyst_test LOGIN IN ROLE alan_analyst; CREATE ROLE ingest_test LOGIN IN ROLE alan_ingest',
     );
     await admin.query(await readFile(new URL('./observations.sql', import.meta.url), 'utf8'));
+    await admin.query(await readFile(new URL('./financial.sql', import.meta.url), 'utf8'));
     const reader = connect('analyst_test');
     const writer = connect('ingest_test');
     const source = '00000000-0000-4000-8000-000000000001';
@@ -934,6 +938,185 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
     );
 
     await t.test(
+      'financial captures preserve exact amounts and expose only registered latest windows',
+      async () => {
+        const financialSource = '00000000-0000-4000-8000-000000000005';
+        await writer.query('INSERT INTO warehouse.sources(source_id,provider) VALUES ($1,$2)', [
+          financialSource,
+          'synthetic',
+        ]);
+        await writer.query('SELECT * FROM warehouse.stage_observations($1::jsonb)', [
+          JSON.stringify({
+            source_id: financialSource,
+            batch_id: randomUUID(),
+            record_type: 'account',
+            retrieved_at: '2026-12-30T10:00:00Z',
+            complete: true,
+            scope: { synthetic: true },
+            records: [
+              {
+                source_record_id: '1',
+                source_updated_at: null,
+                source_refreshed_at: null,
+                payload: { id: 1 },
+              },
+            ],
+          }),
+        ]);
+        const balance =
+          '{"balance":{"amount":9007199254740991.000000000000000001,"currency":"GBP"}}';
+        let mode = 'valid';
+        const provider = createServer((request, response) => {
+          assert.equal(request.headers['x-api-key'], 'synthetic-financial-capture-key');
+          response.setHeader('content-type', 'application/json');
+          if (request.url.includes('/balance')) return response.end(balance);
+          const row =
+            '{"id":"synthetic-settled","accountId":1,"amount":-12.340000000000000001,"currency":"GBP","date":"2026-12-29","isPending":false}';
+          const pending =
+            '{"id":null,"accountId":1,"amount":-2.000000000000000001,"currency":"GBP","date":"2026-12-30","isPending":true}';
+          const rows = mode === 'mismatch' ? row.replace('"accountId":1', '"accountId":2') : row;
+          response.end('{"transactions":[' + rows + ',' + pending + ',' + pending + '],"total":3}');
+        });
+        await new Promise((resolve) => provider.listen(0, '127.0.0.1', resolve));
+        let batch;
+        const input = {
+          key: 'synthetic-financial-capture-key',
+          sourceId: financialSource,
+          batchId: randomUUID(),
+          accountId: 1,
+          from: '2026-12-24',
+          to: '2026-12-30',
+        };
+        try {
+          batch = await collectFinancialCapture(input, {
+            base: `http://127.0.0.1:${provider.address().port}/`,
+            now: () => '2026-12-30T12:00:00Z',
+          });
+          assert.equal(batch.records[0].payload.balance_json, balance);
+          assert(batch.records[0].payload.transactions_json.includes('-12.340000000000000001'));
+          mode = 'mismatch';
+          await assert.rejects(
+            collectFinancialCapture(input, {
+              base: `http://127.0.0.1:${provider.address().port}/`,
+            }),
+            (error) => error.code === 'transaction_account_scope_mismatch',
+          );
+        } finally {
+          await new Promise((resolve) => provider.close(resolve));
+        }
+        const stage = (value) =>
+          writer.query('SELECT * FROM warehouse.stage_financial_capture($1::jsonb)', [
+            JSON.stringify(value),
+          ]);
+        assert.equal((await stage(batch)).rows[0].replayed, false);
+        assert.equal((await stage(batch)).rows[0].replayed, true);
+        assert.equal(
+          (
+            await reader.query(
+              'SELECT source_amount::text FROM analysis.balances_latest WHERE source_id=$1',
+              [financialSource],
+            )
+          ).rows[0].source_amount,
+          '9007199254740991.000000000000000001',
+        );
+        assert.equal(
+          (
+            await reader.query(
+              'SELECT source_amount::text FROM analysis.settled_transactions_latest_window WHERE source_id=$1',
+              [financialSource],
+            )
+          ).rows[0].source_amount,
+          '-12.340000000000000001',
+        );
+        assert.equal(
+          (
+            await reader.query(
+              'SELECT count(*) FROM analysis.pending_transactions_latest_window WHERE source_id=$1 AND source_transaction_id IS NULL',
+              [financialSource],
+            )
+          ).rows[0].count,
+          '2',
+        );
+        const newer = structuredClone(batch);
+        newer.batch_id = randomUUID();
+        newer.retrieved_at = '2026-12-30T13:00:00Z';
+        newer.records[0].payload.transactions_retrieved_at = newer.retrieved_at;
+        await stage(newer);
+        assert.equal(
+          (
+            await reader.query(
+              'SELECT count(*) FROM analysis.settled_transactions_latest_window WHERE source_id=$1',
+              [financialSource],
+            )
+          ).rows[0].count,
+          '1',
+        );
+        for (const change of ['mismatch', 'duplicate', 'settled-null', 'date', 'freshness']) {
+          const invalid = structuredClone(newer);
+          invalid.batch_id = randomUUID();
+          if (change === 'freshness')
+            invalid.records[0].source_refreshed_at = '2026-12-30T10:00:00Z';
+          else {
+            const data = JSON.parse(invalid.records[0].payload.transactions_json);
+            if (change === 'mismatch') data.transactions[0].accountId = 2;
+            if (change === 'duplicate') data.transactions.push(data.transactions[0]);
+            if (change === 'settled-null') data.transactions[0].id = null;
+            if (change === 'date') data.transactions[0].date = '2026-12-01';
+            data.total = data.transactions.length;
+            invalid.records[0].payload.transactions_json = JSON.stringify(data);
+          }
+          await assert.rejects(stage(invalid), (error) => error.code === '22023');
+          assert.equal(
+            (
+              await admin.query(
+                'SELECT count(*) FROM warehouse.observation_batches WHERE batch_id=$1',
+                [invalid.batch_id],
+              )
+            ).rows[0].count,
+            '0',
+          );
+        }
+        const unregistered = structuredClone(newer);
+        unregistered.batch_id = randomUUID();
+        unregistered.retrieved_at = '2026-12-30T14:00:00Z';
+        unregistered.records[0].payload.transactions_retrieved_at = unregistered.retrieved_at;
+        await writer.query('SELECT * FROM warehouse.stage_observations($1::jsonb)', [
+          JSON.stringify(unregistered),
+        ]);
+        assert.equal(
+          (
+            await reader.query(
+              'SELECT capture_id FROM analysis.balances_latest WHERE source_id=$1',
+              [financialSource],
+            )
+          ).rows[0].capture_id,
+          newer.batch_id,
+        );
+        await writer.query('UPDATE warehouse.sources SET enabled=false WHERE source_id=$1', [
+          financialSource,
+        ]);
+        await assert.rejects(
+          stage({ ...newer, batch_id: randomUUID() }),
+          (error) => error.code === '42501',
+        );
+        await writer.query('UPDATE warehouse.sources SET enabled=true WHERE source_id=$1', [
+          financialSource,
+        ]);
+        for (const sql of [
+          'SELECT * FROM warehouse.financial_captures',
+          'SELECT * FROM warehouse.financial_latest',
+          "SELECT warehouse.stage_financial_capture('{}'::jsonb)",
+        ])
+          await assert.rejects(reader.query(sql), (error) => error.code === '42501');
+        await assert.rejects(
+          writer.query(
+            'INSERT INTO warehouse.financial_captures SELECT * FROM warehouse.financial_captures',
+          ),
+          (error) => error.code === '42501',
+        );
+      },
+    );
+    await t.test(
       'backup restores records, freshness and grants into an isolated cluster',
       async () => {
         const fixtures = await mkdtemp(join(dirname(process.cwd()), '.alan-restore-fixture-'));
@@ -941,6 +1124,9 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
         try {
           const snapshot = `SELECT jsonb_build_object(
           'sources', (SELECT jsonb_agg(to_jsonb(s) ORDER BY source_id) FROM warehouse.sources s),
+          'financial_captures', (SELECT jsonb_agg(to_jsonb(c) ORDER BY capture_id) FROM warehouse.financial_captures c),
+          'financial_balances', (SELECT jsonb_agg(to_jsonb(b) ORDER BY source_id,account_id) FROM analysis.balances_latest b),
+          'financial_coverage', (SELECT jsonb_agg(to_jsonb(c) ORDER BY source_id,account_id) FROM analysis.financial_coverage c),
           'observation_batches', (SELECT jsonb_agg(to_jsonb(b) ORDER BY batch_id) FROM warehouse.observation_batches b),
           'observations', (SELECT jsonb_agg(to_jsonb(o) ORDER BY batch_id,record_ordinal) FROM warehouse.observations o),
           'observation_health', (SELECT jsonb_agg(to_jsonb(h) ORDER BY source_id) FROM analysis.observation_health h),
@@ -1118,7 +1304,7 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
         await queryWarehouse(reader, 'SELECT count(*) FROM accounts_current');
         const hosts = new Set(['127.0.0.1:1']);
         const token = '8'.repeat(64);
-        const gateway = createSqlMcp({ pool: reader, token, hosts });
+        const gateway = createFinancialSqlMcp({ pool: reader, token, hosts });
         await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve));
         const origin = `http://127.0.0.1:${gateway.address().port}`;
         hosts.add(new URL(origin).host);
@@ -1146,7 +1332,11 @@ test('personal warehouse enforces real database isolation and repeatable ingesti
             const result = await client.callTool({ name: 'query_warehouse', arguments: { sql } });
             return { ...JSON.parse(result.content[0].text), failed: result.isError === true };
           };
-          const result = await query('SELECT count(*) AS count FROM accounts_current');
+          const schemaResult = await client.callTool({ name: 'warehouse_schema', arguments: {} });
+          assert(JSON.parse(schemaResult.content[0].text).views.balances_latest);
+          const result = await query(
+            "SELECT count(*) AS count FROM accounts_current WHERE source_id='00000000-0000-4000-8000-000000000002'",
+          );
           assert.equal(result.failed, false);
           assert.equal(result.rows[0].count, '2');
           for (const sql of [
@@ -1850,8 +2040,9 @@ try:
             except financial['Refused'] as error:
                 assert error.code=='source_paused_or_missing'
             first.sql(("UPDATE warehouse.sources SET enabled=true WHERE source_id='"+sid+"'").encode())
-            provider_code="""import{createServer}from'node:http';createServer((q,r)=>{const u=new URL(q.url,'http://private');r.setHeader('Content-Type','application/json');if(q.headers['x-api-key']!=='synthetic-private-lunchflow-key'){r.writeHead(401);r.end('{}');return}if(u.pathname.endsWith('/balance'))r.end(JSON.stringify({balance:{amount:100,currency:'GBP'}}));else{const row={id:'synthetic-financial-private',accountId:1,amount:-12.34,currency:'GBP',date:new Date().toISOString().slice(0,10),isPending:false,description:'synthetic-financial-private'};const rows=[row,...(u.searchParams.get('include_pending')==='true'?[{...row,id:null,isPending:true}]:[])];r.end(JSON.stringify({transactions:rows,total:rows.length}))}}).listen(8000,'0.0.0.0');"""
+            provider_code="""import{createServer}from'node:http';createServer((q,r)=>{const u=new URL(q.url,'http://private');r.setHeader('Content-Type','application/json');if(q.headers['x-api-key']!=='synthetic-private-lunchflow-key'){r.writeHead(401);r.end('{}');return}if(u.pathname.endsWith('/balance'))r.end('{"balance":{"amount":100.000000000000000001,"currency":"GBP"}}');else{const date=new Date().toISOString().slice(0,10);const row='{"id":"synthetic-financial-private","accountId":1,"amount":-12.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":false}';const pending='{"id":null,"accountId":1,"amount":-2.340000000000000001,"currency":"GBP","date":"'+date+'","isPending":true}';const rows=[row,...(u.searchParams.get('include_pending')==='true'?[pending]:[])];r.end('{"transactions":['+rows.join(',')+'],"total":'+rows.length+'}')}}).listen(8000,'0.0.0.0');"""
             provider=original_docker('run','-d','--pull=never','--log-driver=none','--network',outbound,'--network-alias=financial-provider','--entrypoint=node',runtime_image,'-e',provider_code).decode().strip()
+            financial_install=None
             try:
                 payload=(source/'financial-contract.mjs').read_bytes().replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
                 fg['PAYLOAD_SHA256']=hashlib.sha256(payload).hexdigest()
@@ -1877,12 +2068,51 @@ try:
                 fp.stop()
                 assert activated.matching('sql')['running']
                 assert first.sql(b'SELECT count(*) FROM warehouse.observations').strip()==b'37'
+                persistent=runpy.run_path(str(source/'persist-financial.py'))
+                pg=persistent['installation_class'].__globals__
+                m['directory_new'](root/'persistent-financial-area')
+                pg['STATE']=root/'persistent-financial-area'/'state'
+                pg['CODE']=root/'persistent-financial-area'/'code'
+                working=runpy.run_path(str(source/'activate.py'))
+                payloads={name:(source/name).read_bytes() for name in persistent['PINS']}
+                payloads['financial-collector.mjs']=payloads['financial-collector.mjs'].replace(b'https://www.lunchflow.app/api/v1/',b'http://financial-provider:8000/api/v1/')
+                pg['PINS']={name:hashlib.sha256(value).hexdigest() for name,value in payloads.items()}
+                legacy={name:((source/name).read_bytes(),hashlib.sha256((source/name).read_bytes()).hexdigest()) for name in ['query.mjs','financial-contract.mjs']}
+                cls=persistent['installation_class'](working)
+                install=cls(m,first)
+                financial_install=install
+                install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
+                financial_done=install.install(fp,fa)
+                assert financial_done['financial_accounts']==1 and financial_done['balance_observations']==1
+                assert financial_done['settled_count']==1 and financial_done['pending_count']==1
+                assert financial_done['mcp_url_and_token_preserved'] and financial_done['private_sql_verified_from_alan']
+                n8n_db=first.matching_containers()['n8n-db']['id']
+                assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c',"SELECT count(*) FROM execution_data WHERE data::text LIKE '%synthetic-financial-private%'").strip()==b'0'
+                retained_query='SELECT count(*) FROM execution_data d JOIN execution_entity e ON e.id=d."executionId" WHERE e."workflowId"='+chr(39)+install.record['workflow_id']+chr(39)
+                assert original_docker('exec',n8n_db,'psql','-X','-U','n8n_admin','-d','n8n','-At','-v','ON_ERROR_STOP=1','-c',retained_query).strip()==b'0'
+                assert not activated.matching('sql')['running']
+                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
+                assert first.sql(b'SELECT source_amount::text FROM analysis.balances_latest').strip()==b'100.000000000000000001'
+                assert first.sql(b'SELECT source_amount::text FROM analysis.settled_transactions_latest_window').strip()==b'-12.340000000000000001'
+                assert original_key not in (pg['STATE']/'installation.json').read_text()
+                install.rollback(fa)
+                assert activated.matching('sql')['running']
+                assert all(not install.matching(name)['running'] for name in install.record['containers'])
+                assert first.sql(b'SELECT count(*) FROM warehouse.financial_captures').strip()==b'1'
+                try:
+                    install.prepare('0'*40,prior,'1',fp,payloads,legacy,__import__('datetime').datetime.now(__import__('datetime').timezone.utc).date().isoformat())
+                    raise AssertionError('financial installation replay accepted')
+                except persistent['Refused'] as error:
+                    assert error.code=='financial_installation_exists'
                 try:
                     fp.prepare('0'*40,prior,'1',payload)
                     raise AssertionError('financial probe replay accepted')
                 except financial['Refused'] as error:
                     assert error.code=='probe_state_exists'
             finally:
+                if financial_install and financial_install.record:
+                    for item in financial_install.record['containers'].values():
+                        original_docker('rm','-f',item['id'])
                 original_docker('rm','-f',provider)
                 for item in (fp.record or {}).get('containers',{}).values():
                     original_docker('rm','-f',item['id'])

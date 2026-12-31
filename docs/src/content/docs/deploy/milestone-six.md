@@ -172,7 +172,8 @@ See [Private SQL and account observations](/deploy/private-sql-ingestion/) for c
 - [x] Establish the first working deterministic account-inventory path: REST → n8n → PostgreSQL → restricted SQL → iMessage.
 - [x] Receive owner iMessage acceptance: 37 warehouse accounts and unknown bank-source refresh time for all 37.
 - [ ] Reconcile intended bank, Personal/Joint and account/pot scope privately; 37 REST-authorised rows do not prove full intended coverage.
-- [ ] Prepare and separately approve the bounded balance/transaction contract probe before additional authenticated financial reads or persistence.
+- [x] Complete the separately approved PR #30 financial contract probe: one privately selected account, three read-only requests, five settled rows in each transaction response, matching totals, no missing/duplicate IDs or outside-window rows, and zero pending rows. Alan was preserved and no financial records were stored.
+- [ ] Prepare and separately approve persistent balance/transaction observations. Pending transitions, full history, provider amount semantics, currency precision and account/pot relations remain unverified.
 
 ## Phase C: finances and health
 
@@ -241,3 +242,9 @@ Source inspection finds a persistent owner-scoped UUID in `model_settings.host_i
 - [Approved deployment and operations](/deploy/automated-operations/)
 - [Security model](/trust/security-model/)
 - [Connect models](/connect/models/)
+
+## Persistent financial preparation after PR #30
+
+The owner returned `financial_contract_observed` with three completed requests and a valid balance shape. Both settled-only and pending-inclusive transaction requests returned five settled rows, zero pending rows, matching reported totals and no missing/duplicate IDs or outside-window records. No settled IDs were absent from the inclusive response. This supports that one account/window’s observed response contract; it does not establish behaviour with pending records, full historical availability, refresh times, monetary units or parent/pot relationships.
+
+The next prepared trial stores one privately selected account’s balance snapshot and up to 1000 transaction observations over seven UTC date labels, using an inactive native n8n workflow and exact original response JSON. PostgreSQL parses monetary values as exact numerics. Restricted latest-window views keep pending and settled observations separate; no expenditure classification is enabled. A candidate SQL service retains the existing URL/token after private verification, with identity-bound restoration of the previous service on failure. Deployment and real financial persistence still require a separate approval. See [the operational guide](/deploy/private-sql-ingestion/).
