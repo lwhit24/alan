@@ -3204,6 +3204,7 @@ describe('native browser controls', { concurrency: 3 }, () => {
       assert.ok(address && typeof address !== 'string');
       const origin = `http://127.0.0.1:${address.port}`;
       let failSwitch = false;
+      let injectedSwitches = 0;
       const computer = createAgentBrowserComputer({
         ...(process.platform === 'linux'
           ? containerBrowserOptions(directory)
@@ -3214,8 +3215,10 @@ describe('native browser controls', { concurrency: 3 }, () => {
             }),
         privateNetwork: true,
         daemonCommand: async (path, command, signal, timeoutMs) => {
-          if (failSwitch && command.action === 'tab_switch')
+          if (failSwitch && command.action === 'tab_switch') {
+            injectedSwitches++;
             throw new DaemonTransportError('timeout');
+          }
           return existingDaemonCommand(path, command, signal, timeoutMs);
         },
       });
@@ -3223,13 +3226,22 @@ describe('native browser controls', { concurrency: 3 }, () => {
         await computer.act('a', { action: 'open', url: origin });
         failSwitch = true;
         await assert.rejects(
-          computer.act('a', { action: 'click', selector: '#popup' }),
+          (async () => {
+            await computer.act('a', { action: 'click', selector: '#popup' });
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline) {
+              await computer.act('a', { action: 'snapshot' });
+              await delay(25);
+            }
+            throw new Error('The popup tab was not observed before the test deadline.');
+          })(),
           (error) => {
             assert.ok(error instanceof DaemonTransportError);
             assert.equal(error.kind, 'timeout');
             return true;
           },
         );
+        assert.ok(injectedSwitches > 0);
         failSwitch = false;
         await computer.act('a', { action: 'open', url: origin });
         assert.match((await computer.act('a', { action: 'snapshot' })).text, /Opener/);
